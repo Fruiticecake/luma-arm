@@ -1,4 +1,5 @@
 add_library(luma_hal STATIC
+    lcus_relay_light.cpp
     posix_serial_transport.cpp
     tcp_transport.cpp
 )
