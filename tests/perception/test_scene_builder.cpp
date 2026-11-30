@@ -1,0 +1,69 @@
+#include "luma/perception/vision_types.hpp"
+#include "test_framework.hpp"
+
+#include <cmath>
+#include <vector>
+
+namespace {
+
+constexpr float kEps = 1e-4f;
+
+bool nearEq(float a, float b) {
+    return std::fabs(a - b) <= kEps;
+}
+
+}  // namespace
+
+LUMA_TEST(SceneBuilderFlagsAndEmptyInput) {
+    const std::vector<luma::perception::Detection> empty_dets;
+    const auto empty_scene = luma::perception::SceneBuilder::buildSceneState(empty_dets, 1234, 1);
+    LUMA_EXPECT_EQ(empty_scene.timestamp_ms, static_cast<luma::core::SteadyMs>(1234));
+    LUMA_EXPECT_EQ(empty_scene.camera_id, static_cast<uint8_t>(1));
+    LUMA_EXPECT_EQ(empty_scene.has_person, static_cast<uint8_t>(0));
+    LUMA_EXPECT_EQ(empty_scene.has_book, static_cast<uint8_t>(0));
+    LUMA_EXPECT_EQ(empty_scene.has_phone, static_cast<uint8_t>(0));
+
+    const std::vector<luma::perception::Detection> dets = {
+        {0, "person", 0.91f, 10.0f, 10.0f, 200.0f, 400.0f},
+        {73, "book", 0.78f, 300.0f, 200.0f, 500.0f, 400.0f},
+        {67, "cell phone", 0.66f, 520.0f, 300.0f, 580.0f, 380.0f},
+    };
+    const auto scene = luma::perception::SceneBuilder::buildSceneState(dets, 5678, 0);
+    LUMA_EXPECT_EQ(scene.has_person, static_cast<uint8_t>(1));
+    LUMA_EXPECT_EQ(scene.has_book, static_cast<uint8_t>(1));
+    LUMA_EXPECT_EQ(scene.has_phone, static_cast<uint8_t>(1));
+}
+
+LUMA_TEST(SceneBuilderSelectsHighestConfidenceAndNormalizes) {
+    // 图像 1000 x 800：高置信度书本框 [650..850, 100..300]
+    // 中心 cx=750 -> (750/1000 - 0.5)*2 = +0.50
+    //      cy=200 -> (200/800  - 0.5)*2 = -0.50
+    // 面积 (200 * 200) / (1000 * 800) = 40000 / 800000 = 0.05
+    const std::vector<luma::perception::Detection> dets = {
+        {73, "book", 0.40f, 0.0f, 0.0f, 100.0f, 100.0f},
+        {0, "person", 0.99f, 0.0f, 0.0f, 500.0f, 500.0f},
+        {73, "book", 0.88f, 650.0f, 100.0f, 850.0f, 300.0f},
+    };
+
+    const auto offset = luma::perception::SceneBuilder::buildTargetOffset(
+        dets, 1000, 800, 9999, 42, 0, "book");
+    LUMA_EXPECT_EQ(offset.valid, static_cast<uint8_t>(1));
+    LUMA_EXPECT_EQ(offset.seq, static_cast<uint32_t>(42));
+    LUMA_EXPECT_TRUE(nearEq(offset.dx_norm, 0.50f));
+    LUMA_EXPECT_TRUE(nearEq(offset.dy_norm, -0.50f));
+    LUMA_EXPECT_TRUE(nearEq(offset.area_ratio, 0.05f));
+    LUMA_EXPECT_TRUE(nearEq(offset.confidence, 0.88f));
+
+    // "any" 模式应选出置信度 0.99 的 person
+    const auto any_offset = luma::perception::SceneBuilder::buildTargetOffset(
+        dets, 1000, 800, 9999, 43, 0, "any");
+    LUMA_EXPECT_EQ(any_offset.valid, static_cast<uint8_t>(1));
+    LUMA_EXPECT_TRUE(nearEq(any_offset.confidence, 0.99f));
+
+    // 无效图像尺寸返回 valid=0
+    const auto bad_dim = luma::perception::SceneBuilder::buildTargetOffset(
+        dets, 0, 800, 9999, 44, 0, "book");
+    LUMA_EXPECT_EQ(bad_dim.valid, static_cast<uint8_t>(0));
+}
+
+LUMA_TEST_MAIN()
