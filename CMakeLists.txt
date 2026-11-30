@@ -10,6 +10,8 @@ option(LUMA_BUILD_TESTS "Build unit tests" ON)
 option(LUMA_BUILD_TOOLS "Build hardware probe tools" ON)
 option(LUMA_ENABLE_ASAN "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 option(LUMA_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
+option(LUMA_ENABLE_RKNPU "Build RK3588 RKNPU C++ vision detector" OFF)
+set(LUMA_RKNN_INCLUDE_DIR "" CACHE PATH "Directory containing rknn_api.h")
 
 if(LUMA_ENABLE_ASAN AND LUMA_ENABLE_TSAN)
     message(FATAL_ERROR "LUMA_ENABLE_ASAN and LUMA_ENABLE_TSAN cannot be enabled simultaneously.")
@@ -34,11 +36,27 @@ elseif(LUMA_ENABLE_TSAN)
     target_link_options(luma_compile_options INTERFACE -fsanitize=thread)
 endif()
 
-# 严格无环 DAG：core -> safety / hal -> execution
+if(LUMA_ENABLE_RKNPU)
+    find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs videoio)
+    find_library(RKNNRT_LIB NAMES rknnrt PATHS /usr/lib /usr/lib/aarch64-linux-gnu REQUIRED)
+    if(NOT LUMA_RKNN_INCLUDE_DIR)
+        find_path(LUMA_RKNN_INCLUDE_DIR rknn_api.h PATHS /usr/include /usr/local/include)
+    endif()
+    if(NOT LUMA_RKNN_INCLUDE_DIR)
+        message(FATAL_ERROR "LUMA_ENABLE_RKNPU=ON requires LUMA_RKNN_INCLUDE_DIR containing rknn_api.h")
+    endif()
+endif()
+
+# 严格无环 DAG：core -> safety / hal / algo / perception -> execution / cognition -> skills
 add_subdirectory(src/core)
 add_subdirectory(src/safety)
 add_subdirectory(src/hal)
+add_subdirectory(src/algo)
+add_subdirectory(src/perception)
 add_subdirectory(src/execution)
+add_subdirectory(src/cognition)
+add_subdirectory(src/skills)
+add_subdirectory(src/app)
 
 if(LUMA_BUILD_TOOLS)
     add_executable(luma_probe tools/luma_probe.cpp)
@@ -46,6 +64,27 @@ if(LUMA_BUILD_TOOLS)
 
     add_executable(luma_move_demo tools/luma_move_demo.cpp)
     target_link_libraries(luma_move_demo PRIVATE luma::execution luma_compile_options)
+
+    if(LUMA_ENABLE_RKNPU)
+        add_executable(luma_vision_probe tools/luma_vision_probe.cpp)
+        target_link_libraries(luma_vision_probe PRIVATE luma::perception_rknn luma_compile_options)
+
+        add_executable(luma_servo_demo tools/luma_servo_demo.cpp)
+        target_link_libraries(luma_servo_demo PRIVATE
+            luma::perception_rknn
+            luma::algo
+            luma::execution
+            luma_compile_options
+        )
+
+        add_executable(luma_brain_demo tools/luma_brain_demo.cpp)
+        target_link_libraries(luma_brain_demo PRIVATE
+            luma::app
+            luma::perception_rknn
+            luma::execution
+            luma_compile_options
+        )
+    endif()
 endif()
 
 if(LUMA_BUILD_TESTS)

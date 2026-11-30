@@ -1,0 +1,332 @@
+#include "luma/app/inproc_app.hpp"
+#include "luma/app/latest_frame_slot.hpp"
+#include "luma/cognition/cloud_vlm_provider.hpp"
+#include "test_framework.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+using luma::app::InProcApp;
+using luma::app::InProcAppConfig;
+using luma::app::LatestFrameSlot;
+using luma::app::MockArmExecutor;
+using luma::cognition::CloudVlmConfig;
+using luma::cognition::CloudVlmProvider;
+using luma::cognition::HttpResponse;
+using luma::cognition::IHttpClient;
+using luma::core::BookOffsetMsg;
+using luma::core::ErrorCode;
+using luma::core::SafetyEventMsg;
+using luma::core::SafetyLayer;
+using luma::core::SafetyViolationCode;
+using luma::core::SkillAction;
+using luma::core::SkillCmdMsg;
+using luma::core::Status;
+using luma::core::SteadyMs;
+using luma::core::TopicId;
+using luma::perception::Detection;
+using luma::safety::SafetyGuard;
+using luma::safety::SafetyLimits;
+using luma::skills::ReadingState;
+using luma::skills::VoiceCommandEvent;
+using luma::skills::VoiceCommandType;
+
+namespace {
+
+class MockVlmHttp final : public IHttpClient {
+public:
+    using Handler = std::function<Status(HttpResponse&)>;
+
+    explicit MockVlmHttp(Handler h) : handler_(std::move(h)) {}
+
+    Status postJson(const std::string&,
+                    const std::vector<std::pair<std::string, std::string>>&,
+                    const std::string&,
+                    uint32_t,
+                    uint32_t,
+                    HttpResponse& out_resp) override {
+        return handler_(out_resp);
+    }
+
+private:
+    Handler handler_;
+};
+
+std::vector<Detection> makeReadingDetections() {
+    return {
+        {0, "person", 0.92f, 80.0f, 40.0f, 320.0f, 440.0f},
+        {73, "book", 0.88f, 220.0f, 240.0f, 420.0f, 410.0f},
+    };
+}
+
+template <typename Pred>
+bool waitUntil(Pred&& pred, int timeout_ms = 2000) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return pred();
+}
+
+}  // namespace
+
+// ----------------------------------------------------------------------------
+// A01: 无光感传感器 (lux=-1) 全链路闭环：检测 -> 3s 防抖 -> Cloud VLM -> 伴读追踪 -> 合书 5s 退场
+// ----------------------------------------------------------------------------
+LUMA_TEST(A01_FullStackBedsideReadingE2EWithoutLuxSensor) {
+    std::atomic<SteadyMs> fake_now{1000};
+    auto http = std::make_shared<MockVlmHttp>([](HttpResponse& resp) {
+        resp.status_code = 200;
+        resp.body =
+            R"({"choices":[{"message":{"content":"{\"intent\":\"confirm_reading\",\"confidence\":0.94,\"suggest_move\":false,\"suggested_light_percent\":75,\"reply_tts\":\"已开启护眼伴读\"}"}}]})";
+        return Status::Ok();
+    });
+
+    CloudVlmConfig vlm_cfg{};
+    vlm_cfg.api_key_override = "mock-key";
+    auto cloud = std::make_shared<CloudVlmProvider>(vlm_cfg, http);
+
+    SafetyLimits limits{};
+    auto executor = std::make_shared<MockArmExecutor>(limits);
+
+    InProcAppConfig cfg{};
+    cfg.lux_override = -1.0f;  // 未接 BH1750，按暗光允许伴读
+    cfg.reading_cfg.treat_missing_lux_as_dark = true;
+    cfg.enable_auto_tick = false;  // 虚拟时钟下由 pushTick 确定性驱动
+
+    InProcApp app(limits, executor, cloud, cfg, [&]() { return fake_now.load(); });
+
+    std::atomic<int> bus_cmd_count{0};
+    auto sub = app.bus().subscribeTyped<SkillCmdMsg>(
+        TopicId::kMotionSkillCmd, [&](const SkillCmdMsg&) { bus_cmd_count.fetch_add(1); });
+
+    LUMA_EXPECT_TRUE(app.start().ok());
+    LUMA_EXPECT_EQ(app.currentState(), ReadingState::kIdle);
+
+    // 1. 首帧出现人+书 (t=1000ms) -> kOrienting -> kLookAtYaw 完成 -> kObserving
+    app.pushRawDetections(makeReadingDetections(), 1000, 1);
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return app.currentState() == ReadingState::kObserving; }));
+
+    // 2. 持续看到人+书满 3000ms (t=4000ms) -> 防抖翻转 -> 异步 VLM -> 逼近 -> kIlluminatingTrack
+    fake_now.store(4000);
+    app.pushRawDetections(makeReadingDetections(), 4000, 1);
+    LUMA_EXPECT_TRUE(
+        waitUntil([&]() { return app.currentState() == ReadingState::kIlluminatingTrack; }));
+    LUMA_EXPECT_TRUE(app.isTrackingActive());
+    LUMA_EXPECT_EQ(executor->currentLightPercent(), static_cast<uint8_t>(75));
+    LUMA_EXPECT_EQ(executor->lastTts(), std::string("已开启护眼伴读"));
+
+    // 3. 快环视觉伺服：推送书本偏移，验证追踪伺服步进且位姿绝对合法
+    SafetyGuard guard(limits);
+    BookOffsetMsg offset{};
+    offset.timestamp_ms = 4100;
+    offset.dx_norm = 0.25f;
+    offset.dy_norm = -0.20f;
+    offset.confidence = 0.90f;
+    offset.valid = 1;
+    app.pushBookOffset(offset);
+    LUMA_EXPECT_EQ(executor->servoSteps(), static_cast<uint64_t>(1));
+    LUMA_EXPECT_TRUE(guard.validatePose(executor->currentPose(), 300).ok());
+
+    // 4. 合书（检测不到书）持续 5000ms -> kRetreating -> kHome 完成 -> 回 kIdle
+    fake_now.store(10000);
+    app.pushRawDetections({{0, "person", 0.90f, 80.0f, 40.0f, 320.0f, 440.0f}}, 10000, 1);
+    LUMA_EXPECT_TRUE(
+        waitUntil([&]() { return app.stats().scenes_processed >= 3; }));
+    LUMA_EXPECT_EQ(app.currentState(), ReadingState::kIlluminatingTrack);
+
+    fake_now.store(15000);
+    app.pushTick(15000);
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return app.currentState() == ReadingState::kIdle; }));
+    LUMA_EXPECT_FALSE(app.isTrackingActive());
+    LUMA_EXPECT_EQ(executor->currentLightPercent(), static_cast<uint8_t>(0));
+    LUMA_EXPECT_TRUE(bus_cmd_count.load() > 0);
+
+    sub.reset();
+    app.stop();
+}
+
+// ----------------------------------------------------------------------------
+// A02: 云端 HTTP 503 断网 -> 自动降级本地 RuleFallback，伴读照样正常开灯
+// ----------------------------------------------------------------------------
+LUMA_TEST(A02_CloudFailureDegradesGracefullyInFullApp) {
+    std::atomic<SteadyMs> fake_now{1000};
+    auto http = std::make_shared<MockVlmHttp>([](HttpResponse& resp) {
+        resp.status_code = 503;
+        return Status::Ok();
+    });
+
+    CloudVlmConfig vlm_cfg{};
+    vlm_cfg.api_key_override = "mock-key";
+    auto cloud = std::make_shared<CloudVlmProvider>(vlm_cfg, http);
+
+    SafetyLimits limits{};
+    auto executor = std::make_shared<MockArmExecutor>(limits);
+    InProcAppConfig cfg{};
+    cfg.lux_override = -1.0f;
+    cfg.enable_auto_tick = false;
+
+    InProcApp app(limits, executor, cloud, cfg, [&]() { return fake_now.load(); });
+    LUMA_EXPECT_TRUE(app.start().ok());
+
+    app.pushRawDetections(makeReadingDetections(), 1000, 1);
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return app.currentState() == ReadingState::kObserving; }));
+
+    fake_now.store(4000);
+    app.pushRawDetections(makeReadingDetections(), 4000, 1);
+    LUMA_EXPECT_TRUE(
+        waitUntil([&]() { return app.currentState() == ReadingState::kIlluminatingTrack; }));
+    LUMA_EXPECT_EQ(executor->currentLightPercent(), static_cast<uint8_t>(75));
+
+    app.stop();
+}
+
+// ----------------------------------------------------------------------------
+// A03: 语音喊停在 VLM 请求途中打断 -> invalidateEpoch() 彻底拦截延迟回包
+// ----------------------------------------------------------------------------
+LUMA_TEST(A03_VoiceStopMidVlmDropsLateResponse) {
+    std::atomic<SteadyMs> fake_now{1000};
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool vlm_entered = false;
+    bool allow_vlm_return = false;
+
+    auto http = std::make_shared<MockVlmHttp>([&](HttpResponse& resp) {
+        {
+            std::unique_lock<std::mutex> lock(gate_mu);
+            vlm_entered = true;
+            gate_cv.notify_all();
+            gate_cv.wait(lock, [&]() { return allow_vlm_return; });
+        }
+        resp.status_code = 200;
+        resp.body =
+            R"({"choices":[{"message":{"content":"{\"intent\":\"confirm_reading\",\"confidence\":0.9,\"suggest_move\":false,\"suggested_light_percent\":75,\"reply_tts\":\"迟到开灯\"}"}}]})";
+        return Status::Ok();
+    });
+
+    CloudVlmConfig vlm_cfg{};
+    vlm_cfg.api_key_override = "mock-key";
+    auto cloud = std::make_shared<CloudVlmProvider>(vlm_cfg, http);
+
+    SafetyLimits limits{};
+    auto executor = std::make_shared<MockArmExecutor>(limits);
+    InProcAppConfig cfg{};
+    cfg.lux_override = -1.0f;
+    cfg.enable_auto_tick = false;
+
+    InProcApp app(limits, executor, cloud, cfg, [&]() { return fake_now.load(); });
+    LUMA_EXPECT_TRUE(app.start().ok());
+
+    app.pushRawDetections(makeReadingDetections(), 1000, 1);
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return app.currentState() == ReadingState::kObserving; }));
+
+    fake_now.store(4000);
+    app.pushRawDetections(makeReadingDetections(), 4000, 1);
+    {
+        std::unique_lock<std::mutex> lock(gate_mu);
+        LUMA_EXPECT_TRUE(
+            gate_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return vlm_entered; }));
+    }
+
+    // 用户喊停 -> 状态切回 kIdle，invalidateEpoch 作废正在路上的 VLM 请求
+    app.pushVoiceCommand({4200, VoiceCommandType::kStop, false, 0.0f});
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return app.currentState() == ReadingState::kIdle; }));
+
+    // 放行迟到的 VLM 回包，确认机械臂绝不会二次开启伴读
+    {
+        std::lock_guard<std::mutex> lock(gate_mu);
+        allow_vlm_return = true;
+    }
+    gate_cv.notify_all();
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+    LUMA_EXPECT_EQ(app.currentState(), ReadingState::kIdle);
+    LUMA_EXPECT_EQ(executor->currentLightPercent(), static_cast<uint8_t>(0));
+
+    app.stop();
+}
+
+// ----------------------------------------------------------------------------
+// A04: 严重安全事件就地熔断静止，人工恢复归位
+// ----------------------------------------------------------------------------
+LUMA_TEST(A04_SafetyFaultHaltsTrackingAndRecoversOnResume) {
+    std::atomic<SteadyMs> fake_now{1000};
+    SafetyLimits limits{};
+    auto executor = std::make_shared<MockArmExecutor>(limits);
+    InProcAppConfig cfg{};
+    cfg.lux_override = -1.0f;
+    cfg.enable_auto_tick = false;
+
+    InProcApp app(limits, executor, nullptr, cfg, [&]() { return fake_now.load(); });
+    LUMA_EXPECT_TRUE(app.start().ok());
+
+    app.pushRawDetections(makeReadingDetections(), 1000, 1);
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return app.currentState() == ReadingState::kObserving; }));
+    fake_now.store(4000);
+    app.pushRawDetections(makeReadingDetections(), 4000, 1);
+    LUMA_EXPECT_TRUE(
+        waitUntil([&]() { return app.currentState() == ReadingState::kIlluminatingTrack; }));
+
+    SafetyEventMsg crit{};
+    crit.timestamp_ms = 5000;
+    crit.code = SafetyViolationCode::kHeadExclusionZone;
+    crit.severity = 2;
+    crit.source_layer = SafetyLayer::kExecutionFinalGate;
+    app.pushSafetyEvent(crit);
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return app.currentState() == ReadingState::kSafeFault; }));
+    LUMA_EXPECT_FALSE(app.isTrackingActive());
+
+    app.pushVoiceCommand({6000, VoiceCommandType::kResume, false, 0.0f});
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return app.currentState() == ReadingState::kIdle; }));
+
+    app.stop();
+}
+
+// ----------------------------------------------------------------------------
+// A05: LatestFrameSlot Drop-Oldest 多线程 TSan 压力测试
+// ----------------------------------------------------------------------------
+LUMA_TEST(A05_LatestFrameSlotDropOldestUnderTSan) {
+    LatestFrameSlot<int> slot;
+    std::atomic<bool> done{false};
+    std::vector<int> consumed;
+
+    std::thread producer([&]() {
+        for (int i = 1; i <= 300; ++i) {
+            slot.publish(i);
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        done.store(true, std::memory_order_release);
+        slot.close();
+    });
+
+    std::thread consumer([&]() {
+        int val = 0;
+        while (slot.waitTake(val, 50)) {
+            if (!consumed.empty()) {
+                LUMA_EXPECT_TRUE(val > consumed.back());
+            }
+            consumed.push_back(val);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+
+    producer.join();
+    consumer.join();
+    LUMA_EXPECT_TRUE(done.load());
+    LUMA_EXPECT_EQ(slot.publishedCount(), static_cast<uint64_t>(300));
+    LUMA_EXPECT_TRUE(slot.droppedCount() > 0);
+    LUMA_EXPECT_FALSE(consumed.empty());
+}
+
+LUMA_TEST_MAIN()
