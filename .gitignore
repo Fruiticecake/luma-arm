@@ -21,3 +21,9 @@ Thumbs.db
 *.log.*
 *.csv
 *.sock
+
+# Local model weights, proprietary vendor headers, and test snapshots
+assets/
+*.rknn
+*.jpg
+*.png
