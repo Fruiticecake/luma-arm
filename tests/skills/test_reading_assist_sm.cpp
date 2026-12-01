@@ -137,7 +137,9 @@ LUMA_TEST(R02_SelectSafeLampPoseDualSideFallbackAndHeadExclusion) {
 // ----------------------------------------------------------------------------
 LUMA_TEST(R03_HappyPathEndToEndBedsideReading) {
     SafetyGuard guard;
-    ReadingAssistSM sm(guard);
+    ReadingAssistConfig cfg{};
+    cfg.book_lost_confirm_ms = 5000;
+    ReadingAssistSM sm(guard, cfg);
     sm.setPriorYawDeg(-15.0f);
 
     LUMA_EXPECT_EQ(sm.state(), ReadingState::kIdle);
@@ -391,6 +393,58 @@ LUMA_TEST(R08_SafetyFaultHaltsInPlaceWithoutBlindHomeAndRecoversAfterCooldown) {
     auto recover_out = sm.onTick(17000);
     LUMA_EXPECT_EQ(recover_out.curr_state, ReadingState::kIdle);
     LUMA_EXPECT_TRUE(hasAction(recover_out.cmds, SkillAction::kHome));
+}
+
+// ----------------------------------------------------------------------------
+// R09: 书本优先伴读维持（见书即保灯，不因近景缺少 person 误关灯；合书默认 18s 退出）
+// ----------------------------------------------------------------------------
+LUMA_TEST(R09_BookPriorityHoldsLampWithoutPersonAndExitsAfter18s) {
+    SafetyGuard guard;
+    ReadingAssistSM sm(guard);
+
+    LUMA_EXPECT_FALSE(sm.config().require_person_during_tracking);
+    LUMA_EXPECT_EQ(sm.config().book_lost_confirm_ms, int64_t{18000});
+
+    // 进入 kIlluminatingTrack
+    sm.onSceneState(makeReadingScene(1000, 15.0f, 1, 1, 0, 0));
+    sm.onSceneState(makeReadingScene(1200, 15.0f, 1, 1, 0, 0));
+    auto vlm = sm.onSceneState(makeReadingScene(4200, 15.0f, 1, 1, 0, 1));
+    const uint64_t req_epoch = vlm.vlm_request.has_value() ? vlm.vlm_request->request_epoch : 0;
+    auto app = sm.onVlmResult({req_epoch, VlmIntent::kConfirmReading, false, ""}, 4400);
+    const auto* move_cmd = findAction(app.cmds, SkillAction::kMovePose);
+    LUMA_EXPECT_TRUE(move_cmd != nullptr);
+    sm.onCmdAck({move_cmd != nullptr ? move_cmd->cmd_seq : 0, 5800, ErrorCode::kOk,
+                 SafetyViolationCode::kNone, CmdAckState::kCompleted, 0});
+    LUMA_EXPECT_EQ(sm.state(), ReadingState::kIlluminatingTrack);
+
+    // 腕部近景连续 30s 只有书、看不到人 (has_person=0, has_book=1)：严禁误关灯
+    sm.onSceneState(makeReadingScene(6000, 15.0f, 0, 1, 0, 0));
+    LUMA_EXPECT_EQ(sm.onTick(20000).curr_state, ReadingState::kIlluminatingTrack);
+    LUMA_EXPECT_EQ(sm.onSceneState(makeReadingScene(36000, 15.0f, 0, 1, 0, 0)).curr_state,
+                   ReadingState::kIlluminatingTrack);
+
+    // 合书后连续 17999ms 不退，满 18000ms 才进入 kRetreating
+    sm.onSceneState(makeReadingScene(40000, 15.0f, 0, 0, 0, 0));
+    LUMA_EXPECT_EQ(sm.onTick(57999).curr_state, ReadingState::kIlluminatingTrack);
+    auto retreat_out = sm.onTick(58000);
+    LUMA_EXPECT_EQ(retreat_out.curr_state, ReadingState::kRetreating);
+    LUMA_EXPECT_TRUE(hasAction(retreat_out.cmds, SkillAction::kSetLightPwm));
+
+    // 可选显式开启 require_person_during_tracking 时，仍支持 8s 离席退场
+    ReadingAssistConfig strict_cfg{};
+    strict_cfg.require_person_during_tracking = true;
+    ReadingAssistSM strict_sm(guard, strict_cfg);
+    strict_sm.onSceneState(makeReadingScene(1000, 15.0f, 1, 1, 0, 0));
+    strict_sm.onSceneState(makeReadingScene(1200, 15.0f, 1, 1, 0, 0));
+    auto svlm = strict_sm.onSceneState(makeReadingScene(4200, 15.0f, 1, 1, 0, 1));
+    const uint64_t sepoch = svlm.vlm_request.has_value() ? svlm.vlm_request->request_epoch : 0;
+    auto sapp = strict_sm.onVlmResult({sepoch, VlmIntent::kConfirmReading, false, ""}, 4400);
+    const auto* smove = findAction(sapp.cmds, SkillAction::kMovePose);
+    strict_sm.onCmdAck({smove != nullptr ? smove->cmd_seq : 0, 5800, ErrorCode::kOk,
+                        SafetyViolationCode::kNone, CmdAckState::kCompleted, 0});
+    strict_sm.onSceneState(makeReadingScene(6000, 15.0f, 0, 1, 0, 0));
+    LUMA_EXPECT_EQ(strict_sm.onTick(13999).curr_state, ReadingState::kIlluminatingTrack);
+    LUMA_EXPECT_EQ(strict_sm.onTick(14000).curr_state, ReadingState::kRetreating);
 }
 
 LUMA_TEST_MAIN()

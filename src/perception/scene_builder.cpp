@@ -1,6 +1,7 @@
 #include "luma/perception/vision_types.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace luma::perception {
@@ -82,6 +83,46 @@ core::BookOffsetMsg SceneBuilder::buildTargetOffset(const std::vector<Detection>
     msg.confidence = std::clamp(best->confidence, 0.0f, 1.0f);
     msg.valid = 1;
     return msg;
+}
+
+LightVerifyMetrics evaluateLightChange(const uint8_t* luma_before,
+                                       const uint8_t* luma_after,
+                                       std::size_t num_pixels,
+                                       float min_delta_mean,
+                                       float min_delta_p95) noexcept {
+    LightVerifyMetrics m{};
+    if (luma_before == nullptr || luma_after == nullptr || num_pixels == 0) {
+        return m;
+    }
+
+    auto computeStats = [num_pixels](const uint8_t* buf, float& out_mean, float& out_p95) {
+        std::array<uint64_t, 256> hist{};
+        uint64_t sum = 0;
+        for (std::size_t i = 0; i < num_pixels; ++i) {
+            const uint8_t v = buf[i];
+            sum += v;
+            ++hist[v];
+        }
+        out_mean = static_cast<float>(static_cast<double>(sum) / static_cast<double>(num_pixels));
+
+        const uint64_t target_rank = (static_cast<uint64_t>(num_pixels) * 95ULL + 99ULL) / 100ULL;
+        uint64_t acc = 0;
+        out_p95 = 0.0f;
+        for (std::size_t b = 0; b < 256; ++b) {
+            acc += hist[b];
+            if (acc >= target_rank) {
+                out_p95 = static_cast<float>(b);
+                break;
+            }
+        }
+    };
+
+    computeStats(luma_before, m.mean_before, m.p95_before);
+    computeStats(luma_after, m.mean_after, m.p95_after);
+    m.delta_mean = m.mean_after - m.mean_before;
+    m.delta_p95 = m.p95_after - m.p95_before;
+    m.confirmed_on = (m.delta_mean >= min_delta_mean) || (m.delta_p95 >= min_delta_p95);
+    return m;
 }
 
 }  // namespace luma::perception

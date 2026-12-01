@@ -66,4 +66,24 @@ LUMA_TEST(SceneBuilderSelectsHighestConfidenceAndNormalizes) {
     LUMA_EXPECT_EQ(bad_dim.valid, static_cast<uint8_t>(0));
 }
 
+LUMA_TEST(EvaluateLightChangeDetectsLampIllumination) {
+    std::vector<uint8_t> before(100, 60);
+    std::vector<uint8_t> after_same(100, 61);
+    const auto m_off = luma::perception::evaluateLightChange(before.data(), after_same.data(),
+                                                             before.size());
+    LUMA_EXPECT_FALSE(m_off.confirmed_on);
+    LUMA_EXPECT_TRUE(nearEq(m_off.delta_mean, 1.0f));
+
+    // Bright hotspot (top 10% pixels jump from 60 -> 220, representing warm lamp glare on desk)
+    std::vector<uint8_t> after_lit(100, 62);
+    for (std::size_t i = 90; i < 100; ++i) {
+        after_lit[i] = 220;
+    }
+    const auto m_on = luma::perception::evaluateLightChange(before.data(), after_lit.data(),
+                                                            before.size());
+    LUMA_EXPECT_TRUE(m_on.confirmed_on);
+    LUMA_EXPECT_TRUE(m_on.delta_p95 >= 150.0f);
+    LUMA_EXPECT_TRUE(m_on.delta_mean >= 15.0f);
+}
+
 LUMA_TEST_MAIN()

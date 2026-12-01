@@ -69,4 +69,28 @@ public:
                                                  const std::string& target_label = "book") noexcept;
 };
 
+/**
+ * @brief Objective brightness comparison metrics from global-camera grayscale frames to verify
+ *        whether the physical desk lamp actually illuminated or turned off.
+ */
+struct LightVerifyMetrics {
+    float mean_before = 0.0f;
+    float mean_after = 0.0f;
+    float p95_before = 0.0f;
+    float p95_after = 0.0f;
+    float delta_mean = 0.0f;
+    float delta_p95 = 0.0f;
+    bool confirmed_on = false;
+};
+
+/**
+ * @brief Compute mean / P95 luminance delta between two same-sized 8-bit grayscale buffers.
+ *        Zero OpenCV dependency so it can be unit-tested on CI/WSL and reused in RK3588 tools.
+ */
+LightVerifyMetrics evaluateLightChange(const uint8_t* luma_before,
+                                       const uint8_t* luma_after,
+                                       std::size_t num_pixels,
+                                       float min_delta_mean = 3.5f,
+                                       float min_delta_p95 = 12.0f) noexcept;
+
 }  // namespace luma::perception

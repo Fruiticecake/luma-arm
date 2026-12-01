@@ -11,7 +11,10 @@ option(LUMA_BUILD_TOOLS "Build hardware probe tools" ON)
 option(LUMA_ENABLE_ASAN "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 option(LUMA_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 option(LUMA_ENABLE_RKNPU "Build RK3588 RKNPU C++ vision detector" OFF)
+option(LUMA_ENABLE_ALSA "Build Linux ALSA audio backend and TTS probe" OFF)
+option(LUMA_ENABLE_SHERPA_ONNX "Enable offline sherpa-onnx C API TTS/KWS" OFF)
 set(LUMA_RKNN_INCLUDE_DIR "" CACHE PATH "Directory containing rknn_api.h")
+set(LUMA_SHERPA_ONNX_DIR "" CACHE PATH "Root directory of sherpa-onnx shared install (include/ and lib/)")
 
 if(LUMA_ENABLE_ASAN AND LUMA_ENABLE_TSAN)
     message(FATAL_ERROR "LUMA_ENABLE_ASAN and LUMA_ENABLE_TSAN cannot be enabled simultaneously.")
@@ -47,6 +50,24 @@ if(LUMA_ENABLE_RKNPU)
     endif()
 endif()
 
+if(LUMA_ENABLE_ALSA)
+    find_library(ASOUND_LIB NAMES asound REQUIRED)
+    find_path(ALSA_INCLUDE_DIR alsa/asoundlib.h PATHS /usr/include /usr/local/include REQUIRED)
+endif()
+
+if(LUMA_ENABLE_SHERPA_ONNX)
+    find_path(SHERPA_ONNX_INCLUDE_DIR sherpa-onnx/c-api/c-api.h
+        PATHS ${LUMA_SHERPA_ONNX_DIR}/include /opt/luma/third_party/sherpa-onnx/include /usr/local/include
+        REQUIRED
+    )
+    find_library(SHERPA_ONNX_C_API_LIB NAMES sherpa-onnx-c-api
+        PATHS ${LUMA_SHERPA_ONNX_DIR}/lib /opt/luma/third_party/sherpa-onnx/lib /usr/local/lib
+        REQUIRED
+    )
+    get_filename_component(SHERPA_ONNX_LIB_DIR "${SHERPA_ONNX_C_API_LIB}" DIRECTORY)
+    set(CMAKE_BUILD_RPATH "${SHERPA_ONNX_LIB_DIR}")
+endif()
+
 # 严格无环 DAG：core -> safety / hal / algo / perception -> execution / cognition -> skills
 add_subdirectory(src/core)
 add_subdirectory(src/safety)
@@ -64,6 +85,14 @@ if(LUMA_BUILD_TOOLS)
 
     add_executable(luma_move_demo tools/luma_move_demo.cpp)
     target_link_libraries(luma_move_demo PRIVATE luma::execution luma_compile_options)
+
+    if(LUMA_ENABLE_ALSA)
+        add_executable(luma_tts_probe tools/luma_tts_probe.cpp)
+        target_link_libraries(luma_tts_probe PRIVATE luma::execution luma_compile_options)
+
+        add_executable(luma_kws_probe tools/luma_kws_probe.cpp)
+        target_link_libraries(luma_kws_probe PRIVATE luma::perception luma::execution luma_compile_options)
+    endif()
 
     if(LUMA_ENABLE_RKNPU)
         add_executable(luma_vision_probe tools/luma_vision_probe.cpp)

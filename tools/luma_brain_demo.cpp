@@ -1,14 +1,24 @@
+#include "luma/algo/global_hand_eye.hpp"
 #include "luma/algo/visual_servo.hpp"
 #include "luma/app/inproc_app.hpp"
 #include "luma/app/latest_frame_slot.hpp"
 #include "luma/cognition/cloud_vlm_provider.hpp"
 #include "luma/core/types.hpp"
 #include "luma/execution/nexarm_driver.hpp"
+#include "luma/execution/tts_engine.hpp"
+#include "luma/hal/audio_device.hpp"
 #include "luma/hal/lcus_relay_light.hpp"
+#ifdef LUMA_HAS_SHERPA_ONNX
+#include "luma/execution/sherpa_tts_engine.hpp"
+#endif
 #include "luma/hal/posix_serial_transport.hpp"
+#include "luma/perception/kws_engine.hpp"
 #include "luma/perception/mjpeg_stream_server.hpp"
 #include "luma/perception/rknn_yolov5_detector.hpp"
 #include "luma/perception/vision_types.hpp"
+#ifdef LUMA_HAS_SHERPA_ONNX
+#include "luma/perception/sherpa_kws_engine.hpp"
+#endif
 #include "luma/safety/safety_guard.hpp"
 #include "luma/skills/reading_assist_sm.hpp"
 
@@ -45,6 +55,18 @@ void onSigInt(int) {
 struct CapturedFrame {
     cv::Mat bgr;
     luma::core::SteadyMs timestamp_ms = 0;
+};
+
+struct GlobalObservation {
+    bool valid = false;
+    bool has_person = false;
+    bool has_book = false;
+    float book_gx = 0.5f;
+    float book_gy = 0.5f;
+    float book_conf = 0.0f;
+    uint64_t frames_processed = 0;
+    cv::Mat gray;
+    cv::Mat hud_bgr;
 };
 
 void applyRotation(cv::Mat& img, int deg) {
@@ -120,6 +142,7 @@ class NexArmExecutor final : public luma::app::IArmExecutor {
 public:
     NexArmExecutor(luma::execution::NexArmDriver* driver,
                    luma::hal::LcusRelayLight* relay,
+                   luma::execution::AsyncTtsSpeaker* speaker,
                    const luma::safety::SafetyLimits& limits,
                    luma::algo::VisualServoConfig servo_cfg,
                    bool execute,
@@ -127,6 +150,7 @@ public:
                    luma::core::ArmPose initial_pose)
         : driver_(driver),
           relay_(relay),
+          speaker_(speaker),
           guard_(limits),
           servo_(servo_cfg),
           execute_(execute),
@@ -243,6 +267,9 @@ public:
             case luma::core::SkillAction::kStop:
             case luma::core::SkillAction::kEmergencyTorqueOff: {
                 tracking_active_ = false;
+                if (speaker_ != nullptr) {
+                    speaker_->cancelCurrent();
+                }
                 if (execute_ && driver_ != nullptr &&
                     cmd.action == luma::core::SkillAction::kEmergencyTorqueOff) {
                     (void)driver_->setTorque(false);
@@ -274,6 +301,9 @@ public:
             }
             case luma::core::SkillAction::kSpeakText:
                 std::cout << "[TTS] " << cmd.tts_text << "\n";
+                if (speaker_ != nullptr && cmd.tts_text[0] != '\0') {
+                    (void)speaker_->enqueue(cmd.tts_text, false);
+                }
                 break;
             case luma::core::SkillAction::kSetPrivacyCover:
             case luma::core::SkillAction::kGentleNudge:
@@ -323,6 +353,7 @@ public:
 private:
     luma::execution::NexArmDriver* driver_;
     luma::hal::LcusRelayLight* relay_;
+    luma::execution::AsyncTtsSpeaker* speaker_;
     luma::safety::SafetyGuard guard_;
     luma::algo::VisualServoController servo_;
     bool execute_;
@@ -373,7 +404,9 @@ void printUsage(const char* prog) {
               << "  --width <W>           (default 640)\n"
               << "  --height <H>          (default 480)\n"
               << "  --rotate <deg>        (0|90|180|270, default 0)\n"
-              << "  --conf <float>        (default 0.25)\n"
+              << "  --conf <float>        (default 0.25, enter threshold)\n"
+              << "  --track-conf <float>  (default 0.18, book maintain threshold during lit tracking)\n"
+              << "  --book-lost-ms <ms>   (default 18000, continuous book-closed timeout before lamp off)\n"
               << "  --lux <float>         (default -1.0 = missing sensor -> dark allowed)\n"
               << "  --x-sign <1|-1>       (default -1.0)\n"
               << "  --y-sign <1|-1>       (default -1.0)\n"
@@ -391,6 +424,33 @@ void printUsage(const char* prog) {
               << "  --dry-run             (default: safe simulation, 0 move bytes sent)\n"
               << "  --relay-serial <dev>  (optional LCUS-1 USB relay e.g. /dev/ttyUSB1)\n"
               << "  --relay-baud <baud>   (default 9600)\n"
+              << "  --tts-model-dir <dir> (optional sherpa-onnx TTS dir for voice output)\n"
+              << "  --audio-device <alsa> (default hw:CARD=rockchipes8388,DEV=0)\n"
+              << "  --tts-gain <float>    (default 0.65)\n"
+              << "  --tts-tail-hold-ms <ms> (default 300, half-duplex post-TTS cooldown)\n"
+              << "  --no-tts              (disable audio TTS speaker)\n"
+              << "  --kws-model-dir <dir> (optional sherpa-onnx KWS dir for wake/interrupt)\n"
+              << "  --kws-keywords <file> (optional KWS keywords.txt path)\n"
+              << "  --kws-threshold <f>   (default 0.05)\n"
+              << "  --kws-score <float>   (default 3.5)\n"
+              << "  --kws-input-gain <f>  (default 2.5)\n"
+              << "  --kws-threads <N>     (default 2)\n"
+              << "  --no-half-duplex-gate (disable anti-self-excitation gate during TTS)\n"
+              << "  --global-camera <dev> (optional global eye camera, e.g. /dev/video62)\n"
+              << "  --global-model <path> (optional RKNN model for global eye; defaults to --model)\n"
+              << "  --global-width <W>    (default 1280)\n"
+              << "  --global-height <H>   (default 720)\n"
+              << "  --global-rotate <deg> (0|90|180|270, default 270)\n"
+              << "  --global-conf <float> (default 0.25)\n"
+              << "  --global-roi-ymin <r> (default 0.30, ignore upper-wall book false positives)\n"
+              << "  --global-x-u0 <mm>    (default 180.0)\n"
+              << "  --global-x-u1 <mm>    (default 265.0)\n"
+              << "  --global-y-v0 <mm>    (default 40.0)\n"
+              << "  --global-y-v1 <mm>    (default -100.0)\n"
+              << "  --global-swap-xy      (map global X->arm X and global Y->arm Y)\n"
+              << "  --simulate-wake-ms <ms> (optional simulated kWake injection after ms; 0=off)\n"
+              << "  --simulate-stop-after-lit-sec <S> (optional auto kStop after S sec lit; 0=off)\n"
+              << "  --e2e-self-wake <text> (optional acoustic self-wake utterance via speaker)\n"
               << "  --warmup-frames <N>   (AE warmup drop frames, -1=auto: 0 for V4L2, 25 for MIPI/GStreamer)\n"
               << "  --execute             (drive physical arm)\n"
               << "  --no-arm              (skip serial connect)\n";
@@ -401,14 +461,39 @@ void printUsage(const char* prog) {
 int main(int argc, char** argv) {
     std::string model_path = "/root/luma-arm/assets/yolov5s-640-640.rknn";
     std::string camera_dev = "/dev/video81";
+    std::string global_camera_dev;
+    std::string global_model_path;
+    int global_width = 1280;
+    int global_height = 720;
+    int global_rotate_deg = 270;
+    float global_conf_thresh = 0.25f;
+    float global_roi_ymin = 0.30f;
+    luma::algo::GlobalHandEyeConfig global_he_cfg{};
+    int64_t simulate_wake_ms = 0;
+    int64_t simulate_stop_after_lit_sec = 0;
+    std::string e2e_self_wake_phrase;
     std::string serial_dev = "/dev/ttyUSB0";
     uint32_t baud = 1000000U;
     std::string relay_serial;
     uint32_t relay_baud = 9600U;
+    std::string tts_model_dir;
+    std::string audio_device = "hw:CARD=rockchipes8388,DEV=0";
+    float tts_gain = 0.65f;
+    int64_t tts_tail_hold_ms = 300;
+    bool no_tts = false;
+    std::string kws_model_dir;
+    std::string kws_keywords;
+    float kws_threshold = 0.05f;
+    float kws_score = 3.5f;
+    float kws_input_gain = 2.5f;
+    int32_t kws_threads = 2;
+    bool half_duplex_gate = true;
     int width = 640;
     int height = 480;
     int rotate_deg = 0;
     float conf_thresh = 0.25f;
+    float track_conf_thresh = 0.18f;
+    int64_t book_lost_ms = 18000;
     float lux_override = -1.0f;
     float x_sign = -1.0f;
     float y_sign = -1.0f;
@@ -442,10 +527,42 @@ int main(int argc, char** argv) {
         else if (arg == "--relay-serial") relay_serial = needVal("--relay-serial");
         else if (arg == "--relay-baud")
             relay_baud = static_cast<uint32_t>(std::stoul(needVal("--relay-baud")));
+        else if (arg == "--tts-model-dir") tts_model_dir = needVal("--tts-model-dir");
+        else if (arg == "--audio-device") audio_device = needVal("--audio-device");
+        else if (arg == "--tts-gain") tts_gain = std::stof(needVal("--tts-gain"));
+        else if (arg == "--tts-tail-hold-ms")
+            tts_tail_hold_ms = std::stoll(needVal("--tts-tail-hold-ms"));
+        else if (arg == "--no-tts") no_tts = true;
+        else if (arg == "--kws-model-dir") kws_model_dir = needVal("--kws-model-dir");
+        else if (arg == "--kws-keywords") kws_keywords = needVal("--kws-keywords");
+        else if (arg == "--kws-threshold") kws_threshold = std::stof(needVal("--kws-threshold"));
+        else if (arg == "--kws-score") kws_score = std::stof(needVal("--kws-score"));
+        else if (arg == "--kws-input-gain") kws_input_gain = std::stof(needVal("--kws-input-gain"));
+        else if (arg == "--kws-threads") kws_threads = std::stoi(needVal("--kws-threads"));
+        else if (arg == "--no-half-duplex-gate") half_duplex_gate = false;
+        else if (arg == "--global-camera") global_camera_dev = needVal("--global-camera");
+        else if (arg == "--global-model") global_model_path = needVal("--global-model");
+        else if (arg == "--global-width") global_width = std::stoi(needVal("--global-width"));
+        else if (arg == "--global-height") global_height = std::stoi(needVal("--global-height"));
+        else if (arg == "--global-rotate") global_rotate_deg = std::stoi(needVal("--global-rotate"));
+        else if (arg == "--global-conf") global_conf_thresh = std::stof(needVal("--global-conf"));
+        else if (arg == "--global-roi-ymin") global_roi_ymin = std::stof(needVal("--global-roi-ymin"));
+        else if (arg == "--global-x-u0") global_he_cfg.x_at_u0_mm = std::stof(needVal("--global-x-u0"));
+        else if (arg == "--global-x-u1") global_he_cfg.x_at_u1_mm = std::stof(needVal("--global-x-u1"));
+        else if (arg == "--global-y-v0") global_he_cfg.y_at_v0_mm = std::stof(needVal("--global-y-v0"));
+        else if (arg == "--global-y-v1") global_he_cfg.y_at_v1_mm = std::stof(needVal("--global-y-v1"));
+        else if (arg == "--global-swap-xy") global_he_cfg.swap_xy = true;
+        else if (arg == "--simulate-wake-ms")
+            simulate_wake_ms = std::stoll(needVal("--simulate-wake-ms"));
+        else if (arg == "--simulate-stop-after-lit-sec")
+            simulate_stop_after_lit_sec = std::stoll(needVal("--simulate-stop-after-lit-sec"));
+        else if (arg == "--e2e-self-wake") e2e_self_wake_phrase = needVal("--e2e-self-wake");
         else if (arg == "--width") width = std::stoi(needVal("--width"));
         else if (arg == "--height") height = std::stoi(needVal("--height"));
         else if (arg == "--rotate") rotate_deg = std::stoi(needVal("--rotate"));
         else if (arg == "--conf") conf_thresh = std::stof(needVal("--conf"));
+        else if (arg == "--track-conf") track_conf_thresh = std::stof(needVal("--track-conf"));
+        else if (arg == "--book-lost-ms") book_lost_ms = std::stoll(needVal("--book-lost-ms"));
         else if (arg == "--lux") lux_override = std::stof(needVal("--lux"));
         else if (arg == "--x-sign") x_sign = std::stof(needVal("--x-sign"));
         else if (arg == "--y-sign") y_sign = std::stof(needVal("--y-sign"));
@@ -479,7 +596,10 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, onSigInt);
 
     luma::perception::Yolov5Config yolo_cfg{};
-    yolo_cfg.conf_threshold = conf_thresh;
+    yolo_cfg.conf_threshold = std::min(conf_thresh, track_conf_thresh);
+    if (!global_camera_dev.empty()) {
+        yolo_cfg.npu_core_mask = 1;  // Pin wrist eye to NPU Core 0
+    }
     luma::perception::RknnYolov5Detector detector;
     if (const auto st = detector.init(model_path, yolo_cfg); !st.ok()) {
         std::cerr << "[FAIL] detector.init: " << st.message << "\n";
@@ -493,10 +613,39 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] Unable to open camera: " << camera_dev << "\n";
         return 1;
     }
-    std::cout << "[INIT] Camera: " << camera_dev << " via " << cam_backend << "\n";
+    std::cout << "[INIT] Wrist Camera: " << camera_dev << " via " << cam_backend << "\n";
     const int effective_warmup = (warmup_frames >= 0) ? warmup_frames : (is_gstreamer ? 25 : 0);
     if (effective_warmup > 0) {
         warmupCameraFrames(cap, effective_warmup, 1500);
+    }
+
+    // Optional Global Eye (IMX415 /dev/video62) on NPU Core 1
+    std::unique_ptr<luma::perception::RknnYolov5Detector> global_detector;
+    cv::VideoCapture global_cap;
+    bool global_cam_ready = false;
+    if (!global_camera_dev.empty()) {
+        luma::perception::Yolov5Config g_cfg{};
+        g_cfg.conf_threshold = global_conf_thresh;
+        g_cfg.npu_core_mask = 2;  // Pin global eye to NPU Core 1
+        global_detector = std::make_unique<luma::perception::RknnYolov5Detector>();
+        const std::string g_model = global_model_path.empty() ? model_path : global_model_path;
+        if (const auto gst = global_detector->init(g_model, g_cfg); !gst.ok()) {
+            std::cerr << "[FAIL] global_detector.init: " << gst.message << "\n";
+            return 1;
+        }
+        std::string g_backend;
+        bool g_is_gst = false;
+        if (!openCamera(global_cap, global_width, global_height, global_camera_dev, g_backend,
+                        g_is_gst)) {
+            std::cerr << "[FAIL] Unable to open global camera: " << global_camera_dev << "\n";
+            return 1;
+        }
+        std::cout << "[INIT] Global Camera: " << global_camera_dev << " via " << g_backend
+                  << " (rotate=" << global_rotate_deg << ", NPU=Core1)\n";
+        if (g_is_gst) {
+            warmupCameraFrames(global_cap, 25, 1500);
+        }
+        global_cam_ready = true;
     }
 
     luma::perception::MjpegStreamServer mjpeg_server;
@@ -555,6 +704,47 @@ int main(int argc, char** argv) {
         }
     }
 
+    std::unique_ptr<luma::execution::AsyncTtsSpeaker> speaker;
+#ifdef LUMA_HAS_ALSA
+    if (!no_tts) {
+        std::shared_ptr<luma::execution::ITtsEngine> tts_engine;
+        if (!tts_model_dir.empty()) {
+#ifdef LUMA_HAS_SHERPA_ONNX
+            auto sherpa = std::make_shared<luma::execution::SherpaTtsEngine>();
+            luma::execution::SherpaTtsConfig scfg{};
+            scfg.model_dir = tts_model_dir;
+            if (sherpa->init(scfg).ok()) {
+                tts_engine = sherpa;
+                std::cout << "[INIT] SherpaTtsEngine ready from " << tts_model_dir << "\n";
+            } else {
+                std::cerr << "[WARN] SherpaTtsEngine init failed, falling back to tone\n";
+            }
+#else
+            std::cerr << "[WARN] Built without LUMA_ENABLE_SHERPA_ONNX, using tone fallback\n";
+#endif
+        }
+        if (tts_engine == nullptr) {
+            tts_engine = std::make_shared<luma::execution::ToneFallbackTtsEngine>(16000);
+        }
+        auto audio_dev = std::make_shared<luma::hal::AlsaAudioDevice>();
+        luma::execution::AsyncTtsConfig tcfg{};
+        tcfg.audio_cfg.device_name = audio_device;
+        tcfg.gain = tts_gain;
+        tcfg.speaking_tail_hold_ms = tts_tail_hold_ms;
+        speaker = std::make_unique<luma::execution::AsyncTtsSpeaker>(tts_engine, audio_dev, tcfg);
+        if (!speaker->start().ok()) {
+            std::cerr << "[WARN] AsyncTtsSpeaker start failed, disabling TTS\n";
+            speaker.reset();
+        }
+    }
+#else
+    (void)tts_model_dir;
+    (void)audio_device;
+    (void)tts_gain;
+    (void)tts_tail_hold_ms;
+    (void)no_tts;
+#endif
+
     luma::safety::SafetyLimits limits{};
     luma::algo::VisualServoConfig servo_cfg{};
     servo_cfg.min_confidence = conf_thresh;
@@ -562,8 +752,9 @@ int main(int argc, char** argv) {
     servo_cfg.y_sign = y_sign;
     servo_cfg.default_duration_ms = 250;
 
-    auto executor = std::make_shared<NexArmExecutor>(driver.get(), relay.get(), limits, servo_cfg,
-                                                     execute, true, initial_pose);
+    auto executor = std::make_shared<NexArmExecutor>(driver.get(), relay.get(), speaker.get(),
+                                                     limits, servo_cfg, execute, true,
+                                                     initial_pose);
     if (!goto_spec.empty()) {
         luma::core::ArmPose gp{};
         char comma = 0;
@@ -597,12 +788,98 @@ int main(int argc, char** argv) {
 
     luma::app::InProcAppConfig app_cfg{};
     app_cfg.lux_override = lux_override;
+    app_cfg.reading_cfg.book_lost_confirm_ms = book_lost_ms;
+    app_cfg.reading_cfg.require_person_during_tracking = false;
+    if (global_cam_ready || auto_search) {
+        app_cfg.reading_cfg.orient_timeout_ms = 20000;
+    }
     luma::app::InProcApp app(limits, executor, cloud_vlm, app_cfg);
     if (const auto st = app.start(); !st.ok()) {
         std::cerr << "[FAIL] InProcApp::start: " << st.message << "\n";
         mjpeg_server.stop();
         return 1;
     }
+
+    std::atomic<bool> self_wake_bypass_gate{false};
+    std::unique_ptr<luma::perception::AudioFrontEnd> audio_frontend;
+#if defined(LUMA_HAS_ALSA) && defined(LUMA_HAS_SHERPA_ONNX)
+    if (!kws_model_dir.empty()) {
+        auto kws_engine = std::make_shared<luma::perception::SherpaKwsEngine>();
+        luma::perception::SherpaKwsConfig kcfg{};
+        kcfg.model_dir = kws_model_dir;
+        kcfg.keywords_file = kws_keywords;
+        kcfg.num_threads = kws_threads;
+        kcfg.keywords_score = kws_score;
+        kcfg.keywords_threshold = kws_threshold;
+        if (const auto kst = kws_engine->init(kcfg); kst.ok()) {
+            auto kws_audio_dev = std::make_shared<luma::hal::AlsaAudioDevice>();
+            luma::perception::AudioFrontEndConfig fe_cfg{};
+            fe_cfg.audio_cfg.device_name = audio_device;
+            fe_cfg.input_gain = kws_input_gain;
+            fe_cfg.enable_half_duplex_gate = half_duplex_gate;
+
+            audio_frontend = std::make_unique<luma::perception::AudioFrontEnd>(
+                kws_audio_dev, kws_engine, fe_cfg);
+            if (half_duplex_gate && speaker != nullptr) {
+                (void)audio_frontend->setMuteGate(
+                    [sp = speaker.get(), &self_wake_bypass_gate](luma::core::SteadyMs now_ms) {
+                        if (self_wake_bypass_gate.load(std::memory_order_acquire)) {
+                            return false;
+                        }
+                        return sp->isSpeakingOrCooling(now_ms);
+                    });
+            }
+
+            const auto fe_st = audio_frontend->start([&](const luma::perception::AudioEvent& ev) {
+                std::cout << "[KWS] keyword=" << ev.keyword << " cmd="
+                          << luma::perception::audioCommandKindName(ev.command_kind)
+                          << " rms=" << std::fixed << std::setprecision(1) << ev.rms_dbfs
+                          << "dBFS\n";
+                luma::skills::VoiceCommandEvent vcmd{};
+                vcmd.timestamp_ms = ev.timestamp_ms;
+                vcmd.has_doa = ev.doa_valid;
+                vcmd.doa_angle_deg = ev.doa_angle_deg;
+                switch (ev.command_kind) {
+                    case luma::perception::AudioCommandKind::kStop:
+                        if (speaker != nullptr) {
+                            speaker->cancelCurrent();
+                        }
+                        vcmd.type = luma::skills::VoiceCommandType::kStop;
+                        app.pushVoiceCommand(vcmd);
+                        break;
+                    case luma::perception::AudioCommandKind::kResume:
+                        vcmd.type = luma::skills::VoiceCommandType::kResume;
+                        app.pushVoiceCommand(vcmd);
+                        break;
+                    case luma::perception::AudioCommandKind::kWake:
+                        self_wake_bypass_gate.store(false, std::memory_order_release);
+                        vcmd.type = luma::skills::VoiceCommandType::kWake;
+                        app.pushVoiceCommand(vcmd);
+                        break;
+                    case luma::perception::AudioCommandKind::kUnknown:
+                        break;
+                }
+            });
+            if (fe_st.ok()) {
+                std::cout << "[INIT] AudioFrontEnd KWS ready from " << kws_model_dir
+                          << " (half_duplex_gate=" << (half_duplex_gate ? 1 : 0) << ")\n";
+            } else {
+                std::cerr << "[WARN] AudioFrontEnd::start failed: " << fe_st.message << "\n";
+                audio_frontend.reset();
+            }
+        } else {
+            std::cerr << "[WARN] SherpaKwsEngine::init failed: " << kst.message << "\n";
+        }
+    }
+#else
+    (void)kws_model_dir;
+    (void)kws_keywords;
+    (void)kws_threshold;
+    (void)kws_score;
+    (void)kws_input_gain;
+    (void)kws_threads;
+    (void)half_duplex_gate;
+#endif
 
     luma::app::LatestFrameSlot<CapturedFrame> frame_slot;
     std::atomic<bool> cap_running{true};
@@ -619,13 +896,112 @@ int main(int argc, char** argv) {
         frame_slot.close();
     });
 
-    // 安全巡检候选点（覆盖 -Y 桌面右前方区域，claw=-50 张开减少夹爪遮挡，全部受 SafetyGuard 校验且 ID1 <= +22°）
+    // Optional Global Eye thread (~5 Hz on NPU Core 1): macro person/book localization + lamp check
+    std::mutex global_obs_mu;
+    GlobalObservation global_obs{};
+    std::atomic<bool> global_running{global_cam_ready};
+    std::thread global_thread;
+    if (global_cam_ready) {
+        global_thread = std::thread([&]() {
+            luma::core::SteadyMs last_infer_ms = 0;
+            while (global_running.load(std::memory_order_acquire) && g_stop == 0) {
+                cv::Mat gbgr;
+                if (!global_cap.read(gbgr) || gbgr.empty()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    continue;
+                }
+                const luma::core::SteadyMs now_g = luma::core::steadyNowMs();
+                if ((now_g - last_infer_ms) < 200) {
+                    continue;
+                }
+                last_infer_ms = now_g;
+                applyRotation(gbgr, global_rotate_deg);
+
+                cv::Mat ggray;
+                cv::cvtColor(gbgr, ggray, cv::COLOR_BGR2GRAY);
+
+                luma::perception::DetectionFrame gdet;
+                if (!global_detector->detect(gbgr, gdet).ok()) {
+                    continue;
+                }
+
+                // Filter out upper-wall false 'book' boxes on horizontally mounted global eye
+                if (global_roi_ymin > 0.0f && gdet.image_height > 0) {
+                    const float min_cy = global_roi_ymin * static_cast<float>(gdet.image_height);
+                    gdet.detections.erase(
+                        std::remove_if(gdet.detections.begin(), gdet.detections.end(),
+                                       [&](const luma::perception::Detection& d) {
+                                           if (d.label != "book") return false;
+                                           const float cy = 0.5f * (d.y1 + d.y2);
+                                           return cy < min_cy;
+                                       }),
+                        gdet.detections.end());
+                }
+
+                bool g_person = false;
+                bool g_book = false;
+                float best_b_conf = 0.0f;
+                float best_gx = 0.5f;
+                float best_gy = 0.5f;
+                for (const auto& d : gdet.detections) {
+                    if (d.label == "person") g_person = true;
+                    if (d.label == "book" && d.confidence > best_b_conf &&
+                        gdet.image_width > 0 && gdet.image_height > 0) {
+                        g_book = true;
+                        best_b_conf = d.confidence;
+                        best_gx = 0.5f * (d.x1 + d.x2) / static_cast<float>(gdet.image_width);
+                        best_gy = 0.5f * (d.y1 + d.y2) / static_cast<float>(gdet.image_height);
+                    }
+                }
+
+                cv::Mat ghud = gbgr.clone();
+                for (const auto& d : gdet.detections) {
+                    const cv::Point p1(static_cast<int>(d.x1), static_cast<int>(d.y1));
+                    const cv::Point p2(static_cast<int>(d.x2), static_cast<int>(d.y2));
+                    const cv::Scalar col =
+                        (d.label == "book") ? cv::Scalar(0, 220, 90) : cv::Scalar(240, 180, 40);
+                    cv::rectangle(ghud, p1, p2, col, 2);
+                    std::ostringstream oss;
+                    oss << d.label << " " << std::fixed << std::setprecision(2) << d.confidence;
+                    cv::putText(ghud, oss.str(), cv::Point(p1.x, std::max(32, p1.y - 6)),
+                                cv::FONT_HERSHEY_SIMPLEX, 0.55, col, 2);
+                }
+                cv::rectangle(ghud, cv::Point(0, 0), cv::Point(ghud.cols, 28),
+                              cv::Scalar(20, 20, 20), -1);
+                std::ostringstream gtop;
+                gtop << "GLOBAL person=" << (g_person ? 1 : 0) << " book=" << (g_book ? 1 : 0);
+                if (g_book) {
+                    gtop << " (" << std::fixed << std::setprecision(2) << best_gx << "," << best_gy
+                         << ")";
+                }
+                cv::putText(ghud, gtop.str(), cv::Point(8, 19), cv::FONT_HERSHEY_SIMPLEX, 0.50,
+                            cv::Scalar(240, 240, 240), 1);
+
+                std::lock_guard<std::mutex> lock(global_obs_mu);
+                global_obs.valid = true;
+                global_obs.has_person = g_person;
+                global_obs.has_book = g_book;
+                global_obs.book_gx = best_gx;
+                global_obs.book_gy = best_gy;
+                global_obs.book_conf = best_b_conf;
+                ++global_obs.frames_processed;
+                global_obs.gray = std::move(ggray);
+                global_obs.hud_bgr = std::move(ghud);
+            }
+        });
+    }
+
+    const luma::algo::GlobalHandEyeMapper global_mapper(global_he_cfg);
+    // 安全巡检候选点（覆盖 -Y 到 +Y 桌面扇区，claw=-50 张开减少夹爪遮挡，全部受 SafetyGuard 校验）
     const std::vector<luma::core::ArmPose> search_waypoints = {
         {220.0f, -20.0f, 320.0f, -45.0f, 0.0f, -50.0f},
         {240.0f, -65.0f, 320.0f, -45.0f, 0.0f, -50.0f},
         {250.0f, -95.0f, 320.0f, -45.0f, 0.0f, -50.0f},
         {240.0f, 20.0f, 320.0f, -45.0f, 0.0f, -50.0f},
+        {240.0f, 70.0f, 320.0f, -45.0f, 0.0f, -50.0f},
     };
+    std::vector<luma::core::ArmPose> global_guided_sweep;
+    std::size_t global_sweep_idx = 0;
     std::size_t search_idx = 0;
     luma::core::SteadyMs last_search_ms = 0;
     luma::core::SteadyMs last_det_log_ms = 0;
@@ -635,6 +1011,22 @@ int main(int argc, char** argv) {
     luma::core::SteadyMs last_collect_ms = 0;
     uint32_t collected_count = 0;
     bool saved_init_snap = false;
+    bool saved_global_before = false;
+    bool sim_wake_fired = false;
+    bool self_wake_fired = false;
+    luma::core::SteadyMs self_wake_sent_ms = 0;
+    bool sim_stop_fired = false;
+
+    uint8_t prev_light_pct = 0;
+    luma::core::SteadyMs light_on_since_ms = 0;
+    luma::core::SteadyMs light_off_since_ms = 0;
+    bool verified_light_on = false;
+    bool verified_light_off = false;
+    cv::Mat baseline_global_gray;
+    cv::Mat lit_global_gray;
+    luma::perception::LightVerifyMetrics light_on_metrics{};
+    luma::perception::LightVerifyMetrics light_off_metrics{};
+
     if (!collect_dir.empty()) {
         std::filesystem::create_directories(collect_dir);
         std::cout << "[COLLECT] Saving clean raw frames every " << collect_interval_ms
@@ -648,6 +1040,32 @@ int main(int argc, char** argv) {
         const luma::core::SteadyMs now_ms = luma::core::steadyNowMs();
         if (duration_sec > 0 && (now_ms - start_ms) >= static_cast<int64_t>(duration_sec) * 1000) {
             break;
+        }
+
+        // Optional simulated wake injection (e.g., when headset/external mic is bypassed)
+        if (simulate_wake_ms > 0 && !sim_wake_fired && (now_ms - start_ms) >= simulate_wake_ms) {
+            sim_wake_fired = true;
+            luma::skills::VoiceCommandEvent vcmd{};
+            vcmd.timestamp_ms = now_ms;
+            vcmd.type = luma::skills::VoiceCommandType::kWake;
+            app.pushVoiceCommand(vcmd);
+            std::cout << "[SIM-WAKE] Injected simulated voice wake (kWake) at t="
+                      << (now_ms - start_ms) << "ms\n";
+        }
+
+        // Optional acoustic self-wake (speaker emits wake phrase once with gate bypassed)
+        if (!e2e_self_wake_phrase.empty() && !self_wake_fired && speaker != nullptr &&
+            (now_ms - start_ms) >= 1200) {
+            self_wake_fired = true;
+            self_wake_sent_ms = now_ms;
+            self_wake_bypass_gate.store(true, std::memory_order_release);
+            (void)speaker->enqueue(e2e_self_wake_phrase, false);
+            std::cout << "[E2E-SELF-WAKE] Enqueued speaker wake phrase: \"" << e2e_self_wake_phrase
+                      << "\"\n";
+        }
+        if (self_wake_fired && self_wake_bypass_gate.load(std::memory_order_acquire) &&
+            (now_ms - self_wake_sent_ms) >= 5000) {
+            self_wake_bypass_gate.store(false, std::memory_order_release);
         }
 
         CapturedFrame cf;
@@ -685,6 +1103,22 @@ int main(int argc, char** argv) {
                 det_frame.detections.end());
         }
 
+        // State-aware hysteresis for book confidence: lower maintain threshold during
+        // kIlluminatingTrack so warm LED glare or partial page-turn shadows do not falsely turn off
+        // the reading lamp.
+        const auto pre_det_state = app.currentState();
+        const float effective_book_conf =
+            (pre_det_state == luma::skills::ReadingState::kIlluminatingTrack) ? track_conf_thresh
+                                                                             : conf_thresh;
+        det_frame.detections.erase(
+            std::remove_if(det_frame.detections.begin(), det_frame.detections.end(),
+                           [&](const luma::perception::Detection& d) {
+                               const float min_c =
+                                   (d.label == "book") ? effective_book_conf : conf_thresh;
+                               return d.confidence < min_c;
+                           }),
+            det_frame.detections.end());
+
         bool saw_book = false;
         bool saw_person = false;
         for (const auto& d : det_frame.detections) {
@@ -693,7 +1127,7 @@ int main(int argc, char** argv) {
         }
         if (saw_book && !ever_saw_book) {
             ever_saw_book = true;
-            std::cout << "[DETECT] Book acquired!\n";
+            std::cout << "[DETECT] Wrist eye acquired book!\n";
         }
         if (!det_frame.detections.empty() && (now_ms - last_det_log_ms) >= 1000) {
             last_det_log_ms = now_ms;
@@ -708,9 +1142,17 @@ int main(int argc, char** argv) {
         }
         executor->setBookInView(saw_book);
 
-        // 单腕部摄像头近景验证辅助：看到书但桌面未入镜人体全身时，按标志补入 person 触发伴读闭环
+        // Snapshot latest Global Eye observation (lock held only for tiny copy/ref-count)
+        GlobalObservation gobs_copy{};
+        if (global_cam_ready) {
+            std::lock_guard<std::mutex> lock(global_obs_mu);
+            gobs_copy = global_obs;
+        }
+
+        // Fuse person presence from Global Eye (or --assume-person fallback in single-cam mode)
         auto dets_for_app = det_frame.detections;
-        if (assume_person && saw_book && !saw_person) {
+        if (!saw_person && ((gobs_copy.valid && gobs_copy.has_person) ||
+                            (assume_person && saw_book))) {
             luma::perception::Detection syn{};
             syn.class_id = 0;
             syn.label = "person";
@@ -722,13 +1164,36 @@ int main(int argc, char** argv) {
             dets_for_app.push_back(std::move(syn));
         }
 
-        // 若未找到书且处于 kIdle 且启用了 --auto-search，安全巡检桌面
-        if (auto_search && !saw_book && app.currentState() == luma::skills::ReadingState::kIdle &&
-            (now_ms - last_search_ms) >= 1400) {
-            const auto& wp = search_waypoints[search_idx % search_waypoints.size()];
-            ++search_idx;
+        // Global-to-Wrist Cooperative Search: when wrist does NOT see book during kOrienting
+        // (after wake) or --auto-search in kIdle, prioritize Global Eye coarse guidance first,
+        // then gracefully fall back to safe desktop sweep waypoints.
+        const auto pre_state = app.currentState();
+        const bool should_search =
+            !saw_book && (pre_state == luma::skills::ReadingState::kOrienting ||
+                          (auto_search && pre_state == luma::skills::ReadingState::kIdle));
+        if (should_search && (now_ms - last_search_ms) >= 1500) {
             last_search_ms = now_ms;
-            (void)executor->moveSafePose(wp, 1000, "SEARCH");
+            if (gobs_copy.valid && gobs_copy.has_book && global_guided_sweep.empty()) {
+                const auto coarse = global_mapper.mapNormalizedPoint(
+                    gobs_copy.book_gx, gobs_copy.book_gy, gobs_copy.book_conf);
+                if (coarse.has_value()) {
+                    global_guided_sweep = global_mapper.buildLocalSweep(*coarse);
+                    global_sweep_idx = 0;
+                    std::cout << std::fixed << std::setprecision(2)
+                              << "[GLOBAL-GUIDE] Global book=(" << gobs_copy.book_gx << ","
+                              << gobs_copy.book_gy << ") conf=" << gobs_copy.book_conf
+                              << " -> coarse X=" << coarse->x_mm << " Y=" << coarse->y_mm
+                              << " Z=" << coarse->z_mm << "\n";
+                }
+            }
+            if (global_sweep_idx < global_guided_sweep.size()) {
+                const auto& wp = global_guided_sweep[global_sweep_idx++];
+                (void)executor->moveSafePose(wp, 1000, "GLOBAL-GUIDE");
+            } else {
+                const auto& wp = search_waypoints[search_idx % search_waypoints.size()];
+                ++search_idx;
+                (void)executor->moveSafePose(wp, 1000, "SEARCH");
+            }
         }
 
         app.pushRawDetections(std::move(dets_for_app), cf.timestamp_ms, 1);
@@ -747,11 +1212,103 @@ int main(int argc, char** argv) {
             last_state = cur_state;
         }
 
+        // Objective Global-Eye Light-On / Light-Off verification
+        const uint8_t cur_light_pct = executor->currentLightPercent();
+        if (cur_light_pct == 0 && gobs_copy.valid && !gobs_copy.gray.empty() && !verified_light_on) {
+            baseline_global_gray = gobs_copy.gray.clone();
+            if (!snap_prefix.empty() && !saved_global_before && !gobs_copy.hud_bgr.empty()) {
+                cv::imwrite(snap_prefix + "_global_before.jpg", gobs_copy.hud_bgr);
+                saved_global_before = true;
+            }
+        }
+        if (prev_light_pct == 0 && cur_light_pct > 0) {
+            light_on_since_ms = now_ms;
+            verified_light_on = false;
+        } else if (prev_light_pct > 0 && cur_light_pct == 0) {
+            light_off_since_ms = now_ms;
+            verified_light_off = false;
+        }
+        prev_light_pct = cur_light_pct;
+
+        if (cur_light_pct > 0 && !verified_light_on && (now_ms - light_on_since_ms) >= 900 &&
+            gobs_copy.valid && !gobs_copy.gray.empty() && !baseline_global_gray.empty() &&
+            gobs_copy.gray.size() == baseline_global_gray.size() &&
+            gobs_copy.gray.isContinuous() && baseline_global_gray.isContinuous()) {
+            const std::size_t npix =
+                static_cast<std::size_t>(gobs_copy.gray.rows) *
+                static_cast<std::size_t>(gobs_copy.gray.cols);
+            light_on_metrics = luma::perception::evaluateLightChange(
+                baseline_global_gray.data, gobs_copy.gray.data, npix);
+            lit_global_gray = gobs_copy.gray.clone();
+            verified_light_on = true;
+            std::cout << std::fixed << std::setprecision(2)
+                      << "[LIGHT-VERIFY-ON] mean=" << light_on_metrics.mean_before << "->"
+                      << light_on_metrics.mean_after << " (delta=" << light_on_metrics.delta_mean
+                      << ") p95=" << light_on_metrics.p95_before << "->"
+                      << light_on_metrics.p95_after << " (delta=" << light_on_metrics.delta_p95
+                      << ") confirmed=" << (light_on_metrics.confirmed_on ? "YES" : "NO") << "\n";
+            if (!snap_prefix.empty()) {
+                if (!gobs_copy.hud_bgr.empty()) {
+                    cv::imwrite(snap_prefix + "_global_light_on.jpg", gobs_copy.hud_bgr);
+                }
+                cv::Mat wrist_lit = cf.bgr.clone();
+                drawBrainHud(wrist_lit, det_frame, cur_state, cur_light_pct, lux_override,
+                             frame_slot.droppedCount(), app.stats(), execute);
+                cv::imwrite(snap_prefix + "_wrist_lit.jpg", wrist_lit);
+            }
+        }
+
+        // Optional auto-stop after verifying lamp ON + servo tracking for S seconds
+        if (simulate_stop_after_lit_sec > 0 && verified_light_on && !sim_stop_fired &&
+            cur_light_pct > 0 &&
+            (now_ms - light_on_since_ms) >= simulate_stop_after_lit_sec * 1000) {
+            sim_stop_fired = true;
+            luma::skills::VoiceCommandEvent vstop{};
+            vstop.timestamp_ms = now_ms;
+            vstop.type = luma::skills::VoiceCommandType::kStop;
+            app.pushVoiceCommand(vstop);
+            std::cout << "[SIM-STOP] Injected kStop after " << simulate_stop_after_lit_sec
+                      << "s lit to verify lamp OFF & safe return\n";
+        }
+
+        if (cur_light_pct == 0 && verified_light_on && !verified_light_off &&
+            (now_ms - light_off_since_ms) >= 900 && gobs_copy.valid && !gobs_copy.gray.empty() &&
+            !lit_global_gray.empty() && gobs_copy.gray.size() == lit_global_gray.size() &&
+            gobs_copy.gray.isContinuous() && lit_global_gray.isContinuous()) {
+            const std::size_t npix =
+                static_cast<std::size_t>(gobs_copy.gray.rows) *
+                static_cast<std::size_t>(gobs_copy.gray.cols);
+            light_off_metrics = luma::perception::evaluateLightChange(
+                gobs_copy.gray.data, lit_global_gray.data, npix);
+            verified_light_off = true;
+            std::cout << std::fixed << std::setprecision(2)
+                      << "[LIGHT-VERIFY-OFF] mean_lit=" << light_off_metrics.mean_after
+                      << "->off=" << light_off_metrics.mean_before
+                      << " (drop=" << light_off_metrics.delta_mean
+                      << ") p95_drop=" << light_off_metrics.delta_p95
+                      << " confirmed_off=" << (light_off_metrics.confirmed_on ? "YES" : "NO")
+                      << "\n";
+            if (!snap_prefix.empty() && !gobs_copy.hud_bgr.empty()) {
+                cv::imwrite(snap_prefix + "_global_light_off.jpg", gobs_copy.hud_bgr);
+            }
+        }
+
         if (mjpeg_port > 0 || !snap_prefix.empty()) {
-            drawBrainHud(cf.bgr, det_frame, cur_state, executor->currentLightPercent(),
+            drawBrainHud(cf.bgr, det_frame, cur_state, cur_light_pct,
                          lux_override, frame_slot.droppedCount(), app.stats(), execute);
             if (mjpeg_port > 0) {
-                mjpeg_server.updateFrame(cf.bgr);
+                if (gobs_copy.valid && !gobs_copy.hud_bgr.empty()) {
+                    cv::Mat g_resized;
+                    const int target_h = cf.bgr.rows;
+                    const int target_w = std::max(
+                        1, (gobs_copy.hud_bgr.cols * target_h) / std::max(1, gobs_copy.hud_bgr.rows));
+                    cv::resize(gobs_copy.hud_bgr, g_resized, cv::Size(target_w, target_h));
+                    cv::Mat combined;
+                    cv::hconcat(g_resized, cf.bgr, combined);
+                    mjpeg_server.updateFrame(combined);
+                } else {
+                    mjpeg_server.updateFrame(cf.bgr);
+                }
             }
             if (!snap_prefix.empty()) {
                 if (!saved_init_snap) {
@@ -770,6 +1327,16 @@ int main(int argc, char** argv) {
         std::cout << "[SNAP] Saved to " << snap_prefix << "_init.jpg and _latest.jpg\n";
     }
 
+    if (audio_frontend != nullptr) {
+        audio_frontend->stop();
+    }
+    global_running.store(false, std::memory_order_release);
+    if (global_thread.joinable()) {
+        global_thread.join();
+    }
+    if (global_cam_ready) {
+        global_cap.release();
+    }
     cap_running.store(false, std::memory_order_release);
     frame_slot.close();
     if (cap_thread.joinable()) {
@@ -781,15 +1348,33 @@ int main(int argc, char** argv) {
     std::cout << "[SUMMARY] final_state=" << luma::skills::readingStateName(app.currentState())
               << " ever_saw_book=" << (ever_saw_book ? 1 : 0)
               << " light=" << static_cast<int>(executor->currentLightPercent()) << "%"
+              << " light_verify_on=" << (verified_light_on && light_on_metrics.confirmed_on ? 1 : 0)
+              << " light_verify_off="
+              << (verified_light_off && light_off_metrics.confirmed_on ? 1 : 0)
               << " scenes=" << final_stats.scenes_processed
               << " vlm=" << final_stats.vlm_requests << "/" << final_stats.vlm_results
               << " cmds=" << final_stats.cmds_dispatched
               << " servo=" << final_stats.servo_steps
-              << " dropped=" << frame_slot.droppedCount()
-              << " pose=(" << final_pose.x_mm << "," << final_pose.y_mm << "," << final_pose.z_mm
+              << " dropped=" << frame_slot.droppedCount();
+    if (audio_frontend != nullptr) {
+        const auto kws_s = audio_frontend->stats();
+        std::cout << " kws_triggers=" << kws_s.kws_triggers
+                  << " kws_gated=" << kws_s.frames_gated_half_duplex
+                  << " kws_xruns=" << kws_s.xrun_recoveries;
+    }
+    if (speaker != nullptr) {
+        const auto tts_s = speaker->stats();
+        std::cout << " tts_spoken=" << tts_s.spoken_count
+                  << " tts_err=" << tts_s.audio_errors
+                  << " tts_synth_err=" << tts_s.synth_errors;
+    }
+    std::cout << " pose=(" << final_pose.x_mm << "," << final_pose.y_mm << "," << final_pose.z_mm
               << ",P=" << final_pose.pitch_deg << ")\n";
 
     app.stop();
+    if (speaker != nullptr) {
+        speaker->stop();
+    }
     mjpeg_server.stop();
     cap.release();
     std::cout << "[DONE] Clean shutdown.\n";

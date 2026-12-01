@@ -1,4 +1,5 @@
 #include "luma/algo/debouncer.hpp"
+#include "luma/algo/global_hand_eye.hpp"
 #include "luma/algo/visual_servo.hpp"
 #include "test_framework.hpp"
 
@@ -162,6 +163,41 @@ LUMA_TEST(VisualServoProportionalStepAndClamp) {
     LUMA_EXPECT_TRUE(res_ext.should_move);
     LUMA_EXPECT_TRUE(nearEq(res_ext.next_pose.y_mm, -5.0f));
     LUMA_EXPECT_TRUE(nearEq(res_ext.next_pose.x_mm, 195.0f));
+}
+
+LUMA_TEST(GlobalHandEyeMapperLinearBoundsAndSweep) {
+    luma::algo::GlobalHandEyeConfig cfg{};
+    cfg.x_at_u0_mm = 180.0f;
+    cfg.x_at_u1_mm = 260.0f;
+    cfg.y_at_v0_mm = 40.0f;
+    cfg.y_at_v1_mm = -100.0f;
+    cfg.swap_xy = false;
+    cfg.min_confidence = 0.25f;
+
+    luma::algo::GlobalHandEyeMapper mapper(cfg);
+
+    // Reject low confidence or NaN
+    LUMA_EXPECT_FALSE(mapper.mapNormalizedPoint(0.5f, 0.5f, 0.10f).has_value());
+    LUMA_EXPECT_FALSE(
+        mapper.mapNormalizedPoint(std::numeric_limits<float>::quiet_NaN(), 0.5f, 0.90f).has_value());
+
+    // Center (0.5, 0.5) -> X=220, Y=-30
+    const auto center = mapper.mapNormalizedPoint(0.5f, 0.5f, 0.80f);
+    LUMA_EXPECT_TRUE(center.has_value());
+    LUMA_EXPECT_TRUE(nearEq(center->x_mm, 220.0f));
+    LUMA_EXPECT_TRUE(nearEq(center->y_mm, -30.0f));
+
+    // Out-of-range coordinates clamp to [0, 1]
+    const auto clamped = mapper.mapNormalizedPoint(1.8f, -0.4f, 0.90f);
+    LUMA_EXPECT_TRUE(clamped.has_value());
+    LUMA_EXPECT_TRUE(nearEq(clamped->x_mm, 180.0f));
+    LUMA_EXPECT_TRUE(nearEq(clamped->y_mm, -100.0f));
+
+    // Local sweep builds 5 bounded waypoints starting at center
+    const auto sweep = mapper.buildLocalSweep(*center);
+    LUMA_EXPECT_EQ(sweep.size(), std::size_t{5});
+    LUMA_EXPECT_TRUE(nearEq(sweep[0].x_mm, 220.0f));
+    LUMA_EXPECT_TRUE(nearEq(sweep[0].y_mm, -30.0f));
 }
 
 LUMA_TEST_MAIN()

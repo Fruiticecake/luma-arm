@@ -242,9 +242,13 @@ ReadingStepOutput ReadingAssistSM::onSceneState(const core::SceneStateMsg& scene
                 book_lost_since_ms_.reset();
             }
 
-            if (scene.has_person == 0) {
-                if (!person_lost_since_ms_.has_value()) {
-                    person_lost_since_ms_ = now_ms;
+            if (cfg_.require_person_during_tracking) {
+                if (scene.has_person == 0) {
+                    if (!person_lost_since_ms_.has_value()) {
+                        person_lost_since_ms_ = now_ms;
+                    }
+                } else {
+                    person_lost_since_ms_.reset();
                 }
             } else {
                 person_lost_since_ms_.reset();
@@ -253,7 +257,7 @@ ReadingStepOutput ReadingAssistSM::onSceneState(const core::SceneStateMsg& scene
             const bool book_timeout = book_lost_since_ms_.has_value() &&
                                       (now_ms - *book_lost_since_ms_) >= cfg_.book_lost_confirm_ms;
             const bool person_timeout =
-                person_lost_since_ms_.has_value() &&
+                cfg_.require_person_during_tracking && person_lost_since_ms_.has_value() &&
                 (now_ms - *person_lost_since_ms_) >= cfg_.person_lost_confirm_ms;
             if (book_timeout || person_timeout) {
                 enterRetreating(out, now_ms, "看书结束，晚安");
@@ -490,7 +494,7 @@ ReadingStepOutput ReadingAssistSM::onTick(core::SteadyMs now_ms) {
             const bool book_timeout = book_lost_since_ms_.has_value() &&
                                       (now_ms - *book_lost_since_ms_) >= cfg_.book_lost_confirm_ms;
             const bool person_timeout =
-                person_lost_since_ms_.has_value() &&
+                cfg_.require_person_during_tracking && person_lost_since_ms_.has_value() &&
                 (now_ms - *person_lost_since_ms_) >= cfg_.person_lost_confirm_ms;
             if (book_timeout || person_timeout) {
                 enterRetreating(out, now_ms, "看书结束，晚安");
