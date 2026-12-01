@@ -18,6 +18,10 @@
 | `ISS-006` | 2026-11-30 | `perception/hal` | 🟢 已根治 | 全局 MIPI 相机 `/dev/video62`（IMX415）冷启动首帧全黑噪点 | `CS-008` / `PP-006`（GStreamer 3A 预热丢 25 帧 / `802ms` 首帧清晰出图） |
 | `ISS-007` | 2026-11-30 | `ops/hal` | 🟡 已规避 | RK3588 USB Wi-Fi 空闲休眠导致 SSH/SCP 偶发假死超时 | `CS-008` / `PP-006`（`COM8` 有线串口唤醒 + SSH/板端命令双超时红线） |
 | `ISS-008` | 2026-11-30 | `hal/algo` | 🟢 已根治 | `PosixSerialTransport` 缺 `9600` 标准波特率 + 俯拍伺服 `x_sign` 反向 + 负载断触排查 | `CS-008` / `PP-006`（全默认参数跑通真灯 22 步居中，IMX415 同位姿实证亮/灭） |
+| `ISS-009` | 2026-11-30 | `hal/perception` | 🟡 已规避 | RK3588 `ES8388` 驱动将 `0x17` 设为 `0x1c` 致放音倍频刺耳噪音、默认关外放、仅左声道有麦与近场串扰 | Stage 1 频谱实证 + Stage 2/3 自动写 `0x17=0x18`/`L` 抽取/半双工门控（`CS-009` / `PP-007`） |
+| `ISS-010` | 2026-11-30 | `hal/perception` | 🟢 已根治 | ALSA 采集 `PREPARED` 空等超时、连播 `drain()` 后 `SETUP/-EBADFD` 与 DAPM 自动关功放及 KWS 声学标定 | `CS-009` / `PP-007`（Exp 1–4 实测全过：3/3 召回、0 自激、0 XRUN、`VmHWM=380.4 MiB`） |
+| `ISS-011` | 2026-12-01 | `hal` | 🟢 已根治 | RK3588 冷重启后喇叭仅“滴”一声无语音、麦克风全零/单极性失真（`snd_ctl` 命名错配 + `i2c-7` `-ENXIO` 丢写致 `0x08=0x80`/`0x04=0xc0`/`0x0c=0x06`） | [alsa_audio_device.cpp](../src/hal/alsa_audio_device.cpp) 全双工读回校验自愈 + 死 ADC 看门狗 |
+| `ISS-012` | 2026-12-01 | `execution/hal` | 🟢 已根治 | `vits-melo-tts-zh_en` 中英混读 `"我是 Luma"` 子句坍塌为 `-77dB` 静音 + 热路径 `i2c_fix_count=414` 欠载环 + 3.5mm 耳机麦接右声道 `Headset Mic` 与板载左声道 `Main Mic` 物理分离 | `normalizeTtsTextForZhEn()` + `applyFastPlaybackLock()` 3-pass 无阻塞锁 + 双摄端到端闭环实测 |
 
 ---
 
@@ -66,3 +70,47 @@
 - **现象**：① 接入 `LCUS-1` USB 继电器（`/dev/ttyUSB1`，CH340，`9600 bps` 8N1）时，`PosixSerialTransport::open()` 因 `toTermiosBaud` 仅映射 `115200~1500000` 返回 `kInvalidArg`；② 首次真机闭环试跑（默认 `--x-sign 1.0`）时，机械臂在书本位于画面上方（`dy=-0.564`）时反向缩回（`X: 220 → 85`），导致书本移出视野上沿；③ 串口回执 `A0 01 01 A2` 已通且继电器红灯/吸合声正常，但复核 IMX415 全局视角发现夹爪前端 LED 灯珠未亮，经现场排查定位为负载侧接线断触。
 - **根因**：① `toTermiosBaud` 遗漏 `9600/19200/38400/57600` 等低速外设标准波特率；② 腕部相机在 `Pitch=-45°` 俯拍伴读姿态（`--rotate 0`）下，画面上沿（`dy < 0`）对应机械臂前伸方向（`+X`），故 `raw_dx = x_sign * kp_x * dy_norm` 需要 `x_sign = -1.0` 才能负负得正前伸居中；③ `LCUS-1` 负载侧线缆断触导致干接点闭合后灯盘未得电。
 - **处理与实测验证**：① 在 [posix_serial_transport.cpp](../src/hal/posix_serial_transport.cpp) 补齐 `B9600/B19200/B38400/B57600` 并在 [test_lcus_relay_light.cpp](../tests/hal/test_lcus_relay_light.cpp) 增加 `H03_PosixSerialAcceptsStandardBaudrates` 校验，WSL 三矩阵（ASan/TSan/Release）与 RK3588 均 **12/12 全绿**；② 将 [luma_brain_demo.cpp](../tools/luma_brain_demo.cpp) 默认 `x_sign` 校准为 `-1.0f`；③ 修复负载断触后，以默认参数执行 `--execute --assume-person --auto-search --relay-serial /dev/ttyUSB1` 一次跑通完整物理闭环（`initial=OFF` → 寻书观察 → `[RELAY] -> ON` 点亮真实暖光 LED 灯盘 → **22 步**伺服居中：`X: 270.0 → 400.0`，`Y: -22.0 → -8.1`，`dx: -0.070 → -0.024` 进死区，`dy: -0.255 → -0.154`，受 `SafetyGuard x_max=400mm` 保护，`book 0.66`，`dropped=0`），并经 IMX415 同位姿实拍验证开灯（灯盘耀眼发光）vs 关灯（灯珠彻底熄灭）。
+
+### `ISS-009`｜RK3588 `ES8388` `0x17=0x1c` 格式错位噪音、默认闭喇叭与单边左声道拾音（🟡 已规避）
+- **现象与实测根因**：
+  1. **扬声器全频段刺耳噪音主因（闭环 FFT 实锤）**：Linux 6.1.141 `ES8323` 驱动在每次 `hw_params` 准备播放时将 `7-0011` 寄存器 `0x17 (DACCONTROL1)` 设为 **`0x1c`**（`DACWL=16bit` 但 `DACFORMAT=100` 非法值），导致 16-bit I²S 符号位/字长错位，输入 `800 Hz` 纯正弦被扭曲成 **`1600 Hz (96.1%)`** 满幅倍频噪音（`-35.0 dB`），即使把音量降到 `-48 dB` 仍刺耳；`S24_LE` 同样被扭曲为 `1800 Hz (99.0%)`。播音期间通过 `/dev/i2c-7` 将 `0x17` 修正为 **`0x18`**（标准 16-bit I²S）后，`1600 Hz` 失真瞬间消失（底噪降 `22.4 dB` 还原纯 `800 Hz`）；随后复测 C 大调音乐盒琶音 4 音精准还原（`530/1040`、`665/1325`、`785/1565`、`1040/2090 Hz`），标准人声 `Front_Center` 录得清晰 `+14.7 dB` 语音频段包络（`clip=0`）；
+  2. **声卡编号与偶发 I2C `-ENXIO`**：`rockchip-es8388` 位于 **`card 1`**（`card 0` 为只录 `rockchiphdmiin`）；`wireplumber` 仅占 `controlC1..3` 不锁 PCM；`7-0011` 在 `i2c-7` 启停期间偶发返回 `-6 (-ENXIO)`；
+  3. **出厂默认闭喇叭**：`'Headphone Jack'` 为 `on` 导致 `'Speaker'` 与 `'spk switch'` 默认均为 `off`，须显式开启，舒适音量档为 `Output 1/2 = 22`（`0x17=0x18` 消噪后）或 `12~18`、`PCM = 176~186`、`3D Mode = 'No 3D  '`；
+  4. **单边左声道拾音与近场串扰**：`hw:CARD=rockchipes8388,DEV=0` 原生仅支持 `2ch (8~96kHz, S16_LE/S24_LE)`，板载咪头仅接 **左声道 `L`**（默认增益下 `L=-66.56 dBFS` vs `R=-89.46 dBFS`）；`Left Channel=6 (+18 dB)` 下 48kHz 稳态底噪 `-59.13 dBFS`、`dc=-2.44`，`--period-size=960 --buffer-size=3840`（20ms）5s 采音 **240000 帧、0 XRUN**（冷启动零帧窗在 48kHz 下为 `69.83ms`、16kHz 下为 `~200ms`）；全双工播放时左声道回采抬升 `+15~38 dB`；
+  5. **生态缺口**：板端与 WSL 均缺 `libasound2-dev`（`/usr/include/alsa/asoundlib.h`），板端缺离线 `sherpa-onnx` / `piper`。
+- **工程规避基线**：① 统一使用 `hw:CARD=rockchipes8388,DEV=0`（`48kHz 2ch S16_LE`）打开双工，播放由 `AlsaAudioDevice` 在 `snd_pcm_prepare()` 后通过 `/dev/i2c-7`（`0x11`）写入 `0x17 = 0x18` 同步通过 `snd_ctl` 自动置位 `'Speaker'`/`'spk switch'`；② 拾音抽取左声道 `L` 并做 `48k→16k` 降采样、丢弃首 `~250ms` 启动窗；③ Stage 3 已落地播报期半双工静音门控与 `300ms` 尾音消散冷却窗，实测邻近喇叭场景自激清零。
+
+### `ISS-010`｜ALSA 全双工状态机隐式卡死、DAPM 自动闭喇叭与端侧 KWS 声学标定（🟢 已根治）
+- **现象与真机排查根因**：
+  1. **采集流 `PREPARED` 空等超时**：`AlsaAudioDevice::open()` 仅调 `snd_pcm_prepare()`；对 `SND_PCM_STATE_PREPARED` 态录音句柄直接 `snd_pcm_wait()` 不会自动启动 DMA 采集而持续超时。须在 `readFrames()` 检测到 `SND_PCM_STATE_PREPARED` 时显式调用 `snd_pcm_start()`；
+  2. **连播 `drain()` 后 `-EBADFD` 与 DAPM 自动关功放**：`AsyncTtsSpeaker` 在 `close_when_idle=false` 连续播报时，每次 `drain()` 使 ALSA 流退回 `SND_PCM_STATE_SETUP`，导致下一句 `snd_pcm_writei()` 返回 `-EBADFD`；且 Rockchip ES8388 内核 DAPM 在 `snd_pcm_drain()` / `snd_pcm_close()` 后会自动将混音器 `'spk switch'` 翻回 `[off]`，导致后续语音全部静音（回采峰值从 `-22 dBFS` 骤降至 `-46 dBFS` 底噪）；
+  3. **KWS 模型选型、拼音声调与 TTS 增益标定**：① 旧版 `wenetspeech-3.3M-2024-01-01-mobile` 在默认 `score=1.5, thresh=0.25` 下即使直喂清晰 TTS WAV 也漏检，改用 `sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20`（`chunk-8-left-64` FP32，`max_active_paths=8, score=3.5, threshold=0.05`）并修正“续”拼音后召回大幅跃升；② 单 keyword 过高 `:score` 偏置（`:4.5`）在窄波束下会饿死其余词；3 音节短词（如“停下来”）在房间混响下置信度偏低，采用 4 音节高区分度指令（`你好小智` / `关闭台灯` / `恢复伴读`）并针对 `vits-melo-tts-zh_en` 原始峰值偏低（`0.11~0.16`）将默认 `tts_gain` 校为 `1.2`（仍无削顶）。
+- **处理与实测验证**：在 [alsa_audio_device.cpp](../src/hal/alsa_audio_device.cpp) 补齐 `readFrames()` `snd_pcm_start()`、`writeFrames()` `SETUP/-EBADFD` 重准备及 `snd_ctl` 自动置位 `'Speaker'`/`'spk switch'`；升级 FP32 `chunk-8` KWS 默认参数并在 RK3588 真机完成 4 项实证（Exp 1 静噪 10s `0` 误触发 `0 XRUN`；Exp 2 闭环召回 `3/3` `0` 音频错误；Exp 3 半双工 A/B 证伪关门控 `2` 次自激 vs 开门控 `0` 自激、`267840` 帧排空 `0 XRUN`、冷却后自动恢复，`411.6 MiB`；Exp 4 `luma_brain_demo` 同进程 RKNPU + TTS + KWS 实测 `scenes=430, dropped=0, kws_triggers=2, kws_xruns=0, VmHWM=380.4 MiB`）。
+
+### `ISS-011`｜RK3588 冷重启后喇叭仅“滴”一声无声、麦克风全零或单极性失真（🟢 已根治）
+- **现象**：用户作为第一位实操者在板子冷重启后按 [demo-guide.md](./demo-guide.md) 跑音频探针，出现：① 扬声器只“滴”一声功放上电响、无任何语音；② 麦克风持续采到全零（`-96.0 / -180.0 dBFS`）或极微弱单极性垃圾（`min=0, max=31`, `-88.9 dBFS`），无法触发 KWS。
+- **硅片级实测根因（3 重叠加）**：
+  1. **ALSA 底层控制名错配**：Simple Mixer `'Speaker'` 在底层 `snd_ctl` 的真实名称是 **`"Speaker Switch"`**（不是 `"Speaker"`），导致原 `setBoolCtl("Speaker", 1)` 静默失败，而 `"spk switch"` 生效（打开功放产生“滴”一声），DAC 路径仍停在 `'Headphone Switch'=1, 'Speaker Switch'=0`；
+  2. **`i2c-7` 约 25% 偶发 `-ENXIO (-6)` NACK 丢写**：`ES8388 (7-0011)` 与 `IMX415 (7-001a)` 共享 `i2c-7`，内核 `ES8323` 驱动单次 I2C 写无重试（`dmesg` 实证 `0x02/0x03/0x04/0x08/0x0c/0x17` 频繁报 `-6`），使芯片冷启动后滞留在 **`0x08=0x80`（I²S Master 模式，与 RK3588 I2S0 时钟冲突致录音全零）**、**`0x04=0xc0`（DAC 断电）**、**`0x03=0x09`（MICBIAS 关闭）**、**`0x0c=0x06`（ADC 误入 20-bit DSP 模式，符号位错位致 `min=0, max=31`）**；
+  3. **全双工并发写覆写**：播音开启 `hw_params` 时内核驱动会顺带写乱共享寄存器 `0x03/0x08/0x0c`，而此前 `applyEs8388I2cFix()` 在 `kCapture` 方向直接跳过，且 `readFrames()` 无死 ADC 检测。
+- **根治方案与冷启动模拟实证**：
+  - 在 [alsa_audio_device.cpp](../src/hal/alsa_audio_device.cpp) 落地：**①** 修正精确 `snd_ctl` 控制名（`"Headphone Switch"=0`、`"Speaker Switch"=1`、`"spk switch"=1`、`"Main Mic Switch"=1`、`"Capture Mute"=0`、`"Left Channel Capture Volume"=6`）；**②** 引入全局互斥锁保护的读前检查 + 读回校验重试 `writeEs8388RegVerified()`，在播音与录音启流/运行沿同步锁死全双工寄存器基线（`0x08=0x00`、`0x03=0x00`、`0x04=0x3c`、`0x09=0x66`、`0x0a=0xf8`、`0x0b=0x82`、`0x0c=0x0c`、`0x0d=0x02`、`0x10/0x11/0x16=0x00`、`0x17=0x18`、`0x18/0x19=0x02`、`0x02=0x00`，仅录音启流执行 `0x02: 0x55→0x00` 复位状态机）；**③** 在 `readFrames()` 加入死 ADC 看门狗（连续 8 个 20ms 分片出现 `min>=0 && max<=32` 全零或单极性异常自动自愈，1s 限频）。
+  - **实机验证**：人工将混音器全部破坏回冷启动状态（`Headphone on, Speaker off, spk switch off, Left Channel 0`）后直接运行程序，零人工 `amixer` 干预即自动恢复 `rms=-51.4 dBFS`（`0 XRUN`）与全双工大音量人声回采（`peak_rms=-11.1 dBFS`、`audio_err=0`）。
+
+### `ISS-012`｜MeloTTS 中英混句静音坍塌、热路径欠载环与 3.5mm 耳机麦物理路由差异（🟢 已根治）
+- **现象与根因**：
+  1. **TTS 丢掉 `"我是 Luma"`**：对 `vits-melo-tts-zh_en` 合成波形按 0.25s 分箱能量实测，发现虽然 `lexicon.txt` 含小写 `luma`，但中文句中短混排子句 `"我是 Luma，"` 在 ONNX 合成端直接坍塌为 **`-77 dB` 纯静音**（整句缩短 `0.6s`：`3.42s` vs 纯中文 `"我是露玛"` `4.01s`）；
+  2. **播音热路径 `i2c_fix_count=414` 欠载环**：在 `writeFrames()` 内调用含 `snd_ctl` 与 15 寄存器读写的完整 `applyEs8388I2cFix()`，超过 80ms ALSA 缓冲触发 `-EPIPE` 自我放大；
+  3. **3.5mm 耳机麦无响应**：RK3588 设备树 `rockchip,audio-routing` 将 `Main Mic`（板载硅麦）接 `LINPUT`（左声道），而 `Headset Mic`（3.5mm 耳机麦）接 `RINPUT`（右声道且默认关）；接入 3.5mm 耳机后对着耳机麦说话不会被左声道板载麦采集。
+- **根治与实测验收**：
+  - 在 [tts_engine.cpp](../src/execution/tts_engine.cpp) / [sherpa_tts_engine.cpp](../src/execution/sherpa_tts_engine.cpp) 新增 `normalizeTtsTextForZhEn()`（中文语境整词 `"Luma"`→`"露玛"`，英文语境保持原词，新增单测 `T05`），实测 `"你好，我是 Luma..."` 完整输出 **`4008 ms`** 无丢句；
+  - 在 [alsa_audio_device.cpp](../src/hal/alsa_audio_device.cpp) 拆分冷启动全量自愈与热路径 3 寄存器 `applyFastPlaybackLock()`（零 `sleep`、播放缓冲扩至 `160ms`、静音前导 `120ms`），`i2c_fix_count` 从 **`414 → 2`**（0 欠载），800Hz 闭环 FFT 实证纯 **`800 Hz (1.00)`** 零失真，`你好露玛`（`2051ms`）与 `恢复伴读`（`2406ms`）声学回环均命中；
+  - 落地 `GlobalHandEyeMapper`（[global_hand_eye.cpp](../src/algo/global_hand_eye.cpp)）、`evaluateLightChange()`（[scene_builder.cpp](../src/perception/scene_builder.cpp)）与 [luma_brain_demo.cpp](../tools/luma_brain_demo.cpp) **一脑双摄双核 NPU（Core 0 腕部 + Core 1 全局）+ 模拟唤醒 + 客观全局验灯**；RK3588 真机 `--execute` 30s 全闭环实测一次通过：初始折叠态 0 书 → 唤醒寻书 → 腕部锁定（`book 0.77`）→ 开真灯 + 播报 → 全局眼确认亮灯（`p95: 149→195, delta=+46, confirmed=YES`）→ 12 步伺服居中（`X: 220→344.1, dx: +0.206→+0.027`）→ 6s 后关灯归位 → 全局眼确认灯灭（`p95_drop=49, confirmed_off=YES`）。
+
+### `ISS-013`｜长跑多轮后 TTS 静默与伴读态暖光反光误判离席关灯（🟢 已根治）
+- **现象与根因**：
+  1. **多轮运行后 TTS 无声（机械臂与灯仍正常）**：`AsyncTtsSpeaker` 默认 `close_when_idle=true`，每轮播报后关闭 ALSA，下轮重新 `open()` 时 `applyEs8388I2cFix()` 要求 15 个 ES8388 寄存器（含 10 个录音共享寄存器）全部通过 `i2c-7` 校验；当全局眼 IMX415 持续占用 `i2c-7` 引发偶发 `-ENXIO` 时，任一非关键录音寄存器失败就会让播音 `open()` 直接返回 `kIoError` 且无重试，导致该轮语音被静默吞掉；
+  2. **看书中易误判离席关灯**：`ReadingAssistConfig` 原默认 `book_lost_confirm_ms=5000` 且在 `kIlluminatingTrack` 仍无条件校验 `person_lost_confirm_ms=8000`；实机开暖光灯后反光与翻页遮挡易将腕部 `book` 置信度瞬时拉低至 `0.20~0.30`，叠加腕部近景看不到全身 `person`，导致看书途中频繁退回关灯。
+- **根治方案**：
+  - **音频长跑自愈**：[alsa_audio_device.cpp](../src/hal/alsa_audio_device.cpp) 播音 `open()` 仅对 6 个关键播音寄存器（`0x08/0x17/0x18/0x19/0x04/0x02`）执行 25 次强校验，共享录音寄存器改为尽力自愈不阻断播音；热路径 `applyFastPlaybackLock()` 增加 `0x19=0x02` 解静音保护；[tts_engine.cpp](../src/execution/tts_engine.cpp) 为 `open()` 增加 3 次×60ms 瞬态重试并在写失败时主动关闭旧句柄（新增单测 `T06`），[luma_brain_demo.cpp](../tools/luma_brain_demo.cpp) 在 `[SUMMARY]` 输出 `tts_spoken/tts_err` 可观测指标。
+  - **书本优先 + 滞回防眩光**：[reading_assist_sm.hpp](../include/luma/skills/reading_assist_sm.hpp) / [reading_assist_sm.cpp](../src/skills/reading_assist_sm.cpp) 默认 `require_person_during_tracking=false`、`book_lost_confirm_ms=18000`（见书即保灯、合书 18s 或语音指令才退场，新增单测 `R09`）；[luma_brain_demo.cpp](../tools/luma_brain_demo.cpp) 新增 `--track-conf`（默认 `0.18`）与 `--book-lost-ms`（默认 `18000`），进入 `kIlluminatingTrack` 后对 `book` 实施双阈值施密特滞回（入场 `0.30` / 维持 `0.18`）。

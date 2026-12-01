@@ -16,6 +16,7 @@
 | `CS-006` | 移动语义与热路径 | **严禁对仍需保留的共享容器误用 `std::move`；热路径读多写少去拷贝改用 COW 快照** | `InProcEventBus::publish()` 实踩排障 |
 | `CS-007` | 视觉管线与硬件 I/O | **采集/控制解耦防旧帧过冲；旁路推流锁外编码+`MSG_NOSIGNAL`；串口容忍 MCU 复位窗** | Day 3 RKNPU + `/dev/video81` + `MjpegStreamServer` 联调 |
 | `CS-008` | 外设 HAL 与传感预热 | **串口全标准波特率映射 + 开关执行器幂等去重 + MIPI 3A 有界预热丢帧 + 伺服极性真机闭环标定** | Day 5 LCUS-1 继电器 + IMX415 + 俯拍伺服真机收口 |
+| `CS-009` | 全双工音频与半双工门控 | **ALSA 采放状态机自恢复 + 硬件路由 `snd_ctl` 自保持 + 持续排空型半双工静音门控与 KWS 流全量重置** | Stage 3 离线 `sherpa-onnx` KWS 唤醒/打断与防自激联调 |
 
 ---
 
@@ -117,3 +118,17 @@
   3. MIPI/GStreamer 相机打开后执行受帧数与 `steady_clock` 双重上限约束的预热丢帧（如最多 25 帧 / `1500ms`），避免启动死等同时确保送入感知环的首帧已曝光收敛；
   4. 任何外设姿态变更后必须留存启动前/收敛后对照快照，核验误差单调收敛而非发散，再固化默认极性参数。
 - **权衡代价**：MIPI 相机启动增加约 `0.8s` 冷启动预热耗时，换取首帧即达标曝光与状态机零冷启动误触发。
+
+---
+
+### `CS-009`｜ALSA 全双工状态机自恢复、驱动开关自保持与持续排空型半双工门控
+
+- **背景与实踩痛点**：
+  1. ALSA 录音句柄 `snd_pcm_prepare()` 后处于 `SND_PCM_STATE_PREPARED`，直接 `snd_pcm_wait()` 会持续超时；播音句柄 `snd_pcm_drain()` 后退回 `SND_PCM_STATE_SETUP`，若未重新 `prepare` 而直接 `snd_pcm_writei()` 会返回 `-EBADFD`；
+  2. 嵌入式 Codec 驱动（如 Rockchip ES8388 DAPM）常在流排空或关闭时自动复位寄存器或混音器开关（`0x17` 变回 `0x1c`、`'spk switch'` 翻回 `off`），靠启动前一次性 `amixer` 脚本极易在第二句播报时静默失效；
+  3. 当麦克风紧邻扬声器时，播报期的近场回声会触发语音自激；但若采用“播音期间暂停 `readFrames()`”的朴素做法，20ms 声卡硬件环会瞬间溢出 XRUN 并在恢复瞬间喷出过期回声碎片；若通过 `perception` 直接 `#include <luma/execution/*>` 查 TTS 状态，又会破坏 `ADR-008` 单向无环依赖。
+- **标准写法**：
+  1. `AlsaAudioDevice`（[alsa_audio_device.cpp](../src/hal/alsa_audio_device.cpp)）在 `readFrames()` 对 `PREPARED` 态主动调 `snd_pcm_start()`，在 `writeFrames()` 对 `SETUP` / `-EBADFD` / `-EPIPE` 自动重 `prepare` 并同步执行 I2C 校准与 `snd_ctl` 开关自保持；
+  2. 半双工门控遵循**依赖倒置**（`perception` 通过 `AudioFrontEnd::setMuteGate(MuteGateFn)` 注入判活谓词，零反向依赖 `execution`）；
+  3. 门控期间录音线程**必须继续全速 `readFrames()` 排空硬件环**，仅在软件侧丢弃样本并跳过 KWS 推理；且在门控进入和退出（含 `300ms` 尾音消散冷却窗）两次边沿均执行 KWS 流完整重建复位（`reset()`），同时在冷却结束后继续执行一轮短启动窗或清零特征缓存。
+- **权衡代价**：播音期间与播后 `300ms` 冷却窗内无法通过常规唤醒词打断，属于物理单工/近场防自激的明确权衡（需要播中强制打断时必须额外引入硬件/软件 AEC 回声消除模块）。
