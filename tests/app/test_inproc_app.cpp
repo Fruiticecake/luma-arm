@@ -1,6 +1,8 @@
 #include "luma/app/inproc_app.hpp"
 #include "luma/app/latest_frame_slot.hpp"
 #include "luma/cognition/cloud_vlm_provider.hpp"
+#include "luma/hal/audio_device.hpp"
+#include "luma/perception/kws_engine.hpp"
 #include "test_framework.hpp"
 
 #include <atomic>
@@ -103,6 +105,7 @@ LUMA_TEST(A01_FullStackBedsideReadingE2EWithoutLuxSensor) {
     InProcAppConfig cfg{};
     cfg.lux_override = -1.0f;  // 未接 BH1750，按暗光允许伴读
     cfg.reading_cfg.treat_missing_lux_as_dark = true;
+    cfg.reading_cfg.book_lost_confirm_ms = 5000;
     cfg.enable_auto_tick = false;  // 虚拟时钟下由 pushTick 确定性驱动
 
     InProcApp app(limits, executor, cloud, cfg, [&]() { return fake_now.load(); });
@@ -327,6 +330,96 @@ LUMA_TEST(A05_LatestFrameSlotDropOldestUnderTSan) {
     LUMA_EXPECT_EQ(slot.publishedCount(), static_cast<uint64_t>(300));
     LUMA_EXPECT_TRUE(slot.droppedCount() > 0);
     LUMA_EXPECT_FALSE(consumed.empty());
+}
+
+// ----------------------------------------------------------------------------
+// A06: AudioFrontEnd KWS 唤醒 (kIdle->kOrienting) 与伴读中语音打断 (kIlluminatingTrack->kIdle)
+// ----------------------------------------------------------------------------
+LUMA_TEST(A06_VoiceWakeAndStopInterruptIntegration) {
+    class ScriptedKwsEngine final : public luma::perception::IKwsEngine {
+    public:
+        void arm(std::string kw) {
+            std::lock_guard<std::mutex> lock(mu_);
+            next_kw_ = std::move(kw);
+        }
+        bool isReady() const noexcept override { return true; }
+        uint32_t sampleRateHz() const noexcept override { return 16000; }
+        bool feedAudio(const float*, std::size_t, std::string& out_kw, float& out_score) override {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (next_kw_.empty()) {
+                return false;
+            }
+            out_kw = std::move(next_kw_);
+            next_kw_.clear();
+            out_score = 0.99f;
+            return true;
+        }
+        void reset() noexcept override {}
+
+    private:
+        std::mutex mu_;
+        std::string next_kw_;
+    };
+
+    std::atomic<SteadyMs> fake_now{1000};
+    SafetyLimits limits{};
+    auto executor = std::make_shared<MockArmExecutor>(limits);
+    InProcAppConfig cfg{};
+    cfg.lux_override = -1.0f;
+    cfg.enable_auto_tick = false;
+
+    InProcApp app(limits, executor, nullptr, cfg, [&]() { return fake_now.load(); });
+    LUMA_EXPECT_TRUE(app.start().ok());
+    LUMA_EXPECT_EQ(app.currentState(), ReadingState::kIdle);
+
+    auto cap_dev = std::make_shared<luma::hal::MockAudioDevice>(2);
+    auto kws = std::make_shared<ScriptedKwsEngine>();
+    luma::perception::AudioFrontEndConfig fe_cfg{};
+    fe_cfg.startup_discard_ms = 0;
+    fe_cfg.trigger_cooldown_ms = 100;
+    fe_cfg.stop_cooldown_ms = 50;
+    fe_cfg.enable_half_duplex_gate = false;
+
+    luma::perception::AudioFrontEnd frontend(
+        cap_dev, kws, fe_cfg, [&]() { return fake_now.load(std::memory_order_acquire); });
+
+    LUMA_EXPECT_TRUE(frontend.start([&](const luma::perception::AudioEvent& ev) {
+        VoiceCommandEvent vcmd{};
+        vcmd.timestamp_ms = ev.timestamp_ms;
+        vcmd.has_doa = ev.doa_valid;
+        vcmd.doa_angle_deg = ev.doa_angle_deg;
+        if (ev.command_kind == luma::perception::AudioCommandKind::kWake) {
+            vcmd.type = VoiceCommandType::kWake;
+            app.pushVoiceCommand(vcmd);
+        } else if (ev.command_kind == luma::perception::AudioCommandKind::kStop) {
+            vcmd.type = VoiceCommandType::kStop;
+            app.pushVoiceCommand(vcmd);
+        }
+    }).ok());
+
+    // 1. 语音唤醒 "你好露玛" -> kIdle -> kOrienting
+    kws->arm("你好露玛");
+    cap_dev->setCaptureData(std::vector<int16_t>(960 * 2U, 1000));
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return app.currentState() == ReadingState::kOrienting; }));
+
+    // 2. 看到人+书并经过 3s 防抖 -> 进入 kIlluminatingTrack 伴读状态
+    app.pushRawDetections(makeReadingDetections(), 1000, 1);
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return app.currentState() == ReadingState::kObserving; }));
+    fake_now.store(4100);
+    app.pushRawDetections(makeReadingDetections(), 4100, 1);
+    LUMA_EXPECT_TRUE(
+        waitUntil([&]() { return app.currentState() == ReadingState::kIlluminatingTrack; }));
+    LUMA_EXPECT_TRUE(executor->currentLightPercent() > 0);
+
+    // 3. 语音打断 "停下来" -> 退灯归位回 kIdle
+    fake_now.store(5000);
+    kws->arm("停下来");
+    cap_dev->setCaptureData(std::vector<int16_t>(960 * 2U, 1000));
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return app.currentState() == ReadingState::kIdle; }));
+    LUMA_EXPECT_EQ(executor->currentLightPercent(), static_cast<uint8_t>(0));
+
+    frontend.stop();
+    app.stop();
 }
 
 LUMA_TEST_MAIN()

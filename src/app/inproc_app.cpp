@@ -308,7 +308,6 @@ void InProcApp::dispatchOutputs(skills::ReadingStepOutput initial_out, core::Ste
         auto out = std::move(pending_outputs.front());
         pending_outputs.pop_front();
 
-        cached_state_.store(out.curr_state, std::memory_order_release);
         if (out.curr_state == skills::ReadingState::kSafeFault ||
             out.curr_state == skills::ReadingState::kIdle ||
             out.curr_state == skills::ReadingState::kRetreating) {
@@ -369,13 +368,13 @@ void InProcApp::dispatchOutputs(skills::ReadingStepOutput initial_out, core::Ste
             bus_.publishTyped(core::TopicId::kMotionCmdAck, ack);
 
             auto ack_out = sm_.onCmdAck(ack);
-            cached_state_.store(ack_out.curr_state, std::memory_order_release);
             if (!ack_out.cmds.empty() || ack_out.vlm_request.has_value() ||
                 ack_out.epoch_invalidated) {
                 pending_outputs.push_back(std::move(ack_out));
             }
         }
     }
+    cached_state_.store(sm_.state(), std::memory_order_release);
     (void)now_ms;
 }
 

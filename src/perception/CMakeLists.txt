@@ -1,6 +1,14 @@
 add_library(luma_perception STATIC
     scene_builder.cpp
+    kws_engine.cpp
 )
+
+if(LUMA_ENABLE_SHERPA_ONNX)
+    target_sources(luma_perception PRIVATE sherpa_kws_engine.cpp)
+    target_compile_definitions(luma_perception PUBLIC LUMA_HAS_SHERPA_ONNX=1)
+    target_include_directories(luma_perception PRIVATE ${SHERPA_ONNX_INCLUDE_DIR})
+    target_link_libraries(luma_perception PUBLIC ${SHERPA_ONNX_C_API_LIB})
+endif()
 
 add_library(luma::perception ALIAS luma_perception)
 
@@ -11,7 +19,9 @@ target_include_directories(luma_perception PUBLIC
 target_link_libraries(luma_perception
     PUBLIC
         luma::core
+        luma::hal
     PRIVATE
+        Threads::Threads
         luma_compile_options
 )
 
