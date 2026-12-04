@@ -53,6 +53,7 @@ enum class ProcessId : uint8_t {
     kBraind = 2,
     kMotiond = 3,
     kInProcAll = 4,
+    kAudiod = 5,
 };
 
 enum class ProcessState : uint8_t {
@@ -80,11 +81,13 @@ enum class TopicId : uint8_t {
     kPerceptionSceneState = 1,   // visiond -> braind  (5-10Hz,  Drop-Oldest)
     kPerceptionBookOffset = 2,   // visiond -> motiond (20Hz,    Drop-Oldest 视觉伺服快环)
     kPerceptionHeadPose = 3,     // visiond -> motiond (20Hz,    Drop-Oldest 快环防撞客观事实)
-    kMotionSkillCmd = 10,        // braind  -> motiond (按需,     QueueFull 拒绝覆盖)
+    kMotionSkillCmd = 10,        // braind  -> motiond (按需,     高优 FIFO 拒绝覆盖)
     kMotionArmState = 11,        // motiond -> braind  (10-20Hz, Drop-Oldest 实时状态反馈)
-    kMotionCmdAck = 12,          // motiond -> braind  (事件触发, QueueFull 拒绝覆盖)
-    kSafetyEvent = 20,           // motiond -> braind  (事件触发, QueueFull 拒绝覆盖)
-    kSysHeartbeat = 30,          // braind/visiond -> motiond (10Hz, Drop-Oldest)
+    kMotionCmdAck = 12,          // motiond -> braind  (事件触发, 高优 FIFO 拒绝覆盖)
+    kSafetyEvent = 20,           // motiond -> braind  (事件触发, 高优 FIFO 拒绝覆盖)
+    kAudioVoiceEvent = 25,       // audiod  -> braind  (事件触发, 高优 FIFO 唤醒/急停/恢复)
+    kAudioTtsCmd = 26,           // braind  -> audiod  (按需,     高优 FIFO 播报/打断)
+    kSysHeartbeat = 30,          // braind/visiond/audiod -> motiond (10Hz, Drop-Oldest)
 };
 
 constexpr bool isDropOldestTopic(TopicId t) noexcept {
@@ -93,6 +96,10 @@ constexpr bool isDropOldestTopic(TopicId t) noexcept {
            t == TopicId::kPerceptionHeadPose ||
            t == TopicId::kMotionArmState ||
            t == TopicId::kSysHeartbeat;
+}
+
+constexpr bool isHighPriorityTopic(TopicId t) noexcept {
+    return !isDropOldestTopic(t);
 }
 
 // ----------------------------------------------------------------------------
@@ -282,7 +289,35 @@ struct SafetyEventMsg {
 };
 static_assert(std::is_trivially_copyable_v<SafetyEventMsg>);
 
-// Topic: kSysHeartbeat (braind / visiond -> motiond，10Hz 保活)
+// Topic: kAudioVoiceEvent (audiod -> braind，离线 KWS 唤醒/急停/恢复事件)
+enum class AudioVoiceKind : uint8_t {
+    kWake = 0,
+    kStop = 1,
+    kResume = 2,
+};
+
+struct AudioVoiceEventMsg {
+    SteadyMs timestamp_ms = 0;
+    AudioVoiceKind kind = AudioVoiceKind::kWake;
+    uint8_t has_doa = 0;
+    uint8_t reserved[2] = {0};
+    float doa_angle_deg = 0.0f;
+    float confidence = 0.0f;
+    char keyword[32] = {0};
+};
+static_assert(sizeof(AudioVoiceEventMsg) <= 64 && std::is_trivially_copyable_v<AudioVoiceEventMsg>);
+
+// Topic: kAudioTtsCmd (braind -> audiod，异步播报或打断当前播报)
+struct AudioTtsCmdMsg {
+    uint32_t cmd_seq = 0;
+    uint8_t cancel_current = 0;  // 1=立即打断当前播报（text 可为空）
+    uint8_t reserved[3] = {0};
+    SteadyMs timestamp_ms = 0;
+    char text[128] = {0};        // UTF-8 以 '\0' 结尾
+};
+static_assert(sizeof(AudioTtsCmdMsg) <= 160 && std::is_trivially_copyable_v<AudioTtsCmdMsg>);
+
+// Topic: kSysHeartbeat (braind / visiond / audiod -> motiond，10Hz 保活)
 struct HeartbeatMsg {
     ProcessId process_id = ProcessId::kUnknown;
     ProcessState state = ProcessState::kInit;

@@ -1,6 +1,8 @@
 add_library(luma_core STATIC
     types.cpp
     inproc_event_bus.cpp
+    uds_protocol.cpp
+    uds_message_bus.cpp
 )
 
 add_library(luma::core ALIAS luma_core)
@@ -13,5 +15,6 @@ target_link_libraries(luma_core
     PUBLIC
         Threads::Threads
     PRIVATE
+        rt
         luma_compile_options
 )
