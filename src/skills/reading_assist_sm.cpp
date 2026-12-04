@@ -120,6 +120,41 @@ bool ReadingAssistSM::updateDarkState(float ambient_lux) noexcept {
     return is_dark_;
 }
 
+bool ReadingAssistSM::wouldTriggerOnScene(const core::SceneStateMsg& scene) const noexcept {
+    if (scene.wake_triggered != 0) {
+        return true;
+    }
+    if (scene.has_person == 0 || scene.has_book == 0) {
+        return false;
+    }
+    bool next_dark = is_dark_;
+    if (!std::isfinite(scene.ambient_lux) || scene.ambient_lux < 0.0f) {
+        next_dark = cfg_.treat_missing_lux_as_dark;
+    } else if (!next_dark && scene.ambient_lux < cfg_.lux_dark_enter) {
+        next_dark = true;
+    } else if (next_dark && scene.ambient_lux > cfg_.lux_bright_exit) {
+        next_dark = false;
+    }
+    return next_dark;
+}
+
+ReadingStepOutput ReadingAssistSM::forceSoftPreempt(core::SteadyMs now_ms) {
+    ReadingStepOutput out{};
+    out.prev_state = state_;
+    if (state_ == ReadingState::kIdle) {
+        out.curr_state = state_;
+        return out;
+    }
+    ++epoch_;
+    out.epoch_invalidated = true;
+    if (state_ == ReadingState::kIlluminatingTrack) {
+        out.cmds.push_back(makeCmd(core::SkillAction::kTrackBookStop, now_ms));
+    }
+    transitionTo(ReadingState::kIdle, now_ms);
+    out.curr_state = state_;
+    return out;
+}
+
 std::optional<core::ArmPose> ReadingAssistSM::selectSafeLampPose(
     const core::Point3f& book_3d,
     const core::Point3f& head_3d) const {

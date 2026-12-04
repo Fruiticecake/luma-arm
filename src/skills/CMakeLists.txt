@@ -1,5 +1,7 @@
 add_library(luma_skills STATIC
     reading_assist_sm.cpp
+    reading_assist_skill.cpp
+    skill_registry.cpp
 )
 
 add_library(luma::skills ALIAS luma_skills)

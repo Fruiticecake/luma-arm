@@ -149,6 +149,13 @@ public:
     std::optional<core::ArmPose> selectSafeLampPose(const core::Point3f& book_3d,
                                                     const core::Point3f& head_3d) const;
 
+    // 只读触发探测：用于 SkillRegistry 在不修改状态的前提下判断是否应激活/抢占
+    bool wouldTriggerOnScene(const core::SceneStateMsg& scene) const noexcept;
+
+    // 高优技能软抢占交接：作废当前 epoch、若正在追书则发 kTrackBookStop 并切回 kIdle，
+    // 严格不发 kHome，避免机械臂先缩回再伸出的无谓抽搐。
+    ReadingStepOutput forceSoftPreempt(core::SteadyMs now_ms);
+
     // 单线程事件泵入口（全部采用值返回输出命令与状态变更）
     ReadingStepOutput onSceneState(const core::SceneStateMsg& scene);
     ReadingStepOutput onVoiceCommand(const VoiceCommandEvent& voice);

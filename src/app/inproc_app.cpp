@@ -157,15 +157,27 @@ InProcApp::InProcApp(const safety::SafetyLimits& safety_limits,
                std::make_shared<cognition::RuleFallbackProvider>(cfg_.fallback_cfg),
                cfg_.harness_cfg,
                clock_fn_),
-      sm_(safety_guard_, cfg_.reading_cfg),
+      registry_(skills::SkillRegistryConfig{cfg_.safety_review_delay_ms,
+                                            cfg_.reading_cfg.default_cmd_ttl_ms}),
       reading_debouncer_(cfg_.reading_debounce_cfg) {
     if (!executor_) {
         executor_ = std::make_shared<MockArmExecutor>(safety_limits);
     }
+    auto reading = std::make_unique<skills::ReadingAssistSkill>(safety_guard_, cfg_.reading_cfg);
+    reading_skill_ = reading.get();
+    (void)registry_.registerSkill(std::move(reading));
 }
 
 InProcApp::~InProcApp() {
     stop();
+}
+
+core::Status InProcApp::registerSkill(std::unique_ptr<skills::ISkill> skill) {
+    if (running_.load(std::memory_order_acquire)) {
+        return core::Status::Error(core::ErrorCode::kInvalidArg,
+                                   "cannot register skill while InProcApp is running");
+    }
+    return registry_.registerSkill(std::move(skill));
 }
 
 core::SteadyMs InProcApp::nowMs() const {
@@ -213,6 +225,7 @@ void InProcApp::stop() {
 
     {
         std::lock_guard<std::mutex> lock(event_mu_);
+        high_prio_queue_.clear();
         event_queue_.clear();
     }
     event_cv_.notify_all();
@@ -223,16 +236,23 @@ void InProcApp::stop() {
     tracking_active_.store(false, std::memory_order_release);
 }
 
-void InProcApp::enqueueEvent(BrainEvent ev) {
+void InProcApp::enqueueEvent(BrainEvent ev, bool high_priority) {
     if (!running_.load(std::memory_order_acquire)) {
         return;
     }
     {
         std::lock_guard<std::mutex> lock(event_mu_);
-        if (event_queue_.size() >= kMaxBrainEventQueue) {
-            event_queue_.pop_front();
+        if (high_priority) {
+            if (high_prio_queue_.size() >= kMaxBrainEventQueue) {
+                high_prio_queue_.pop_front();
+            }
+            high_prio_queue_.push_back(std::move(ev));
+        } else {
+            if (event_queue_.size() >= kMaxBrainEventQueue) {
+                event_queue_.pop_front();
+            }
+            event_queue_.push_back(std::move(ev));
         }
-        event_queue_.push_back(std::move(ev));
     }
     event_cv_.notify_one();
 }
@@ -272,11 +292,17 @@ void InProcApp::pushBookOffset(const core::BookOffsetMsg& offset) {
 }
 
 void InProcApp::pushVoiceCommand(const skills::VoiceCommandEvent& voice) {
-    enqueueEvent(voice);
+    const bool high_prio = (voice.type == skills::VoiceCommandType::kStop);
+    enqueueEvent(voice, high_prio);
 }
 
 void InProcApp::pushSafetyEvent(const core::SafetyEventMsg& safety_ev) {
-    enqueueEvent(safety_ev);
+    const bool high_prio = (safety_ev.severity >= 2);
+    enqueueEvent(safety_ev, high_prio);
+}
+
+void InProcApp::pushSafetyCleared(core::SteadyMs now_ms) {
+    enqueueEvent(SafetyClearedEvent{now_ms}, true);
 }
 
 void InProcApp::pushTick(core::SteadyMs now_ms) {
@@ -288,6 +314,28 @@ AppStats InProcApp::stats() const {
     return stats_;
 }
 
+std::string InProcApp::activeSkillName() const {
+    std::lock_guard<std::mutex> lock(stats_mu_);
+    return cached_active_skill_;
+}
+
+skills::SkillRegistryStats InProcApp::registryStats() const {
+    std::lock_guard<std::mutex> lock(stats_mu_);
+    return cached_registry_stats_;
+}
+
+void InProcApp::syncObservableSkillState() {
+    const skills::ReadingState rstate =
+        registry_.inSafetyFault()
+            ? skills::ReadingState::kSafeFault
+            : (reading_skill_ != nullptr ? reading_skill_->readingState()
+                                         : skills::ReadingState::kIdle);
+    cached_state_.store(rstate, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(stats_mu_);
+    cached_active_skill_ = registry_.activeSkillName();
+    cached_registry_stats_ = registry_.stats();
+}
+
 void InProcApp::handleSceneOnBrainThread(core::SceneStateMsg scene) {
     if (scene.ambient_lux < 0.0f && cfg_.lux_override >= 0.0f) {
         scene.ambient_lux = cfg_.lux_override;
@@ -297,20 +345,21 @@ void InProcApp::handleSceneOnBrainThread(core::SceneStateMsg scene) {
         std::lock_guard<std::mutex> lock(stats_mu_);
         ++stats_.scenes_processed;
     }
-    dispatchOutputs(sm_.onSceneState(scene), scene.timestamp_ms);
+    dispatchOutputs(registry_.onSceneState(scene), scene.timestamp_ms);
 }
 
-void InProcApp::dispatchOutputs(skills::ReadingStepOutput initial_out, core::SteadyMs now_ms) {
-    std::deque<skills::ReadingStepOutput> pending_outputs;
+void InProcApp::dispatchOutputs(skills::SkillStepOutput initial_out, core::SteadyMs now_ms) {
+    std::deque<skills::SkillStepOutput> pending_outputs;
     pending_outputs.push_back(std::move(initial_out));
 
     while (!pending_outputs.empty() && running_.load(std::memory_order_acquire)) {
         auto out = std::move(pending_outputs.front());
         pending_outputs.pop_front();
 
-        if (out.curr_state == skills::ReadingState::kSafeFault ||
-            out.curr_state == skills::ReadingState::kIdle ||
-            out.curr_state == skills::ReadingState::kRetreating) {
+        if (registry_.inSafetyFault() || !registry_.hasActiveSkill()) {
+            tracking_active_.store(false, std::memory_order_release);
+        } else if (reading_skill_ != nullptr &&
+                   reading_skill_->readingState() == skills::ReadingState::kRetreating) {
             tracking_active_.store(false, std::memory_order_release);
         }
 
@@ -367,14 +416,14 @@ void InProcApp::dispatchOutputs(skills::ReadingStepOutput initial_out, core::Ste
             (void)executor_->executeCommand(cmd, ack);
             bus_.publishTyped(core::TopicId::kMotionCmdAck, ack);
 
-            auto ack_out = sm_.onCmdAck(ack);
+            auto ack_out = registry_.onCmdAck(ack);
             if (!ack_out.cmds.empty() || ack_out.vlm_request.has_value() ||
-                ack_out.epoch_invalidated) {
+                ack_out.epoch_invalidated || !ack_out.domain_events.empty()) {
                 pending_outputs.push_back(std::move(ack_out));
             }
         }
     }
-    cached_state_.store(sm_.state(), std::memory_order_release);
+    syncObservableSkillState();
     (void)now_ms;
 }
 
@@ -383,15 +432,21 @@ void InProcApp::brainLoop() {
         std::optional<BrainEvent> ev;
         {
             std::unique_lock<std::mutex> lock(event_mu_);
-            if (event_queue_.empty()) {
+            if (high_prio_queue_.empty() && event_queue_.empty()) {
                 event_cv_.wait_for(lock, std::chrono::milliseconds(cfg_.tick_interval_ms), [this]() {
-                    return !running_.load(std::memory_order_acquire) || !event_queue_.empty();
+                    return !running_.load(std::memory_order_acquire) || !high_prio_queue_.empty() ||
+                           !event_queue_.empty();
                 });
             }
-            if (!running_.load(std::memory_order_acquire) && event_queue_.empty()) {
+            if (!running_.load(std::memory_order_acquire) && high_prio_queue_.empty() &&
+                event_queue_.empty()) {
                 break;
             }
-            if (!event_queue_.empty()) {
+            // 高优队列（SafetyEvent / VoiceStop）严格插队优先出队
+            if (!high_prio_queue_.empty()) {
+                ev.emplace(std::move(high_prio_queue_.front()));
+                high_prio_queue_.pop_front();
+            } else if (!event_queue_.empty()) {
                 ev.emplace(std::move(event_queue_.front()));
                 event_queue_.pop_front();
             }
@@ -404,7 +459,7 @@ void InProcApp::brainLoop() {
         if (!ev.has_value()) {
             if (cfg_.enable_auto_tick) {
                 const core::SteadyMs t = nowMs();
-                dispatchOutputs(sm_.onTick(t), t);
+                dispatchOutputs(registry_.onTick(t), t);
             }
             continue;
         }
@@ -419,21 +474,23 @@ void InProcApp::brainLoop() {
         } else if (auto* scene = std::get_if<core::SceneStateMsg>(&*ev)) {
             handleSceneOnBrainThread(*scene);
         } else if (auto* voice = std::get_if<skills::VoiceCommandEvent>(&*ev)) {
-            dispatchOutputs(sm_.onVoiceCommand(*voice), voice->timestamp_ms);
+            dispatchOutputs(registry_.onVoiceCommand(*voice), voice->timestamp_ms);
         } else if (auto* vlm = std::get_if<VlmResultEvent>(&*ev)) {
             {
                 std::lock_guard<std::mutex> lock(stats_mu_);
                 ++stats_.vlm_results;
             }
-            dispatchOutputs(sm_.onVlmResult(vlm->result, vlm->now_ms), vlm->now_ms);
+            dispatchOutputs(registry_.onVlmResult(vlm->result, vlm->now_ms), vlm->now_ms);
         } else if (auto* safety_ev = std::get_if<core::SafetyEventMsg>(&*ev)) {
             {
                 std::lock_guard<std::mutex> lock(stats_mu_);
                 ++stats_.safety_events;
             }
-            dispatchOutputs(sm_.onSafetyEvent(*safety_ev), safety_ev->timestamp_ms);
+            dispatchOutputs(registry_.onSafetyEvent(*safety_ev), safety_ev->timestamp_ms);
+        } else if (auto* cleared = std::get_if<SafetyClearedEvent>(&*ev)) {
+            dispatchOutputs(registry_.onSafetyCleared(cleared->now_ms), cleared->now_ms);
         } else if (auto* tick = std::get_if<TickEvent>(&*ev)) {
-            dispatchOutputs(sm_.onTick(tick->now_ms), tick->now_ms);
+            dispatchOutputs(registry_.onTick(tick->now_ms), tick->now_ms);
         }
 
         processed_events_.fetch_add(1, std::memory_order_release);

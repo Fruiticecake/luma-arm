@@ -422,4 +422,103 @@ LUMA_TEST(A06_VoiceWakeAndStopInterruptIntegration) {
     app.stop();
 }
 
+// ----------------------------------------------------------------------------
+// A07: V2 SkillRegistry 接入 InProcApp：自然合书事件交棒 + 高优伴读抢占 + 熔断压制
+// ----------------------------------------------------------------------------
+LUMA_TEST(A07_MultiSkillRegistryPriorityAndEventHandoffInFullApp) {
+    class MockCuriositySkill final : public luma::skills::ISkill {
+    public:
+        std::string name() const override { return "post_reading_curiosity"; }
+        int priority() const noexcept override {
+            return luma::skills::kPriorityPostReadingCuriosity;
+        }
+        bool isActive() const noexcept override { return active_; }
+        const char* stateName() const noexcept override {
+            return active_ ? "kSearchingUser" : "kIdle";
+        }
+        bool wantsActivateOnDomainEvent(
+            const luma::skills::SkillDomainEvent& ev) const noexcept override {
+            return !active_ && ev.type == luma::skills::SkillDomainEventType::kReadingSessionEnded;
+        }
+        luma::skills::SkillStepOutput onSceneState(const luma::core::SceneStateMsg&) override {
+            return {};
+        }
+        luma::skills::SkillStepOutput onVoiceCommand(
+            const luma::skills::VoiceCommandEvent&) override {
+            return {};
+        }
+        luma::skills::SkillStepOutput onDomainEvent(
+            const luma::skills::SkillDomainEvent& ev) override {
+            luma::skills::SkillStepOutput out{};
+            if (ev.type == luma::skills::SkillDomainEventType::kReadingSessionEnded) {
+                active_ = true;
+                luma::core::SkillCmdMsg look{};
+                look.cmd_seq = 1;
+                look.issued_ms = ev.timestamp_ms;
+                look.action = SkillAction::kLookAtYaw;
+                look.target_yaw_deg = -12.0f;
+                out.cmds.push_back(look);
+            }
+            return out;
+        }
+        luma::skills::SkillStepOutput onVlmResult(const luma::skills::VlmConfirmResult&,
+                                                  SteadyMs) override {
+            return {};
+        }
+        luma::skills::SkillStepOutput onCmdAck(const luma::core::SkillCmdAckMsg&) override {
+            return {};
+        }
+        luma::skills::SkillStepOutput onTick(SteadyMs) override { return {}; }
+        luma::skills::SkillStepOutput onPreempted(luma::skills::PreemptReason, SteadyMs) override {
+            active_ = false;
+            luma::skills::SkillStepOutput out{};
+            out.epoch_invalidated = true;
+            return out;
+        }
+
+    private:
+        bool active_ = false;
+    };
+
+    std::atomic<SteadyMs> fake_now{1000};
+    SafetyLimits limits{};
+    auto executor = std::make_shared<MockArmExecutor>(limits);
+
+    InProcAppConfig cfg{};
+    cfg.lux_override = -1.0f;
+    cfg.reading_cfg.book_lost_confirm_ms = 5000;
+    cfg.enable_auto_tick = false;
+
+    InProcApp app(limits, executor, nullptr, cfg, [&]() { return fake_now.load(); });
+    LUMA_EXPECT_TRUE(app.registerSkill(std::make_unique<MockCuriositySkill>()).ok());
+    LUMA_EXPECT_TRUE(app.start().ok());
+
+    // 1. 伴读开启并进入 kIlluminatingTrack
+    app.pushRawDetections(makeReadingDetections(), 1000, 1);
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return app.currentState() == ReadingState::kObserving; }));
+    fake_now.store(4000);
+    app.pushRawDetections(makeReadingDetections(), 4000, 1);
+    LUMA_EXPECT_TRUE(
+        waitUntil([&]() { return app.currentState() == ReadingState::kIlluminatingTrack; }));
+    LUMA_EXPECT_EQ(app.activeSkillName(), std::string("reading_assist"));
+
+    // 2. 合书 5s 退场 -> 自动通过 kReadingSessionEnded 激活低优好奇技能
+    fake_now.store(10000);
+    app.pushRawDetections({}, 10000, 1);
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return app.stats().scenes_processed >= 3; }));
+    fake_now.store(15000);
+    app.pushTick(15000);
+    LUMA_EXPECT_TRUE(
+        waitUntil([&]() { return app.activeSkillName() == std::string("post_reading_curiosity"); }));
+    LUMA_EXPECT_EQ(app.registryStats().domain_handoffs, uint64_t{1});
+
+    // 3. 好奇探索期间用户再次语音唤醒 -> 高优伴读立刻软抢占接管
+    app.pushVoiceCommand({16000, VoiceCommandType::kWake, false, 0.0f});
+    LUMA_EXPECT_TRUE(
+        waitUntil([&]() { return app.activeSkillName() == std::string("reading_assist"); }));
+    LUMA_EXPECT_EQ(app.registryStats().preemptions, uint64_t{1});
+
+    app.stop();
+}
+
 LUMA_TEST_MAIN()

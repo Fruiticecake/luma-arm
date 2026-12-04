@@ -18,7 +18,9 @@
 #include "luma/core/types.hpp"
 #include "luma/perception/vision_types.hpp"
 #include "luma/safety/safety_guard.hpp"
+#include "luma/skills/reading_assist_skill.hpp"
 #include "luma/skills/reading_assist_sm.hpp"
+#include "luma/skills/skill_registry.hpp"
 
 namespace luma::app {
 
@@ -79,6 +81,7 @@ struct InProcAppConfig {
     float lux_override = -1.0f;          // <0 表示未接 BH1750 硬件照度计（由 treat_missing_lux_as_dark 控制）
     int64_t tick_interval_ms = 50;       // 大脑事件泵周期 tick 间隔
     int64_t servo_min_interval_ms = 80;  // 快环伺服最小间隔 (~12.5Hz 非阻塞限频，CS-007)
+    int64_t safety_review_delay_ms = 5000;  // 物理安全熔断后触发全景复检的等待时间
     bool enable_auto_tick = true;        // 虚拟时钟 E2E 测试可关闭自动 tick，改由 pushTick() 确定性推进
 };
 
@@ -107,6 +110,9 @@ public:
     void stop();
     bool isRunning() const noexcept { return running_.load(std::memory_order_acquire); }
 
+    // 启动前向 SkillRegistry 注册额外 V2 顶层技能（线程安全：仅允许在 start() 前注册）
+    core::Status registerSkill(std::unique_ptr<skills::ISkill> skill);
+
     // 非阻塞输入入口（线程安全）
     void pushRawDetections(std::vector<perception::Detection> dets,
                            core::SteadyMs now_ms,
@@ -115,12 +121,15 @@ public:
     void pushBookOffset(const core::BookOffsetMsg& offset);
     void pushVoiceCommand(const skills::VoiceCommandEvent& voice);
     void pushSafetyEvent(const core::SafetyEventMsg& safety_ev);
+    void pushSafetyCleared(core::SteadyMs now_ms);
     void pushTick(core::SteadyMs now_ms);
 
     // 可观测状态查询
     skills::ReadingState currentState() const noexcept {
         return cached_state_.load(std::memory_order_acquire);
     }
+    std::string activeSkillName() const;
+    skills::SkillRegistryStats registryStats() const;
     bool isTrackingActive() const noexcept {
         return tracking_active_.load(std::memory_order_acquire);
     }
@@ -143,18 +152,23 @@ private:
     struct TickEvent {
         core::SteadyMs now_ms = 0;
     };
+    struct SafetyClearedEvent {
+        core::SteadyMs now_ms = 0;
+    };
 
     using BrainEvent = std::variant<RawDetectionsEvent,
                                     core::SceneStateMsg,
                                     skills::VoiceCommandEvent,
                                     VlmResultEvent,
                                     core::SafetyEventMsg,
+                                    SafetyClearedEvent,
                                     TickEvent>;
 
-    void enqueueEvent(BrainEvent ev);
+    void enqueueEvent(BrainEvent ev, bool high_priority = false);
     void brainLoop();
     void handleSceneOnBrainThread(core::SceneStateMsg scene);
-    void dispatchOutputs(skills::ReadingStepOutput initial_out, core::SteadyMs now_ms);
+    void dispatchOutputs(skills::SkillStepOutput initial_out, core::SteadyMs now_ms);
+    void syncObservableSkillState();
     core::SteadyMs nowMs() const;
 
     static skills::VlmIntent toSkillIntent(cognition::ModelIntent intent) noexcept;
@@ -166,8 +180,9 @@ private:
     std::shared_ptr<IArmExecutor> executor_;
     cognition::AgentHarness harness_;
 
-    // 严格由 brain_thread_ 独占访问，零内部互斥锁
-    skills::ReadingAssistSM sm_;
+    // 严格由 brain_thread_ 独占访问，零内部互斥锁（ADR-V2-001）
+    skills::SkillRegistry registry_;
+    skills::ReadingAssistSkill* reading_skill_ = nullptr;  // 非拥有指针，生命周期归 registry_
     algo::TimeDebouncer reading_debouncer_;
 
     std::atomic<bool> running_{false};
@@ -177,6 +192,7 @@ private:
 
     std::mutex event_mu_;
     std::condition_variable event_cv_;
+    std::deque<BrainEvent> high_prio_queue_;  // SafetyEvent / VoiceStop 高优插队队列
     std::deque<BrainEvent> event_queue_;
     std::thread brain_thread_;
 
@@ -185,6 +201,8 @@ private:
 
     mutable std::mutex stats_mu_;
     AppStats stats_{};
+    std::string cached_active_skill_;
+    skills::SkillRegistryStats cached_registry_stats_{};
 };
 
 }  // namespace luma::app
