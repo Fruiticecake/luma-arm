@@ -19,6 +19,7 @@ luma_add_test(test_scene_builder perception/test_scene_builder.cpp luma::percept
 luma_add_test(test_audio_front_end perception/test_audio_front_end.cpp luma::perception luma::execution)
 luma_add_test(test_reading_assist_sm skills/test_reading_assist_sm.cpp luma::skills)
 luma_add_test(test_skill_registry skills/test_skill_registry.cpp luma::skills)
+luma_add_test(test_post_reading_curiosity_skill skills/test_post_reading_curiosity_skill.cpp luma::skills)
 luma_add_test(test_agent_harness cognition/test_agent_harness.cpp luma::cognition)
 luma_add_test(test_cloud_vlm_provider cognition/test_cloud_vlm_provider.cpp luma::cognition)
 luma_add_test(test_inproc_app app/test_inproc_app.cpp luma::app)
