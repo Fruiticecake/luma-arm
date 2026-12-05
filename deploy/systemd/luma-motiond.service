@@ -1,0 +1,15 @@
+[Unit]
+Description=Luma Arm Motion & Safety Watchdog Daemon (UDS Hub + NexArm + LCUS-1)
+After=local-fs.target
+PartOf=luma.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/luma-motiond --socket /tmp/luma_bus.sock --watchdog-ms 500 --execute --serial /dev/ttyUSB0 --relay /dev/ttyUSB1
+Restart=always
+RestartSec=0.5
+OOMScoreAdjust=-500
+TimeoutStopSec=5
+
+[Install]
+WantedBy=luma.target

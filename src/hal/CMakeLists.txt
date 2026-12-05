@@ -1,5 +1,6 @@
 add_library(luma_hal STATIC
     audio_device.cpp
+    i2c_bus_lock.cpp
     lcus_relay_light.cpp
     posix_serial_transport.cpp
     tcp_transport.cpp

@@ -1,0 +1,6 @@
+[Unit]
+Description=Luma Arm V2 Four-Process Embodiment Target
+Wants=luma-motiond.service luma-visiond.service luma-audiod.service luma-braind.service
+
+[Install]
+WantedBy=multi-user.target

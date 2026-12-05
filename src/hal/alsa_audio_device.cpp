@@ -1,4 +1,5 @@
 #include "luma/hal/audio_device.hpp"
+#include "luma/hal/i2c_bus_lock.hpp"
 
 #include <alsa/asoundlib.h>
 #include <fcntl.h>
@@ -119,6 +120,7 @@ bool openEs8388I2c(const std::string& dev, uint8_t addr, int max_attempts, int& 
 // without touching ALSA snd_ctl or capture registers (< 2ms when clean, prevents underrun loops).
 bool applyFastPlaybackLock(const std::string& i2c_dev, uint8_t i2c_addr) noexcept {
     std::lock_guard<std::mutex> i2c_lock(g_es8388_i2c_mu);
+    I2cBusLock cross_proc_lock("/tmp/luma_i2c7.lock", 150);
     int fd = -1;
     int last_err = 0;
     if (!openEs8388I2c(i2c_dev, i2c_addr, 3, fd, last_err)) {
@@ -187,6 +189,7 @@ core::Status AlsaAudioDevice::applyEs8388I2cFix() noexcept {
     //    Master Mode clock clash, 0x03=0x09 MICBIAS off, 0x04=0xc0 DAC off, 0x0c=0x06 ADC
     //    DSP mode corruption, or 0x17=0x1c/0x9c DAC I2S corruption).
     std::lock_guard<std::mutex> i2c_lock(g_es8388_i2c_mu);
+    I2cBusLock cross_proc_lock("/tmp/luma_i2c7.lock", 150);
 
     int last_err = 0;
     int fd = -1;

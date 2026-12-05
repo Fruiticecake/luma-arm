@@ -1,0 +1,70 @@
+#include "luma/app/daemon_nodes.hpp"
+
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <thread>
+
+namespace {
+
+volatile std::sig_atomic_t g_stop = 0;
+
+void onSignal(int) {
+    g_stop = 1;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::signal(SIGINT, onSignal);
+    std::signal(SIGTERM, onSignal);
+    std::signal(SIGPIPE, SIG_IGN);
+
+    luma::app::MotionDaemonConfig cfg;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--socket" && i + 1 < argc) {
+            cfg.socket_path = argv[++i];
+        } else if (arg == "--watchdog-ms" && i + 1 < argc) {
+            cfg.watchdog_timeout_ms = std::atoll(argv[++i]);
+        } else if (arg == "--arm-state-ms" && i + 1 < argc) {
+            cfg.arm_state_interval_ms = std::atoll(argv[++i]);
+        } else if (arg == "--mock") {
+            cfg.mock_mode = true;
+        } else if (arg == "--execute") {
+            cfg.mock_mode = false;
+            cfg.execute = true;
+        } else if (arg == "--serial" && i + 1 < argc) {
+            cfg.serial_port = argv[++i];
+        } else if (arg == "--relay" && i + 1 < argc) {
+            cfg.relay_port = argv[++i];
+        }
+    }
+
+    luma::app::MotionDaemon daemon(cfg);
+    const auto st = daemon.start();
+    if (!st.ok()) {
+        std::cerr << "[MOTIOND] Failed to start: " << st.message << "\n";
+        return 1;
+    }
+
+    std::cout << "[MOTIOND] Started socket=" << cfg.socket_path
+              << " watchdog_ms=" << cfg.watchdog_timeout_ms
+              << " mode=" << (cfg.mock_mode ? "mock" : (cfg.execute ? "execute" : "dry-run"))
+              << "\n"
+              << std::flush;
+
+    while (g_stop == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    const auto hs = daemon.hubStats();
+    daemon.stop();
+    std::cout << "[MOTIOND-SUMMARY] routed=" << hs.frames_routed
+              << " peers_total=" << hs.peers_connected_total
+              << " slow_kicked=" << hs.slow_consumers_kicked << "\n"
+              << std::flush;
+    return 0;
+}

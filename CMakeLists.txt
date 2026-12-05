@@ -8,6 +8,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(LUMA_BUILD_TESTS "Build unit tests" ON)
 option(LUMA_BUILD_TOOLS "Build hardware probe tools" ON)
+option(LUMA_BUILD_DAEMONS "Build V2 four-process daemon executables" ON)
 option(LUMA_ENABLE_ASAN "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 option(LUMA_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 option(LUMA_ENABLE_RKNPU "Build RK3588 RKNPU C++ vision detector" OFF)
@@ -114,6 +115,20 @@ if(LUMA_BUILD_TOOLS)
             luma_compile_options
         )
     endif()
+endif()
+
+if(LUMA_BUILD_DAEMONS)
+    add_executable(luma-motiond daemons/luma_motiond.cpp)
+    target_link_libraries(luma-motiond PRIVATE luma::app luma_compile_options)
+
+    add_executable(luma-braind daemons/luma_braind.cpp)
+    target_link_libraries(luma-braind PRIVATE luma::app luma_compile_options)
+
+    add_executable(luma-visiond daemons/luma_visiond.cpp)
+    target_link_libraries(luma-visiond PRIVATE luma::app luma_compile_options)
+
+    add_executable(luma-audiod daemons/luma_audiod.cpp)
+    target_link_libraries(luma-audiod PRIVATE luma::app luma_compile_options)
 endif()
 
 if(LUMA_BUILD_TESTS)

@@ -17,6 +17,7 @@
 | `CS-007` | 视觉管线与硬件 I/O | **采集/控制解耦防旧帧过冲；旁路推流锁外编码+`MSG_NOSIGNAL`；串口容忍 MCU 复位窗** | Day 3 RKNPU + `/dev/video81` + `MjpegStreamServer` 联调 |
 | `CS-008` | 外设 HAL 与传感预热 | **串口全标准波特率映射 + 开关执行器幂等去重 + MIPI 3A 有界预热丢帧 + 伺服极性真机闭环标定** | Day 5 LCUS-1 继电器 + IMX415 + 俯拍伺服真机收口 |
 | `CS-009` | 全双工音频与半双工门控 | **ALSA 采放状态机自恢复 + 硬件路由 `snd_ctl` 自保持 + 持续排空型半双工静音门控与 KWS 流全量重置** | Stage 3 离线 `sherpa-onnx` KWS 唤醒/打断与防自激联调 |
+| `CS-010` | 多进程看门狗与零拷贝韧性 | **看门狗故障域分级 + `active_fd` 防错杀 + SHM `writer_pid` 双保险重挂 + 跨进程 `flock` 防 `SIGKILL` 死锁 + `posix_spawn` 测多进程** | Stage 2.5 四进程拆分与 `kill -9`/`SIGSTOP` 实证 |
 
 ---
 
@@ -132,3 +133,19 @@
   2. 半双工门控遵循**依赖倒置**（`perception` 通过 `AudioFrontEnd::setMuteGate(MuteGateFn)` 注入判活谓词，零反向依赖 `execution`）；
   3. 门控期间录音线程**必须继续全速 `readFrames()` 排空硬件环**，仅在软件侧丢弃样本并跳过 KWS 推理；且在门控进入和退出（含 `300ms` 尾音消散冷却窗）两次边沿均执行 KWS 流完整重建复位（`reset()`），同时在冷却结束后继续执行一轮短启动窗或清零特征缓存。
 - **权衡代价**：播音期间与播后 `300ms` 冷却窗内无法通过常规唤醒词打断，属于物理单工/近场防自激的明确权衡（需要播中强制打断时必须额外引入硬件/软件 AEC 回声消除模块）。
+
+---
+
+### `CS-010`｜多进程看门狗故障域分级、`active_fd` 防错杀、SHM 自愈重挂与跨进程 `flock`
+
+- **背景与实踩痛点**：
+  1. **一刀切看门狗误伤体验**：若把不同职责的进程统一看门狗处理，语音进程 `luma-audiod` 崩溃会把正在看书的台灯直接灭掉；而 `luma-braind` 崩溃重连后若不锁存要求显式恢复，旧连接残留语义或重连瞬间状态错位极易触发误动作；
+  2. **快速重启新旧 `fd` 断链竞争**：当旧进程崩溃或重启、新进程抢先建立 UDS 连接后，旧连接迟到的 `onPeerDisconnected` 回调若仅按 `ProcessId` 匹配，会错杀刚上线的新实例；
+  3. **`shm_unlink` 防 `SIGBUS` 后的「旧 inode 假活」**：写者重启先 `shm_unlink` 再建新共享内存虽避免了只读读者触发 `SIGBUS`，但读者仍映射着已死的旧 inode，若无重挂机制会静默读不到新帧；
+  4. **共享总线跨进程竞态与 TSan 多进程禁忌**：`std::mutex` 无法跨进程保护 `/dev/i2c-7`；而测试代码若在已起监听线程后再 `fork()`，在 `ThreadSanitizer` 下极易产生死锁或未定义行为。
+- **标准写法**：
+  1. **故障域分级 + 显式解栓 + `active_fd` 校验**（[MotionWatchdog](../include/luma/app/motion_watchdog.hpp)）：仅监控曾经上线过的角色（冷启动宽限）；按 `active_fd` 校验断链事件防旧实例迟到错杀；`braind` 故障停臂熄灯并锁存（重连后须显式 `kHome`/`kStop` 解栓），`visiond` 故障停伺服但**保灯不断**，`audiod` 故障仅静默降级；
+  2. **零改动协议头的 SHM 双保险重挂**（[ShmFramePool::peekWriterPid](../include/luma/core/shm_frame_pool.hpp) + [BrainDaemon](../src/app/daemon_nodes.cpp)）：在 `HeartbeatMsg(kInit / seq 回退)` 时主动窥探 `writer_pid` 变化并重挂，同时在读帧返回 `kStaleFrame` 或 `keyframe.seq` 回退时被动触发重挂重试；
+  3. **内核自动释放的跨进程 `flock` 锁**（[I2cBusLock](../include/luma/hal/i2c_bus_lock.hpp)）：用 `flock(LOCK_EX | LOCK_NB)` 限时串行保护共享 `/dev/i2c-7`，持锁进程被 `kill -9` 时内核自动关闭 fd 释放锁，零死锁风险；
+  4. **多线程测试驱动严禁 `fork()`**：多进程故障注入测试（[test_multiprocess_watchdog.cpp](../tests/app/test_multiprocess_watchdog.cpp)）统一使用 `posix_spawn` 拉起独立二进制，完美兼容 `TSan`/`ASan+UBSan`。
+- **权衡代价**：`braind` 锁存与 SHM 重挂会带来极短暂的重启握手与丢帧窗口（毫秒级），换取物理防错杀确定性与跨进程故障彻底隔离。

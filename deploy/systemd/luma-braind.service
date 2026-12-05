@@ -1,0 +1,15 @@
+[Unit]
+Description=Luma Arm Brain & SkillRegistry Arbiter Daemon
+After=luma-motiond.service luma-visiond.service luma-audiod.service
+Requires=luma-motiond.service
+PartOf=luma.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/luma-braind --socket /tmp/luma_bus.sock --global-shm /luma_shm_global --wrist-shm /luma_shm_wrist
+Restart=always
+RestartSec=1
+TimeoutStopSec=5
+
+[Install]
+WantedBy=luma.target

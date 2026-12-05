@@ -1,0 +1,15 @@
+[Unit]
+Description=Luma Arm Audio Fault-Isolated Daemon (Offline KWS & Async TTS)
+After=luma-motiond.service sound.target
+Requires=luma-motiond.service
+PartOf=luma.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/luma-audiod --socket /tmp/luma_bus.sock --alsa-device hw:CARD=rockchipes8388,DEV=0
+Restart=always
+RestartSec=1
+TimeoutStopSec=5
+
+[Install]
+WantedBy=luma.target

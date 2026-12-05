@@ -1,5 +1,7 @@
 add_library(luma_app STATIC
+    daemon_nodes.cpp
     inproc_app.cpp
+    motion_watchdog.cpp
 )
 
 add_library(luma::app ALIAS luma_app)
@@ -12,8 +14,10 @@ target_link_libraries(luma_app
     PUBLIC
         luma::core
         luma::safety
+        luma::hal
         luma::algo
         luma::perception
+        luma::execution
         luma::cognition
         luma::skills
         Threads::Threads

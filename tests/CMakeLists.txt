@@ -23,3 +23,20 @@ luma_add_test(test_post_reading_curiosity_skill skills/test_post_reading_curiosi
 luma_add_test(test_agent_harness cognition/test_agent_harness.cpp luma::cognition)
 luma_add_test(test_cloud_vlm_provider cognition/test_cloud_vlm_provider.cpp luma::cognition)
 luma_add_test(test_inproc_app app/test_inproc_app.cpp luma::app)
+luma_add_test(test_motion_watchdog app/test_motion_watchdog.cpp luma::app)
+
+if(LUMA_BUILD_DAEMONS)
+    luma_add_test(test_multiprocess_watchdog app/test_multiprocess_watchdog.cpp luma::app)
+    target_compile_definitions(test_multiprocess_watchdog PRIVATE
+        LUMA_MOTIOND_BIN="$<TARGET_FILE:luma-motiond>"
+        LUMA_BRAIND_BIN="$<TARGET_FILE:luma-braind>"
+        LUMA_VISIOND_BIN="$<TARGET_FILE:luma-visiond>"
+        LUMA_AUDIOD_BIN="$<TARGET_FILE:luma-audiod>"
+    )
+    add_dependencies(test_multiprocess_watchdog
+        luma-motiond
+        luma-braind
+        luma-visiond
+        luma-audiod
+    )
+endif()

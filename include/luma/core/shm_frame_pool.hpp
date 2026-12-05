@@ -104,10 +104,14 @@ public:
                       FrameRef* out_ref = nullptr,
                       uint32_t max_retries = 3U) const;
 
+    // 窥探指定共享内存池当前的写者 PID（零破坏现有 ShmPoolHeader 布局）
+    static Status peekWriterPid(const std::string& shm_name, uint32_t& out_pid);
+
     // 测试注入钩子（仅写者可调）：将指定槽的 seq 置为奇数以模拟写者在半写时 SIGKILL 崩溃
     Status debugSimulateMidWriteCrash(uint32_t slot_id);
 
     bool isWriter() const noexcept { return is_writer_; }
+    uint32_t writerPid() const noexcept { return writer_pid_; }
     uint8_t cameraId() const noexcept { return camera_id_; }
     uint32_t slotCount() const noexcept { return slot_count_; }
     uint32_t slotCapacity() const noexcept { return slot_capacity_; }
@@ -127,6 +131,7 @@ private:
     std::string shm_name_;
     bool is_writer_ = false;
     bool unlink_on_destroy_ = false;
+    uint32_t writer_pid_ = 0;
     uint8_t camera_id_ = 0;
     uint32_t slot_count_ = 0;
     uint32_t slot_capacity_ = 0;

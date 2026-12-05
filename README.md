@@ -4,7 +4,7 @@
 
 基于 **RK3588 + 桌面 6 轴串口机械臂 + 端侧 NPU 视觉与离线语音** 的纯 C++17 具身智能桌面机械臂助手系统。
 
-核心架构目标：**快慢双环解耦 + 混合零拷贝总线 + 三层物理安全兜底**，一套纯 C++17 代码支持单进程全栈闭环联调（`--mode=inproc`）与向三进程隔离部署（`visiond` / `braind` / `motiond`）演进。
+核心架构目标：**快慢双环解耦 + 混合零拷贝总线 + 三层物理安全兜底**，一套纯 C++17 代码支持单进程全栈闭环联调（`--mode=inproc`）与四进程故障域隔离守护部署（`luma-motiond` / `luma-visiond` / `luma-audiod` / `luma-braind`）。
 
 ---
 
@@ -31,7 +31,7 @@
 - **单进程全栈闭环 + 严格无环 DAG**：`core` → `safety / hal / algo / perception` → `execution / cognition` → `skills` → `app`，零循环依赖，核心层仅依赖 C++17 标准库与 POSIX 系统调用。
 - **确定性物理安全底座**：底层 `SafetyGuard` 独立于视觉与大模型，强制守住底座限位（`ID1 ≤ +28°`）、桌面高度底线（`Z ≥ 60mm`）、防 NaN 与最低时长限速；所有工具默认 `--dry-run` 零运动，必须显式 `--execute` 才驱动物理硬件。
 - **端侧多模态低延迟管线**：RK3588 NPU 自训 3 类模型（`~60 FPS`）+ `Drop-Oldest` 独立抓帧线程 + 12.5 Hz 非阻塞视觉伺服 + 离线 `sherpa-onnx` 中文 TTS / KWS 与半双工防自激门控。
-- **严苛质量门禁**：默认开启 `-Wall -Wextra -Wpedantic -Wshadow -Wconversion`，CI 覆盖 `Release`、`ASan+UBSan`、`TSan` 三矩阵（**14/14 测试全绿，0 数据竞争**）。
+- **严苛质量门禁**：默认开启 `-Wall -Wextra -Wpedantic -Wshadow -Wconversion`，CI 覆盖 `Release`、`ASan+UBSan`、`TSan` 三矩阵（**20/20 测试全绿，0 数据竞争，含真实四进程 `kill -9` / `SIGSTOP` 看门狗验收**）。
 
 ---
 
@@ -92,17 +92,30 @@ taskset -c 4-7 ./build/luma_brain_demo \
 
 ---
 
+## V2 四进程守护与 `systemd` 部署（`daemons/` & `deploy/systemd/`）
+
+| 守护进程 | 职责与故障域边界 | 保活与看门狗动作 |
+|---|---|---|
+| `luma-motiond` | UDS Hub + NexArm + LCUS-1 + L3 安全门禁 + 分级看门狗 | `OOMScoreAdjust=-500`，断链毫秒级兜底 |
+| `luma-visiond` | 双摄采集 + RKNPU + `ShmFramePool` 写者 | 崩溃停伺服但**保灯不断**，重启新建 SHM inode |
+| `luma-audiod` | 离线 KWS + `AsyncTtsSpeaker`（跨进程 `flock` 保护 `i2c-7`） | 崩溃静默降级，不打断控臂与台灯 |
+| `luma-braind` | `SkillRegistry` 多技能仲裁 + 2A 出口分流 + SHM 自愈重挂 | 崩溃立即停臂熄灯并锁存，重启显式解栓 |
+
+安装与启停说明见 **[deploy/systemd/README.md](./deploy/systemd/README.md)**。
+
+---
+
 ## 模块进度（滚动演进）
 
 | 模块 | 职责 | 当前状态 |
 |---|---|---|
-| `core` | 冻结 POD DTO、覆盖型环形缓冲、防重入 `InProcEventBus`、后续 UDS/SHM 总线 | ✅ Stage 1 全绿（ASan+TSan）；⏳ Stage 2（UDS + SHM 零拷贝三进程）规划中 |
+| `core` | 冻结 POD DTO、覆盖型环形缓冲、防重入 `InProcEventBus`、`UdsMessageBus` 星型总线、`ShmFramePool` 无锁 Seqlock | ✅ Stage 2.2/2.3 全绿（ASan+TSan） |
 | `safety` | 底座偏航围栏、桌面高度底线、防 NaN、限速保护 | ✅ 已完成并过 ASan+TSan（`SafetyGuard`） |
-| `hal` | POSIX 串口、TCP/Mock 传输、LCUS-1 继电器、ALSA/ES8388 音频自愈后端 | ✅ 单测全绿 + RK3588 真机实测通过 |
+| `hal` | POSIX 串口、TCP/Mock 传输、LCUS-1 继电器、ALSA/ES8388 自愈与跨进程 `I2cBusLock` (`flock`) | ✅ 单测全绿 + RK3588 真机实测通过 |
 | `algo` | 时间防抖滤波器、双轴视觉伺服控制器 | ✅ 单测全绿 + 真机伺服居中实测通过 |
 | `perception` | C++17 RKNPU 检测、场景构建、MJPEG HUD、`AudioFrontEnd` + 离线 KWS（含半双工门控） | ✅ 单测全绿 + RK3588 真机声学/视觉实测通过 |
 | `execution` | NexArm V1.0.2 状态机协议与驱动、`AsyncTtsSpeaker` + 离线 `SherpaTtsEngine` | ✅ 单测全绿 + RK3588 真机实测通过 |
-| `cognition` / `skills` / `app` | `AgentHarness` 护栏 + 规则降级、8 态伴读状态机 `ReadingAssistSM`、`InProcApp` 总装 | ✅ 全栈 14/14 单测通过 + RK3588 端到端集成实测（`--dry-run` 语音并发 + `--execute` 视觉/实灯/伺服闭环） |
+| `cognition` / `skills` / `app` | `AgentHarness` 护栏、`SkillRegistry` 多技能仲裁、`PostReadingCuriositySkill`、`MotionWatchdog` 及四进程守护 | ✅ 全栈 20/20 单测通过（含四进程 `kill -9`/`SIGSTOP` 实证） |
 
 ---
 

@@ -117,10 +117,12 @@ Status ShmFramePool::create(const std::string& shm_name,
         return Status::Error(ErrorCode::kIoError, "mmap(PROT_READ|PROT_WRITE) failed");
     }
 
+    const uint32_t pid = static_cast<uint32_t>(::getpid());
     std::unique_ptr<ShmFramePool> pool(new ShmFramePool());
     pool->shm_name_ = shm_name;
     pool->is_writer_ = true;
     pool->unlink_on_destroy_ = unlink_on_destroy;
+    pool->writer_pid_ = pid;
     pool->camera_id_ = camera_id;
     pool->slot_count_ = slot_count;
     pool->slot_capacity_ = slot_capacity;
@@ -135,7 +137,7 @@ Status ShmFramePool::create(const std::string& shm_name,
     hdr->slot_capacity = slot_capacity;
     hdr->camera_id = camera_id;
     std::memset(hdr->reserved_pad, 0, sizeof(hdr->reserved_pad));
-    hdr->writer_pid = static_cast<uint32_t>(::getpid());
+    hdr->writer_pid = pid;
     hdr->latest_packed.store(0ULL, std::memory_order_relaxed);
 
     for (uint32_t i = 0; i < slot_count; ++i) {
@@ -196,6 +198,7 @@ Status ShmFramePool::attach(const std::string& shm_name, std::unique_ptr<ShmFram
     pool->shm_name_ = shm_name;
     pool->is_writer_ = false;
     pool->unlink_on_destroy_ = false;
+    pool->writer_pid_ = hdr->writer_pid;
     pool->camera_id_ = hdr->camera_id;
     pool->slot_count_ = hdr->slot_count;
     pool->slot_capacity_ = hdr->slot_capacity;
@@ -334,6 +337,42 @@ Status ShmFramePool::readLatest(FrameMeta& out_meta,
     }
 
     return Status::Error(ErrorCode::kStaleFrame, "readLatest exceeded bounded retries");
+}
+
+Status ShmFramePool::peekWriterPid(const std::string& shm_name, uint32_t& out_pid) {
+    out_pid = 0;
+    if (!isValidShmName(shm_name)) {
+        return Status::Error(ErrorCode::kInvalidArg, "invalid shm_name");
+    }
+
+    const int fd = ::shm_open(shm_name.c_str(), O_RDONLY, 0);
+    if (fd < 0) {
+        return Status::Error(ErrorCode::kNotFound, "shm_open(peekWriterPid) failed");
+    }
+
+    struct stat st{};
+    if (::fstat(fd, &st) < 0 || st.st_size < static_cast<off_t>(sizeof(ShmPoolHeader))) {
+        ::close(fd);
+        return Status::Error(ErrorCode::kProtocolError, "shm size smaller than ShmPoolHeader");
+    }
+
+    void* addr = ::mmap(nullptr, sizeof(ShmPoolHeader), PROT_READ, MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (addr == MAP_FAILED) {
+        return Status::Error(ErrorCode::kIoError, "mmap(peekWriterPid) failed");
+    }
+
+    const auto* hdr = static_cast<const ShmPoolHeader*>(addr);
+    const bool valid = (hdr->ready.load(std::memory_order_acquire) == 1U) &&
+                       (hdr->magic == kShmPoolMagic) && (hdr->version == kShmPoolVersion);
+    const uint32_t pid = hdr->writer_pid;
+    (void)::munmap(addr, sizeof(ShmPoolHeader));
+
+    if (!valid) {
+        return Status::Error(ErrorCode::kProtocolError, "invalid or unready ShmPoolHeader");
+    }
+    out_pid = pid;
+    return Status::Ok();
 }
 
 Status ShmFramePool::debugSimulateMidWriteCrash(uint32_t slot_id) {
