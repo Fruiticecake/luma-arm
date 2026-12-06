@@ -319,6 +319,11 @@ std::string InProcApp::activeSkillName() const {
     return cached_active_skill_;
 }
 
+std::string InProcApp::activeSkillStateName() const {
+    std::lock_guard<std::mutex> lock(stats_mu_);
+    return cached_active_skill_state_;
+}
+
 skills::SkillRegistryStats InProcApp::registryStats() const {
     std::lock_guard<std::mutex> lock(stats_mu_);
     return cached_registry_stats_;
@@ -333,6 +338,7 @@ void InProcApp::syncObservableSkillState() {
     cached_state_.store(rstate, std::memory_order_release);
     std::lock_guard<std::mutex> lock(stats_mu_);
     cached_active_skill_ = registry_.activeSkillName();
+    cached_active_skill_state_ = registry_.activeSkillStateName();
     cached_registry_stats_ = registry_.stats();
 }
 
@@ -366,6 +372,9 @@ void InProcApp::dispatchOutputs(skills::SkillStepOutput initial_out, core::Stead
         if (out.epoch_invalidated) {
             (void)harness_.invalidateEpoch();
         }
+
+        // 先行同步活跃技能快照，确保 NexArmExecutor 执行本轮首条指令即可观测到新激活技能
+        syncObservableSkillState();
 
         if (out.vlm_request.has_value()) {
             const auto& vlm_req = *out.vlm_request;

@@ -73,6 +73,7 @@ void PostReadingCuriositySkill::resetToIdle() noexcept {
     state_entered_ms_ = 0;
     scan_step_entered_ms_ = 0;
     phone_since_ms_ = 0;
+    phone_lost_since_ms_ = 0;
     person_lost_since_ms_ = 0;
     last_has_person_ = false;
     last_has_phone_ = false;
@@ -134,6 +135,7 @@ SkillStepOutput PostReadingCuriositySkill::onDomainEvent(const SkillDomainEvent&
     scan_step_entered_ms_ = ev.timestamp_ms;
     scan_index_ = 0;
     phone_since_ms_ = 0;
+    phone_lost_since_ms_ = 0;
     person_lost_since_ms_ = 0;
     last_has_person_ = false;
     last_has_phone_ = false;
@@ -179,7 +181,15 @@ SkillStepOutput PostReadingCuriositySkill::onSceneState(const core::SceneStateMs
 
     if (state_ == CuriosityState::kObservingUser) {
         if (!last_has_person_) {
-            phone_since_ms_ = 0;
+            if (phone_since_ms_ != 0) {
+                if (phone_lost_since_ms_ == 0) {
+                    phone_lost_since_ms_ = scene.timestamp_ms;
+                } else if ((scene.timestamp_ms - phone_lost_since_ms_) >=
+                           cfg_.phone_dropout_grace_ms) {
+                    phone_since_ms_ = 0;
+                    phone_lost_since_ms_ = 0;
+                }
+            }
             if (person_lost_since_ms_ == 0) {
                 person_lost_since_ms_ = scene.timestamp_ms;
             } else if ((scene.timestamp_ms - person_lost_since_ms_) >= cfg_.person_lost_ms) {
@@ -191,6 +201,12 @@ SkillStepOutput PostReadingCuriositySkill::onSceneState(const core::SceneStateMs
 
         person_lost_since_ms_ = 0;
         if (last_has_phone_) {
+            if (phone_lost_since_ms_ != 0) {
+                if ((scene.timestamp_ms - phone_lost_since_ms_) >= cfg_.phone_dropout_grace_ms) {
+                    phone_since_ms_ = scene.timestamp_ms;
+                }
+                phone_lost_since_ms_ = 0;
+            }
             if (phone_since_ms_ == 0) {
                 phone_since_ms_ = scene.timestamp_ms;
             } else if ((scene.timestamp_ms - phone_since_ms_) >= cfg_.phone_confirm_ms) {
@@ -204,9 +220,15 @@ SkillStepOutput PostReadingCuriositySkill::onSceneState(const core::SceneStateMs
                 req.trigger_reason = "post_reading_phone_60s";
                 out.vlm_request = std::move(req);
             }
-        } else {
-            // 中途放下手机立即清零计时，防止碎片化看一眼手机累计误触
-            phone_since_ms_ = 0;
+        } else if (phone_since_ms_ != 0) {
+            if (phone_lost_since_ms_ == 0) {
+                phone_lost_since_ms_ = scene.timestamp_ms;
+            } else if ((scene.timestamp_ms - phone_lost_since_ms_) >=
+                       cfg_.phone_dropout_grace_ms) {
+                // 真正放下手机超过宽限窗 -> 清零计时，防止碎片化看一眼手机累计误触
+                phone_since_ms_ = 0;
+                phone_lost_since_ms_ = 0;
+            }
         }
         return out;
     }
@@ -253,6 +275,11 @@ SkillStepOutput PostReadingCuriositySkill::onTick(core::SteadyMs now_ms) {
     }
 
     if (state_ == CuriosityState::kObservingUser) {
+        if (phone_since_ms_ != 0 && phone_lost_since_ms_ != 0 &&
+            (now_ms - phone_lost_since_ms_) >= cfg_.phone_dropout_grace_ms) {
+            phone_since_ms_ = 0;
+            phone_lost_since_ms_ = 0;
+        }
         if (person_lost_since_ms_ != 0 && (now_ms - person_lost_since_ms_) >= cfg_.person_lost_ms) {
             enterRetreating(now_ms, out);
             return out;

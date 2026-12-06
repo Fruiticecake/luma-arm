@@ -42,6 +42,24 @@ core::Status RuleFallbackProvider::infer(const ModelRequest& req, ModelResponse&
     out_resp.latency_ms = 0;
     out_resp.degraded_to_fallback = true;
 
+    if (req.trigger_reason == "post_reading_phone_60s") {
+        const auto& scene = req.scene_state;
+        if (scene.has_person != 0 && scene.has_phone != 0) {
+            out_resp.decision.intent = ModelIntent::kDenyPlayingPhone;
+            out_resp.decision.confidence = 0.90f;
+            out_resp.decision.suggest_move = false;
+            out_resp.decision.rationale = "local rule: post-reading continuous person + phone detected";
+            out_resp.status = core::Status::Ok();
+            return out_resp.status;
+        }
+        out_resp.decision.intent = ModelIntent::kNone;
+        out_resp.decision.confidence = 0.80f;
+        out_resp.decision.suggest_move = false;
+        out_resp.decision.rationale = "local rule: post-reading phone no longer present";
+        out_resp.status = core::Status::Ok();
+        return out_resp.status;
+    }
+
     if (!isReadingScope(req.trigger_reason)) {
         out_resp.out_of_fallback_scope = true;
         out_resp.decision.intent = ModelIntent::kNone;

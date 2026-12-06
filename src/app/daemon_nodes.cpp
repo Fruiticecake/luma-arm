@@ -10,9 +10,7 @@
 
 #include <unistd.h>
 
-#ifdef LUMA_HAS_ALSA
-#include "luma/hal/alsa_audio_device.hpp"
-#endif
+#include "luma/hal/audio_device.hpp"
 
 namespace luma::app {
 

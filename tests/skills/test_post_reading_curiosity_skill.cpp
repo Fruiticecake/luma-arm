@@ -297,4 +297,26 @@ LUMA_TEST(C07_VlmTimeoutFallbackAndSafetyFaultNoHome) {
     LUMA_EXPECT_FALSE(hasAction(fault_out.cmds, SkillAction::kHome));
 }
 
+// ----------------------------------------------------------------------------
+// C08: NPU 短暂漏检抖动 (<1.2s) 保留刷手机累计计时，真实放下 (>1.2s) 才清零
+// ----------------------------------------------------------------------------
+LUMA_TEST(C08_ShortDetectionFlickerPreservesContinuousPhoneTimer) {
+    SafetyGuard guard;
+    PostReadingCuriosityConfig cfg{};
+    cfg.phone_confirm_ms = 6000;
+    cfg.phone_dropout_grace_ms = 1200;
+    PostReadingCuriositySkill skill(guard, cfg);
+
+    skill.onDomainEvent(makeReadingEnded(1000));
+    skill.onSceneState(makeScene(1500, 1, 0, 1));
+    // 持续到 4000ms 时短暂漏检 person 400ms、又漏检 phone 500ms（均 < 1200ms 宽限）
+    skill.onSceneState(makeScene(4000, 0, 0, 1));
+    skill.onSceneState(makeScene(4400, 1, 0, 0));
+    skill.onSceneState(makeScene(4900, 1, 0, 1));
+    // 仍以最初 1500ms 起算，7500ms 满 6000ms 准时触发
+    auto at_6s = skill.onSceneState(makeScene(7500, 1, 0, 1));
+    LUMA_EXPECT_EQ(skill.curiosityState(), CuriosityState::kConfirmingVlm);
+    LUMA_EXPECT_TRUE(at_6s.vlm_request.has_value());
+}
+
 LUMA_TEST_MAIN()

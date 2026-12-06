@@ -20,6 +20,7 @@
 #include "luma/perception/sherpa_kws_engine.hpp"
 #endif
 #include "luma/safety/safety_guard.hpp"
+#include "luma/skills/post_reading_curiosity_skill.hpp"
 #include "luma/skills/reading_assist_sm.hpp"
 
 #include <algorithm>
@@ -30,6 +31,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -61,9 +63,11 @@ struct GlobalObservation {
     bool valid = false;
     bool has_person = false;
     bool has_book = false;
+    bool has_phone = false;
     float book_gx = 0.5f;
     float book_gy = 0.5f;
     float book_conf = 0.0f;
+    float phone_conf = 0.0f;
     uint64_t frames_processed = 0;
     cv::Mat gray;
     cv::Mat hud_bgr;
@@ -162,6 +166,11 @@ public:
         book_in_view_.store(visible, std::memory_order_release);
     }
 
+    void setCuriosityActiveProbe(std::function<bool()> fn) {
+        std::lock_guard<std::mutex> lock(probe_mu_);
+        curiosity_probe_ = std::move(fn);
+    }
+
     luma::core::Status moveSafePose(const luma::core::ArmPose& target, uint16_t duration_ms,
                                     const char* tag) {
         const auto st = guard_.validatePose(target, duration_ms);
@@ -191,13 +200,18 @@ public:
         out_ack.result = luma::core::ErrorCode::kOk;
         out_ack.state = luma::core::CmdAckState::kCompleted;
 
+        const bool in_curiosity = isCuriosityActive();
         std::lock_guard<std::mutex> lock(mu_);
+        if (!in_curiosity) {
+            curiosity_lifted_ = false;
+        }
         switch (cmd.action) {
             case luma::core::SkillAction::kMovePose: {
                 luma::core::ArmPose target = cmd.target_pose;
-                if (keep_target_on_approach_ && book_in_view_.load(std::memory_order_acquire) &&
+                if (!in_curiosity && keep_target_on_approach_ &&
+                    book_in_view_.load(std::memory_order_acquire) &&
                     guard_.validatePose(pose_, cmd.duration_ms).ok()) {
-                    // 保持当前已锁定的方位，仅温和微调高度/俯仰进入伴读区，避免盲切默认方位丢书
+                    // 仅在伴读态保持已锁定方位微调高度/俯仰，好奇歪头凝视态保留完整目标位姿（含 roll=+18°）
                     target.x_mm = std::clamp(pose_.x_mm, 140.0f, 270.0f);
                     target.y_mm = pose_.y_mm;
                     target.z_mm = std::clamp(pose_.z_mm, 220.0f, 330.0f);
@@ -220,14 +234,35 @@ public:
                 pose_ = target;
                 std::cout << "[CMD] kMovePose X=" << pose_.x_mm << " Y=" << pose_.y_mm
                           << " Z=" << pose_.z_mm << " Pitch=" << pose_.pitch_deg
+                          << " Roll=" << pose_.roll_deg
                           << (execute_ ? " [EXEC]" : " [DRY]") << "\n";
                 break;
             }
             case luma::core::SkillAction::kLookAtYaw: {
-                // 当已经看到书时，保持当前姿态直接完成定向进入观察期
-                if (book_in_view_.load(std::memory_order_acquire)) {
+                // 仅在非好奇探索态才因视野有书短路，确保合书交棒后能真实左右巡检寻人
+                if (!in_curiosity && book_in_view_.load(std::memory_order_acquire)) {
                     std::cout << "[CMD] kLookAtYaw (book already in view, holding pose)\n";
                     break;
+                }
+                if (in_curiosity && !curiosity_lifted_) {
+                    const luma::core::ArmPose lift_pose{175.0f, 0.0f, 230.0f, -15.0f, 0.0f, -45.0f};
+                    if (guard_.validatePose(lift_pose, 900).ok()) {
+                        bool lift_ok = true;
+                        if (execute_ && driver_ != nullptr) {
+                            lift_ok = driver_->moveToPose(lift_pose, 900).ok();
+                        }
+                        if (lift_ok) {
+                            pose_ = lift_pose;
+                            curiosity_lifted_ = true;
+                            std::cout << "[CMD] kLookAtYaw curiosity pitch-lift -> X="
+                                      << pose_.x_mm << " Y=" << pose_.y_mm
+                                      << " Z=" << pose_.z_mm << " Pitch=" << pose_.pitch_deg
+                                      << (execute_ ? " [EXEC]" : " [DRY]") << "\n";
+                            if (execute_) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(950));
+                            }
+                        }
+                    }
                 }
                 const int raw_pulse =
                     2048 + static_cast<int>(std::lround(cmd.target_yaw_deg * 11.3667f));
@@ -252,6 +287,7 @@ public:
             }
             case luma::core::SkillAction::kHome: {
                 tracking_active_ = false;
+                curiosity_lifted_ = false;
                 luma::core::ArmPose park = comfort_park_pose_;
                 if (!guard_.validatePose(park, 1200).ok()) {
                     park = luma::core::ArmPose{130.0f, 0.0f, 180.0f, -35.0f, 0.0f, -30.0f};
@@ -267,6 +303,7 @@ public:
             case luma::core::SkillAction::kStop:
             case luma::core::SkillAction::kEmergencyTorqueOff: {
                 tracking_active_ = false;
+                curiosity_lifted_ = false;
                 if (speaker_ != nullptr) {
                     speaker_->cancelCurrent();
                 }
@@ -306,8 +343,26 @@ public:
                 }
                 break;
             case luma::core::SkillAction::kSetPrivacyCover:
-            case luma::core::SkillAction::kGentleNudge:
                 break;
+            case luma::core::SkillAction::kGentleNudge: {
+                if (std::fabs(pose_.roll_deg) >= 10.0f) {
+                    std::cout << "[CMD] kGentleNudge (holding playful roll=" << pose_.roll_deg
+                              << "deg)\n";
+                    break;
+                }
+                luma::core::ArmPose nudge = pose_;
+                nudge.roll_deg = std::clamp(pose_.roll_deg + 12.0f, guard_.limits().roll_min_deg,
+                                            guard_.limits().roll_max_deg);
+                if (guard_.validatePose(nudge, 500).ok()) {
+                    if (execute_ && driver_ != nullptr) {
+                        (void)driver_->moveToPose(nudge, 500);
+                    }
+                    pose_ = nudge;
+                    std::cout << "[CMD] kGentleNudge in-place roll=" << pose_.roll_deg
+                              << (execute_ ? " [EXEC]" : " [DRY]") << "\n";
+                }
+                break;
+            }
         }
         return luma::core::Status::Ok();
     }
@@ -351,6 +406,15 @@ public:
     }
 
 private:
+    bool isCuriosityActive() const {
+        std::function<bool()> fn;
+        {
+            std::lock_guard<std::mutex> lock(probe_mu_);
+            fn = curiosity_probe_;
+        }
+        return fn ? fn() : false;
+    }
+
     luma::execution::NexArmDriver* driver_;
     luma::hal::LcusRelayLight* relay_;
     luma::execution::AsyncTtsSpeaker* speaker_;
@@ -359,16 +423,21 @@ private:
     bool execute_;
     bool keep_target_on_approach_;
     std::atomic<bool> book_in_view_{false};
+    mutable std::mutex probe_mu_;
+    std::function<bool()> curiosity_probe_;
     mutable std::mutex mu_;
     luma::core::ArmPose comfort_park_pose_;
     luma::core::ArmPose pose_;
     uint8_t light_percent_ = 0;
     bool tracking_active_ = false;
+    bool curiosity_lifted_ = false;
 };
 
 void drawBrainHud(cv::Mat& vis,
                   const luma::perception::DetectionFrame& det_frame,
                   luma::skills::ReadingState sm_state,
+                  const std::string& active_skill,
+                  const std::string& active_skill_state,
                   uint8_t light_pct,
                   float lux,
                   uint64_t dropped_frames,
@@ -386,12 +455,17 @@ void drawBrainHud(cv::Mat& vis,
 
     cv::rectangle(vis, cv::Point(0, 0), cv::Point(vis.cols, 28), cv::Scalar(20, 20, 20), -1);
     std::ostringstream top;
-    top << (execute ? "EXEC" : "DRY") << " state=" << luma::skills::readingStateName(sm_state)
-        << " lux=" << std::fixed << std::setprecision(1) << lux
+    top << (execute ? "EXEC" : "DRY") << " ";
+    if (!active_skill.empty()) {
+        top << active_skill << "[" << active_skill_state << "]";
+    } else {
+        top << "state=" << luma::skills::readingStateName(sm_state);
+    }
+    top << " lux=" << std::fixed << std::setprecision(1) << lux
         << " pwm=" << static_cast<int>(light_pct) << "%"
         << " vlm=" << stats.vlm_requests << "/" << stats.vlm_results
         << " servo=" << stats.servo_steps << " drop=" << dropped_frames;
-    cv::putText(vis, top.str(), cv::Point(8, 19), cv::FONT_HERSHEY_SIMPLEX, 0.46,
+    cv::putText(vis, top.str(), cv::Point(8, 19), cv::FONT_HERSHEY_SIMPLEX, 0.44,
                 cv::Scalar(240, 240, 240), 1);
 }
 
@@ -406,6 +480,7 @@ void printUsage(const char* prog) {
               << "  --rotate <deg>        (0|90|180|270, default 0)\n"
               << "  --conf <float>        (default 0.25, enter threshold)\n"
               << "  --track-conf <float>  (default 0.18, book maintain threshold during lit tracking)\n"
+              << "  --phone-conf <float>  (default 0.14, cell phone recall floor during curiosity observation)\n"
               << "  --book-lost-ms <ms>   (default 18000, continuous book-closed timeout before lamp off)\n"
               << "  --lux <float>         (default -1.0 = missing sensor -> dark allowed)\n"
               << "  --x-sign <1|-1>       (default -1.0)\n"
@@ -451,6 +526,11 @@ void printUsage(const char* prog) {
               << "  --simulate-wake-ms <ms> (optional simulated kWake injection after ms; 0=off)\n"
               << "  --simulate-stop-after-lit-sec <S> (optional auto kStop after S sec lit; 0=off)\n"
               << "  --e2e-self-wake <text> (optional acoustic self-wake utterance via speaker)\n"
+              << "  --enable-curiosity    (mount V2 PostReadingCuriositySkill for 4A/4C live show)\n"
+              << "  --curiosity-demo-fast (short thresholds for quick live demo: book_lost=5s, phone=6s, gaze=3s)\n"
+              << "  --curiosity-phone-ms <ms> (default 60000, continuous person+phone before VLM)\n"
+              << "  --curiosity-gaze-ms <ms>  (default 3000, silent playful gaze duration)\n"
+              << "  --curiosity-scan-dwell-ms <ms> (default 2000, dwell time per search yaw)\n"
               << "  --warmup-frames <N>   (AE warmup drop frames, -1=auto: 0 for V4L2, 25 for MIPI/GStreamer)\n"
               << "  --execute             (drive physical arm)\n"
               << "  --no-arm              (skip serial connect)\n";
@@ -493,7 +573,15 @@ int main(int argc, char** argv) {
     int rotate_deg = 0;
     float conf_thresh = 0.25f;
     float track_conf_thresh = 0.18f;
+    float phone_conf_thresh = 0.14f;
     int64_t book_lost_ms = 18000;
+    bool book_lost_ms_set = false;
+    bool enable_curiosity = false;
+    bool curiosity_demo_fast = false;
+    int64_t curiosity_phone_ms = 60000;
+    bool curiosity_phone_ms_set = false;
+    int64_t curiosity_gaze_ms = 3000;
+    int64_t curiosity_scan_dwell_ms = 2000;
     float lux_override = -1.0f;
     float x_sign = -1.0f;
     float y_sign = -1.0f;
@@ -562,7 +650,23 @@ int main(int argc, char** argv) {
         else if (arg == "--rotate") rotate_deg = std::stoi(needVal("--rotate"));
         else if (arg == "--conf") conf_thresh = std::stof(needVal("--conf"));
         else if (arg == "--track-conf") track_conf_thresh = std::stof(needVal("--track-conf"));
-        else if (arg == "--book-lost-ms") book_lost_ms = std::stoll(needVal("--book-lost-ms"));
+        else if (arg == "--phone-conf") phone_conf_thresh = std::stof(needVal("--phone-conf"));
+        else if (arg == "--book-lost-ms") {
+            book_lost_ms = std::stoll(needVal("--book-lost-ms"));
+            book_lost_ms_set = true;
+        } else if (arg == "--enable-curiosity") {
+            enable_curiosity = true;
+        } else if (arg == "--curiosity-demo-fast") {
+            enable_curiosity = true;
+            curiosity_demo_fast = true;
+        } else if (arg == "--curiosity-phone-ms") {
+            curiosity_phone_ms = std::stoll(needVal("--curiosity-phone-ms"));
+            curiosity_phone_ms_set = true;
+        } else if (arg == "--curiosity-gaze-ms") {
+            curiosity_gaze_ms = std::stoll(needVal("--curiosity-gaze-ms"));
+        } else if (arg == "--curiosity-scan-dwell-ms") {
+            curiosity_scan_dwell_ms = std::stoll(needVal("--curiosity-scan-dwell-ms"));
+        }
         else if (arg == "--lux") lux_override = std::stof(needVal("--lux"));
         else if (arg == "--x-sign") x_sign = std::stof(needVal("--x-sign"));
         else if (arg == "--y-sign") y_sign = std::stof(needVal("--y-sign"));
@@ -596,7 +700,8 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, onSigInt);
 
     luma::perception::Yolov5Config yolo_cfg{};
-    yolo_cfg.conf_threshold = std::min(conf_thresh, track_conf_thresh);
+    yolo_cfg.conf_threshold =
+        std::min(conf_thresh, std::min(track_conf_thresh, phone_conf_thresh));
     if (!global_camera_dev.empty()) {
         yolo_cfg.npu_core_mask = 1;  // Pin wrist eye to NPU Core 0
     }
@@ -625,7 +730,7 @@ int main(int argc, char** argv) {
     bool global_cam_ready = false;
     if (!global_camera_dev.empty()) {
         luma::perception::Yolov5Config g_cfg{};
-        g_cfg.conf_threshold = global_conf_thresh;
+        g_cfg.conf_threshold = std::min(global_conf_thresh, phone_conf_thresh);
         g_cfg.npu_core_mask = 2;  // Pin global eye to NPU Core 1
         global_detector = std::make_unique<luma::perception::RknnYolov5Detector>();
         const std::string g_model = global_model_path.empty() ? model_path : global_model_path;
@@ -786,14 +891,55 @@ int main(int argc, char** argv) {
     std::cout << "[INIT] CloudVlmProvider available=" << (cloud_vlm->isAvailable() ? 1 : 0)
               << " (fallback=RuleFallbackProvider)\n";
 
+    if (curiosity_demo_fast) {
+        if (!book_lost_ms_set) {
+            book_lost_ms = 5000;
+        }
+        if (!curiosity_phone_ms_set) {
+            curiosity_phone_ms = 6000;
+        }
+        if (curiosity_scan_dwell_ms == 2000) {
+            curiosity_scan_dwell_ms = 1800;
+        }
+    }
+
+    const luma::safety::SafetyGuard demo_safety_guard(limits);
     luma::app::InProcAppConfig app_cfg{};
     app_cfg.lux_override = lux_override;
     app_cfg.reading_cfg.book_lost_confirm_ms = book_lost_ms;
     app_cfg.reading_cfg.require_person_during_tracking = false;
+    app_cfg.reading_cfg.require_debounced_on_scene_trigger = true;
     if (global_cam_ready || auto_search) {
         app_cfg.reading_cfg.orient_timeout_ms = 20000;
     }
     luma::app::InProcApp app(limits, executor, cloud_vlm, app_cfg);
+    if (enable_curiosity) {
+        luma::skills::PostReadingCuriosityConfig ccfg{};
+        ccfg.scan_dwell_ms = curiosity_scan_dwell_ms;
+        ccfg.phone_confirm_ms = curiosity_phone_ms;
+        ccfg.gaze_hold_ms = curiosity_gaze_ms;
+        if (curiosity_demo_fast) {
+            ccfg.person_lost_ms = 4000;
+            ccfg.observe_max_ms = 30000;
+            ccfg.remind_hold_ms = 2500;
+            ccfg.phone_dropout_grace_ms = 2000;
+        }
+        const auto reg_st = app.registerSkill(
+            std::make_unique<luma::skills::PostReadingCuriositySkill>(demo_safety_guard, ccfg));
+        if (!reg_st.ok()) {
+            std::cerr << "[FAIL] registerSkill(PostReadingCuriositySkill): " << reg_st.message
+                      << "\n";
+            mjpeg_server.stop();
+            return 1;
+        }
+        std::cout << "[INIT] PostReadingCuriositySkill mounted (demo_fast="
+                  << (curiosity_demo_fast ? 1 : 0)
+                  << ", book_lost_ms=" << book_lost_ms
+                  << ", phone_ms=" << curiosity_phone_ms
+                  << ", gaze_ms=" << curiosity_gaze_ms << ")\n";
+    }
+    executor->setCuriosityActiveProbe(
+        [&app]() { return app.activeSkillName() == "post_reading_curiosity"; });
     if (const auto st = app.start(); !st.ok()) {
         std::cerr << "[FAIL] InProcApp::start: " << st.message << "\n";
         mjpeg_server.stop();
@@ -900,10 +1046,13 @@ int main(int argc, char** argv) {
     std::mutex global_obs_mu;
     GlobalObservation global_obs{};
     std::atomic<bool> global_running{global_cam_ready};
+    std::atomic<bool> curiosity_active_atomic{false};
     std::thread global_thread;
     if (global_cam_ready) {
         global_thread = std::thread([&]() {
             luma::core::SteadyMs last_infer_ms = 0;
+            luma::core::SteadyMs last_gdet_log_ms = 0;
+            bool prev_g_phone = false;
             while (global_running.load(std::memory_order_acquire) && g_stop == 0) {
                 cv::Mat gbgr;
                 if (!global_cap.read(gbgr) || gbgr.empty()) {
@@ -925,6 +1074,22 @@ int main(int argc, char** argv) {
                     continue;
                 }
 
+                // State-conditioned global filter: keep global_conf_thresh for normal classes,
+                // lower cell phone floor to --phone-conf during active Curiosity observation.
+                const bool g_curiosity = curiosity_active_atomic.load(std::memory_order_relaxed);
+                const float g_phone_min =
+                    g_curiosity ? std::min(global_conf_thresh, phone_conf_thresh)
+                                : global_conf_thresh;
+                gdet.detections.erase(
+                    std::remove_if(gdet.detections.begin(), gdet.detections.end(),
+                                   [&](const luma::perception::Detection& d) {
+                                       const float min_c = (d.label == "cell phone")
+                                                               ? g_phone_min
+                                                               : global_conf_thresh;
+                                       return d.confidence < min_c;
+                                   }),
+                    gdet.detections.end());
+
                 // Filter out upper-wall false 'book' boxes on horizontally mounted global eye
                 if (global_roi_ymin > 0.0f && gdet.image_height > 0) {
                     const float min_cy = global_roi_ymin * static_cast<float>(gdet.image_height);
@@ -940,11 +1105,17 @@ int main(int argc, char** argv) {
 
                 bool g_person = false;
                 bool g_book = false;
+                bool g_phone = false;
                 float best_b_conf = 0.0f;
+                float best_p_conf = 0.0f;
                 float best_gx = 0.5f;
                 float best_gy = 0.5f;
                 for (const auto& d : gdet.detections) {
                     if (d.label == "person") g_person = true;
+                    if (d.label == "cell phone" && d.confidence > best_p_conf) {
+                        g_phone = true;
+                        best_p_conf = d.confidence;
+                    }
                     if (d.label == "book" && d.confidence > best_b_conf &&
                         gdet.image_width > 0 && gdet.image_height > 0) {
                         g_book = true;
@@ -953,13 +1124,31 @@ int main(int argc, char** argv) {
                         best_gy = 0.5f * (d.y1 + d.y2) / static_cast<float>(gdet.image_height);
                     }
                 }
+                if (!gdet.detections.empty() &&
+                    ((now_g - last_gdet_log_ms) >= 1000 || (g_phone && !prev_g_phone))) {
+                    last_gdet_log_ms = now_g;
+                    std::ostringstream glog;
+                    glog << "[GDET]";
+                    for (const auto& d : gdet.detections) {
+                        glog << " " << d.label << ":" << std::fixed << std::setprecision(2)
+                             << d.confidence << "[" << static_cast<int>(d.x1) << ","
+                             << static_cast<int>(d.y1) << "," << static_cast<int>(d.x2) << ","
+                             << static_cast<int>(d.y2) << "]";
+                    }
+                    glog << "\n";
+                    std::cout << glog.str();
+                }
+                prev_g_phone = g_phone;
 
                 cv::Mat ghud = gbgr.clone();
                 for (const auto& d : gdet.detections) {
                     const cv::Point p1(static_cast<int>(d.x1), static_cast<int>(d.y1));
                     const cv::Point p2(static_cast<int>(d.x2), static_cast<int>(d.y2));
                     const cv::Scalar col =
-                        (d.label == "book") ? cv::Scalar(0, 220, 90) : cv::Scalar(240, 180, 40);
+                        (d.label == "book")
+                            ? cv::Scalar(0, 220, 90)
+                            : ((d.label == "cell phone") ? cv::Scalar(0, 180, 255)
+                                                         : cv::Scalar(240, 180, 40));
                     cv::rectangle(ghud, p1, p2, col, 2);
                     std::ostringstream oss;
                     oss << d.label << " " << std::fixed << std::setprecision(2) << d.confidence;
@@ -969,7 +1158,8 @@ int main(int argc, char** argv) {
                 cv::rectangle(ghud, cv::Point(0, 0), cv::Point(ghud.cols, 28),
                               cv::Scalar(20, 20, 20), -1);
                 std::ostringstream gtop;
-                gtop << "GLOBAL person=" << (g_person ? 1 : 0) << " book=" << (g_book ? 1 : 0);
+                gtop << "GLOBAL person=" << (g_person ? 1 : 0) << " book=" << (g_book ? 1 : 0)
+                     << " phone=" << (g_phone ? 1 : 0);
                 if (g_book) {
                     gtop << " (" << std::fixed << std::setprecision(2) << best_gx << "," << best_gy
                          << ")";
@@ -981,9 +1171,11 @@ int main(int argc, char** argv) {
                 global_obs.valid = true;
                 global_obs.has_person = g_person;
                 global_obs.has_book = g_book;
+                global_obs.has_phone = g_phone;
                 global_obs.book_gx = best_gx;
                 global_obs.book_gy = best_gy;
                 global_obs.book_conf = best_b_conf;
+                global_obs.phone_conf = best_p_conf;
                 ++global_obs.frames_processed;
                 global_obs.gray = std::move(ggray);
                 global_obs.hud_bgr = std::move(ghud);
@@ -1034,6 +1226,7 @@ int main(int argc, char** argv) {
     }
     uint32_t seq = 0;
     auto last_state = app.currentState();
+    std::string last_skill_tag = "idle";
     bool ever_saw_book = false;
 
     while (g_stop == 0) {
@@ -1107,23 +1300,37 @@ int main(int argc, char** argv) {
         // kIlluminatingTrack so warm LED glare or partial page-turn shadows do not falsely turn off
         // the reading lamp.
         const auto pre_det_state = app.currentState();
+        const bool pre_curiosity_running = (app.activeSkillName() == "post_reading_curiosity");
         const float effective_book_conf =
             (pre_det_state == luma::skills::ReadingState::kIlluminatingTrack) ? track_conf_thresh
                                                                              : conf_thresh;
+        const float effective_person_conf =
+            pre_curiosity_running ? std::min(conf_thresh, 0.20f) : conf_thresh;
+        const float effective_phone_conf =
+            pre_curiosity_running ? std::min(conf_thresh, phone_conf_thresh) : conf_thresh;
+        curiosity_active_atomic.store(pre_curiosity_running, std::memory_order_relaxed);
         det_frame.detections.erase(
             std::remove_if(det_frame.detections.begin(), det_frame.detections.end(),
                            [&](const luma::perception::Detection& d) {
-                               const float min_c =
-                                   (d.label == "book") ? effective_book_conf : conf_thresh;
+                               float min_c = conf_thresh;
+                               if (d.label == "book") {
+                                   min_c = effective_book_conf;
+                               } else if (d.label == "person") {
+                                   min_c = effective_person_conf;
+                               } else if (d.label == "cell phone") {
+                                   min_c = effective_phone_conf;
+                               }
                                return d.confidence < min_c;
                            }),
             det_frame.detections.end());
 
         bool saw_book = false;
         bool saw_person = false;
+        bool saw_phone = false;
         for (const auto& d : det_frame.detections) {
             if (d.label == "book") saw_book = true;
             if (d.label == "person") saw_person = true;
+            if (d.label == "cell phone") saw_phone = true;
         }
         if (saw_book && !ever_saw_book) {
             ever_saw_book = true;
@@ -1149,10 +1356,14 @@ int main(int argc, char** argv) {
             gobs_copy = global_obs;
         }
 
-        // Fuse person presence from Global Eye (or --assume-person fallback in single-cam mode)
+        // Fuse person & cell phone presence from Global Eye (or --assume-person fallback)
+        const auto pre_state = app.currentState();
+        const bool curiosity_running = (app.activeSkillName() == "post_reading_curiosity");
+        curiosity_active_atomic.store(curiosity_running, std::memory_order_relaxed);
         auto dets_for_app = det_frame.detections;
+        const bool any_phone_visible = saw_phone || (gobs_copy.valid && gobs_copy.has_phone);
         if (!saw_person && ((gobs_copy.valid && gobs_copy.has_person) ||
-                            (assume_person && saw_book))) {
+                            (assume_person && (saw_book || (curiosity_running && any_phone_visible))))) {
             luma::perception::Detection syn{};
             syn.class_id = 0;
             syn.label = "person";
@@ -1163,14 +1374,24 @@ int main(int argc, char** argv) {
             syn.y2 = static_cast<float>(det_frame.image_height);
             dets_for_app.push_back(std::move(syn));
         }
+        if (!saw_phone && gobs_copy.valid && gobs_copy.has_phone) {
+            luma::perception::Detection syn_p{};
+            syn_p.class_id = 67;
+            syn_p.label = "cell phone";
+            syn_p.confidence = gobs_copy.phone_conf;
+            syn_p.x1 = 0.0f;
+            syn_p.y1 = 0.0f;
+            syn_p.x2 = static_cast<float>(det_frame.image_width);
+            syn_p.y2 = static_cast<float>(det_frame.image_height);
+            dets_for_app.push_back(std::move(syn_p));
+        }
 
         // Global-to-Wrist Cooperative Search: when wrist does NOT see book during kOrienting
-        // (after wake) or --auto-search in kIdle, prioritize Global Eye coarse guidance first,
-        // then gracefully fall back to safe desktop sweep waypoints.
-        const auto pre_state = app.currentState();
+        // (after wake) or --auto-search in kIdle (and Curiosity is NOT running), search desktop.
         const bool should_search =
-            !saw_book && (pre_state == luma::skills::ReadingState::kOrienting ||
-                          (auto_search && pre_state == luma::skills::ReadingState::kIdle));
+            !curiosity_running && !saw_book &&
+            (pre_state == luma::skills::ReadingState::kOrienting ||
+             (auto_search && pre_state == luma::skills::ReadingState::kIdle));
         if (should_search && (now_ms - last_search_ms) >= 1500) {
             last_search_ms = now_ms;
             if (gobs_copy.valid && gobs_copy.has_book && global_guided_sweep.empty()) {
@@ -1210,6 +1431,14 @@ int main(int argc, char** argv) {
             std::cout << "[STATE] " << luma::skills::readingStateName(last_state) << " -> "
                       << luma::skills::readingStateName(cur_state) << "\n";
             last_state = cur_state;
+        }
+        const std::string cur_skill = app.activeSkillName();
+        const std::string cur_skill_state = app.activeSkillStateName();
+        const std::string cur_skill_tag =
+            cur_skill.empty() ? "idle" : (cur_skill + "[" + cur_skill_state + "]");
+        if (cur_skill_tag != last_skill_tag) {
+            std::cout << "[SKILL] " << last_skill_tag << " -> " << cur_skill_tag << "\n";
+            last_skill_tag = cur_skill_tag;
         }
 
         // Objective Global-Eye Light-On / Light-Off verification
@@ -1252,8 +1481,9 @@ int main(int argc, char** argv) {
                     cv::imwrite(snap_prefix + "_global_light_on.jpg", gobs_copy.hud_bgr);
                 }
                 cv::Mat wrist_lit = cf.bgr.clone();
-                drawBrainHud(wrist_lit, det_frame, cur_state, cur_light_pct, lux_override,
-                             frame_slot.droppedCount(), app.stats(), execute);
+                drawBrainHud(wrist_lit, det_frame, cur_state, cur_skill, cur_skill_state,
+                             cur_light_pct, lux_override, frame_slot.droppedCount(), app.stats(),
+                             execute);
                 cv::imwrite(snap_prefix + "_wrist_lit.jpg", wrist_lit);
             }
         }
@@ -1294,7 +1524,7 @@ int main(int argc, char** argv) {
         }
 
         if (mjpeg_port > 0 || !snap_prefix.empty()) {
-            drawBrainHud(cf.bgr, det_frame, cur_state, cur_light_pct,
+            drawBrainHud(cf.bgr, det_frame, cur_state, cur_skill, cur_skill_state, cur_light_pct,
                          lux_override, frame_slot.droppedCount(), app.stats(), execute);
             if (mjpeg_port > 0) {
                 if (gobs_copy.valid && !gobs_copy.hud_bgr.empty()) {
@@ -1344,8 +1574,11 @@ int main(int argc, char** argv) {
     }
 
     const auto final_stats = app.stats();
+    const auto final_reg_stats = app.registryStats();
     const auto final_pose = executor->currentPose();
     std::cout << "[SUMMARY] final_state=" << luma::skills::readingStateName(app.currentState())
+              << " active_skill=" << (app.activeSkillName().empty() ? "idle" : app.activeSkillName())
+              << " handoffs=" << final_reg_stats.domain_handoffs
               << " ever_saw_book=" << (ever_saw_book ? 1 : 0)
               << " light=" << static_cast<int>(executor->currentLightPercent()) << "%"
               << " light_verify_on=" << (verified_light_on && light_on_metrics.confirmed_on ? 1 : 0)
@@ -1371,6 +1604,7 @@ int main(int argc, char** argv) {
     std::cout << " pose=(" << final_pose.x_mm << "," << final_pose.y_mm << "," << final_pose.z_mm
               << ",P=" << final_pose.pitch_deg << ")\n";
 
+    executor->setCuriosityActiveProbe(nullptr);
     app.stop();
     if (speaker != nullptr) {
         speaker->stop();

@@ -93,6 +93,7 @@ struct ReadingAssistConfig {
     int64_t book_lost_confirm_ms = 18000;   // 伴读态合书防抖确认时间（防翻页/手部遮挡误关灯）
     int64_t person_lost_confirm_ms = 8000;  // 伴读态离席防抖确认时间（仅 require_person_during_tracking=true 生效）
     bool require_person_during_tracking = false;  // 书本优先：伴读期间见书即保灯，不因腕部近景看不见人而误关灯
+    bool require_debounced_on_scene_trigger = false;  // 为 true 时仅在 3s 防抖 reading_debounced=1 或语音唤醒时激活，防 1 帧杂框误抢占
     int64_t retreat_timeout_ms = 4000;      // 回退等待 kHome 完成超时兜底
     int64_t fault_cooldown_ms = 10000;      // kSafeFault 自动冷却恢复时间
     uint32_t default_cmd_ttl_ms = 2000;     // 下发指令有效期 TTL

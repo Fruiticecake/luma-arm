@@ -129,6 +129,7 @@ public:
         return cached_state_.load(std::memory_order_acquire);
     }
     std::string activeSkillName() const;
+    std::string activeSkillStateName() const;
     skills::SkillRegistryStats registryStats() const;
     bool isTrackingActive() const noexcept {
         return tracking_active_.load(std::memory_order_acquire);
@@ -202,6 +203,7 @@ private:
     mutable std::mutex stats_mu_;
     AppStats stats_{};
     std::string cached_active_skill_;
+    std::string cached_active_skill_state_ = "kIdle";
     skills::SkillRegistryStats cached_registry_stats_{};
 };
 

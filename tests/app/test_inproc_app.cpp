@@ -1,4 +1,5 @@
 #include "luma/app/inproc_app.hpp"
+#include "luma/skills/post_reading_curiosity_skill.hpp"
 #include "luma/app/latest_frame_slot.hpp"
 #include "luma/cognition/cloud_vlm_provider.hpp"
 #include "luma/hal/audio_device.hpp"
@@ -517,6 +518,86 @@ LUMA_TEST(A07_MultiSkillRegistryPriorityAndEventHandoffInFullApp) {
     LUMA_EXPECT_TRUE(
         waitUntil([&]() { return app.activeSkillName() == std::string("reading_assist"); }));
     LUMA_EXPECT_EQ(app.registryStats().preemptions, uint64_t{1});
+
+    app.stop();
+}
+
+// ----------------------------------------------------------------------------
+// A08: 路线 B 离线完整闭环（伴读开灯 -> 合书交棒 -> 寻人 -> 60s/快档刷手机 -> 歪头凝视 -> TTS 吐槽 -> 回位）
+// ----------------------------------------------------------------------------
+LUMA_TEST(A08_OfflineReadingToPostReadingCuriosity4AFullChain) {
+    std::atomic<SteadyMs> fake_now{1000};
+    SafetyLimits limits{};
+    const luma::safety::SafetyGuard guard(limits);
+    auto executor = std::make_shared<MockArmExecutor>(limits);
+
+    InProcAppConfig cfg{};
+    cfg.lux_override = -1.0f;
+    cfg.reading_debounce_cfg = {100, 100};
+    cfg.reading_cfg.book_lost_confirm_ms = 300;
+    cfg.enable_auto_tick = false;
+
+    luma::skills::PostReadingCuriosityConfig curiosity_cfg{};
+    curiosity_cfg.scan_dwell_ms = 200;
+    curiosity_cfg.phone_confirm_ms = 500;
+    curiosity_cfg.person_lost_ms = 400;
+    curiosity_cfg.gaze_hold_ms = 200;
+    curiosity_cfg.remind_hold_ms = 200;
+
+    InProcApp app(limits, executor, nullptr, cfg, [&]() { return fake_now.load(); });
+    LUMA_EXPECT_TRUE(
+        app.registerSkill(
+               std::make_unique<luma::skills::PostReadingCuriositySkill>(guard, curiosity_cfg))
+            .ok());
+    LUMA_EXPECT_TRUE(app.start().ok());
+
+    // 1. 伴读开启并进入 kIlluminatingTrack 亮灯
+    app.pushRawDetections(makeReadingDetections(), 1000, 1);
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return app.currentState() == ReadingState::kObserving; }));
+    fake_now.store(1200);
+    app.pushRawDetections(makeReadingDetections(), 1200, 1);
+    LUMA_EXPECT_TRUE(
+        waitUntil([&]() { return app.currentState() == ReadingState::kIlluminatingTrack; }));
+    LUMA_EXPECT_TRUE(executor->currentLightPercent() > 0);
+
+    // 2. 合书退场 -> 熄灯并触发 kReadingSessionEnded 交棒给 PostReadingCuriositySkill
+    fake_now.store(2000);
+    app.pushRawDetections({}, 2000, 1);
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return app.stats().scenes_processed >= 3; }));
+    fake_now.store(2400);
+    app.pushTick(2400);
+    LUMA_EXPECT_TRUE(
+        waitUntil([&]() { return app.activeSkillName() == std::string("post_reading_curiosity"); }));
+    LUMA_EXPECT_EQ(executor->currentLightPercent(), static_cast<uint8_t>(0));
+    LUMA_EXPECT_EQ(app.activeSkillStateName(), std::string("kSearchingUser"));
+    LUMA_EXPECT_EQ(app.registryStats().domain_handoffs, uint64_t{1});
+
+    // 3. 发现人+手机 -> 观察满 phone_confirm_ms -> 离线 RuleFallbackProvider 确认刷手机 -> 4A 两段式
+    std::vector<Detection> phone_dets = {
+        {0, "person", 0.90f, 100.0f, 80.0f, 400.0f, 450.0f},
+        {67, "cell phone", 0.88f, 220.0f, 220.0f, 300.0f, 360.0f},
+    };
+    fake_now.store(2600);
+    app.pushRawDetections(phone_dets, 2600, 1);
+    LUMA_EXPECT_TRUE(
+        waitUntil([&]() { return app.activeSkillStateName() == std::string("kObservingUser"); }));
+
+    fake_now.store(3200);
+    app.pushRawDetections(phone_dets, 3200, 1);
+    LUMA_EXPECT_TRUE(
+        waitUntil([&]() { return app.activeSkillStateName() == std::string("kPlayfulGaze"); }));
+    LUMA_EXPECT_TRUE(executor->currentPose().roll_deg > 10.0f);
+
+    // 4. 凝视 gaze_hold_ms 后仍在刷手机 -> 开口提醒 -> 回位退场
+    fake_now.store(3500);
+    app.pushTick(3500);
+    LUMA_EXPECT_TRUE(
+        waitUntil([&]() { return app.activeSkillStateName() == std::string("kPlayfulRemind"); }));
+    LUMA_EXPECT_FALSE(executor->lastTts().empty());
+
+    fake_now.store(3800);
+    app.pushTick(3800);
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return app.activeSkillName().empty(); }));
 
     app.stop();
 }

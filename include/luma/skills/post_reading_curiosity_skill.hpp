@@ -37,6 +37,7 @@ struct PostReadingCuriosityConfig {
     std::array<float, 3> scan_yaws_deg{-20.0f, 0.0f, 20.0f};  // 左右小幅巡检 3 角度（受 ID1<=+28° 约束）
     int64_t scan_dwell_ms = 2000;          // 每个巡检角度停留观察时长
     int64_t phone_confirm_ms = 60000;      // 连续人+手机满 60s 才触发 VLM 思考（防误扰）
+    int64_t phone_dropout_grace_ms = 1200; // 短暂人/手机漏检抖动宽限窗，避免 1~2 帧 NPU 漏检清零计时
     int64_t person_lost_ms = 8000;         // 观察期连续无人判定离席静默退场
     int64_t observe_max_ms = 90000;        // 发呆/非刷手机最大观察上限，超时静默退场
     int64_t vlm_guard_timeout_ms = 5500;   // VLM 异步等待守护上限（超时降级本地规则）
@@ -89,6 +90,7 @@ private:
     core::SteadyMs state_entered_ms_ = 0;
     core::SteadyMs scan_step_entered_ms_ = 0;
     core::SteadyMs phone_since_ms_ = 0;
+    core::SteadyMs phone_lost_since_ms_ = 0;
     core::SteadyMs person_lost_since_ms_ = 0;
 
     bool last_has_person_ = false;

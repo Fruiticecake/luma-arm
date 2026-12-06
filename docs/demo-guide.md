@@ -283,6 +283,24 @@ taskset -c 4-7 ./build/luma_brain_demo \
 3. **语音急停关灯**：对着板载左侧咪头清晰说 **`关闭台灯`** → 立刻停追踪、继电器断开熄灯（`[RELAY] -> OFF`）、播报“好的，我先退回”、机械臂优雅回到舒适停泊位。
 4. **合书自动晚安**：再次放书触发亮灯后，系统进入**书本优先伴读模式**（只要书仍摊开就不因近景看不到人而误关灯，同时伴读期 `book` 维持置信度自动滞回降至 `--track-conf 0.18` 以抵御暖光反光与翻页遮挡）；把书合上或拿走并持续 **18 秒**（可用 `--book-lost-ms` 调节）或语音说 `关闭台灯` → 自动熄灯、播报“看书结束，晚安”并归位。
 
+#### V2 路线 B 演出：合书后主动寻人（4A 刷手机歪头凝视提醒 + 4C 离席休眠）
+
+在双摄命令基础上追加 `--enable-curiosity --curiosity-demo-fast` 即可开启 V2 `PostReadingCuriositySkill` 现场演出（无需连云端 VLM，断网自动走离线规则降级）：
+
+```bash
+taskset -c 4-7 ./build/luma_brain_demo \
+  --model /root/luma-arm/assets/luma_yolov8n_3cls_rk3588.rknn \
+  --camera /dev/video81 --global-camera /dev/video62 --global-rotate 270 \
+  --serial /dev/ttyUSB0 --relay-serial /dev/ttyUSB1 \
+  --tts-model-dir /opt/luma/models/vits-melo-tts-zh_en --tts-gain 1.0 \
+  --kws-model-dir /opt/luma/models/kws-zh-en-chunk8 \
+  --kws-keywords /opt/luma/models/kws-zh-en-chunk8/luma_keywords.txt \
+  --conf 0.30 --mjpeg-port 8088 \
+  --enable-curiosity --curiosity-demo-fast --execute
+```
+
+- **演法**：① 桌前放一本摊开的书点亮伴读灯；② 合上或拿走书满 `5s` → 关灯交棒，机械臂自动抬头（`pitch=-15°`）左右三角度巡检寻人；③ 若你在全局眼镜头前拿起手机刷满 `6s` → 机械臂无声歪头（`roll=+18°`）凝视 `3s`（若期间放下手机则克制安静收拢；仍在刷才开口俏皮提醒并回位 `4A`）；若你直接离开座位则零语音安静回位（`4C`）。
+
 ---
 
 ## 4. 关键状态与日志对照表
@@ -320,6 +338,6 @@ taskset -c 4-7 ./build/luma_brain_demo \
 
 ## 6. 延伸阅读
 
-- **编码与实时并发规范**：[docs/coding-standards.md](./coding-standards.md)（`CS-001`~`CS-009`）
+- **编码与实时并发规范**：[docs/coding-standards.md](./coding-standards.md)（`CS-001`~`CS-010`）
 - **工程排障与实测台账**：[docs/dev-issues.md](./docs/dev-issues.md)（`ISS-001`~`ISS-010`）
 - **自定义模型微调与 RKNN 导出脚本**：[scripts/luma_autolabel_and_train.py](../scripts/luma_autolabel_and_train.py)、[scripts/luma_export_rknn.py](../scripts/luma_export_rknn.py)

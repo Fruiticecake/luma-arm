@@ -127,6 +127,9 @@ bool ReadingAssistSM::wouldTriggerOnScene(const core::SceneStateMsg& scene) cons
     if (scene.has_person == 0 || scene.has_book == 0) {
         return false;
     }
+    if (cfg_.require_debounced_on_scene_trigger && scene.reading_debounced == 0) {
+        return false;
+    }
     bool next_dark = is_dark_;
     if (!std::isfinite(scene.ambient_lux) || scene.ambient_lux < 0.0f) {
         next_dark = cfg_.treat_missing_lux_as_dark;

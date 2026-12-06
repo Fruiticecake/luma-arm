@@ -560,4 +560,30 @@ LUMA_TEST(SR07_NaturalExitInvalidatesStaleAckAndVlmAgainstABA) {
     LUMA_EXPECT_EQ(skill_ptr->vlmDelivered(), 1);
 }
 
+// ----------------------------------------------------------------------------
+// SR08: 开启 require_debounced_on_scene_trigger 后，1 帧杂框书本绝不误抢占低优技能
+// ----------------------------------------------------------------------------
+LUMA_TEST(SR08_DebouncedTriggerPreventsSingleFrameBookPreemption) {
+    SafetyGuard guard;
+    ReadingAssistConfig rcfg{};
+    rcfg.require_debounced_on_scene_trigger = true;
+
+    SkillRegistry reg;
+    auto curiosity = std::make_unique<StubCuriositySkill>();
+    curiosity->setActivateOnPhoneScene(true);
+    LUMA_EXPECT_TRUE(reg.registerSkill(std::move(curiosity)).ok());
+    LUMA_EXPECT_TRUE(reg.registerSkill(std::make_unique<ReadingAssistSkill>(guard, rcfg)).ok());
+
+    reg.onSceneState(makeReadingScene(1000, 15.0f, 1, 0, 1, 0));
+    LUMA_EXPECT_EQ(reg.activeSkillName(), std::string("post_reading_curiosity"));
+
+    // 单帧杂框 book=1 且 reading_debounced=0 -> 绝不抢占好奇技能
+    reg.onSceneState(makeReadingScene(2000, 15.0f, 1, 1, 1, 0));
+    LUMA_EXPECT_EQ(reg.activeSkillName(), std::string("post_reading_curiosity"));
+
+    // 真正看书防抖满 3s (reading_debounced=1) -> 伴读软抢占接管
+    reg.onSceneState(makeReadingScene(5000, 15.0f, 1, 1, 0, 1));
+    LUMA_EXPECT_EQ(reg.activeSkillName(), std::string("reading_assist"));
+}
+
 LUMA_TEST_MAIN()
