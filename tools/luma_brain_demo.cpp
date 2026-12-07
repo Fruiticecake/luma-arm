@@ -142,6 +142,23 @@ bool openCamera(cv::VideoCapture& cap, int width, int height, const std::string&
     return false;
 }
 
+struct ServoPolicyConfig {
+    float max_x_mm = 240.0f;               // 低力矩舒适区前伸上限，大幅降低肩部 ID2 重力力矩
+    float max_radius_mm = 250.0f;          // 低力矩水平圆弧上限
+    float pitch_min_deg = -55.0f;          // 腕部灯头最大下俯角
+    float pitch_max_deg = -20.0f;          // 腕部灯头最大前扬角（远距投光用轻负载手腕摆角替代大臂前伸）
+    float pitch_kp_deg = 16.0f;            // 触及低力矩前伸上限后，腕部俯仰投光增益 (deg/norm)
+    float pitch_max_step_deg = 5.0f;       // 单步腕部俯仰最大摆角 (deg)
+    float relock_offset_thresh = 0.28f;    // 锁定后书本明显偏离阈值（小幅翻页绝不触发）
+    float relock_min_conf = 0.30f;         // 锁定后重定位最低置信度
+    int64_t settle_hold_ms = 450;          // 居中或触边稳定维持时长 -> 立即锁定静默
+    int64_t align_budget_ms = 3500;        // 单次对齐最长时间硬上限（彻底杜绝持续拉锯发热）
+    int64_t relock_dwell_ms = 2000;        // 书本明显挪位且人手撤离后，持续稳定确认时长
+    int64_t relock_cooldown_ms = 4000;     // 两次重定位间最小冷却时间
+    uint16_t align_duration_ms = 500;      // 初始居中柔和时长
+    uint16_t reposition_duration_ms = 800; // 大位移重定位慢速时长（避免突兀惊吓）
+};
+
 class NexArmExecutor final : public luma::app::IArmExecutor {
 public:
     NexArmExecutor(luma::execution::NexArmDriver* driver,
@@ -149,6 +166,7 @@ public:
                    luma::execution::AsyncTtsSpeaker* speaker,
                    const luma::safety::SafetyLimits& limits,
                    luma::algo::VisualServoConfig servo_cfg,
+                   ServoPolicyConfig policy_cfg,
                    bool execute,
                    bool keep_target_on_approach,
                    luma::core::ArmPose initial_pose)
@@ -157,6 +175,7 @@ public:
           speaker_(speaker),
           guard_(limits),
           servo_(servo_cfg),
+          policy_(policy_cfg),
           execute_(execute),
           keep_target_on_approach_(keep_target_on_approach),
           comfort_park_pose_(initial_pose),
@@ -164,6 +183,10 @@ public:
 
     void setBookInView(bool visible) noexcept {
         book_in_view_.store(visible, std::memory_order_release);
+    }
+
+    void setWristPersonInView(bool visible) noexcept {
+        wrist_person_in_view_.store(visible, std::memory_order_release);
     }
 
     void setCuriosityActiveProbe(std::function<bool()> fn) {
@@ -211,11 +234,12 @@ public:
                 if (!in_curiosity && keep_target_on_approach_ &&
                     book_in_view_.load(std::memory_order_acquire) &&
                     guard_.validatePose(pose_, cmd.duration_ms).ok()) {
-                    // 仅在伴读态保持已锁定方位微调高度/俯仰，好奇歪头凝视态保留完整目标位姿（含 roll=+18°）
-                    target.x_mm = std::clamp(pose_.x_mm, 140.0f, 270.0f);
+                    // 仅在伴读态保持已锁定方位并收紧至低力矩舒适区，好奇歪头凝视态保留完整目标位姿（含 roll=+18°）
+                    target.x_mm = std::clamp(pose_.x_mm, 160.0f, policy_.max_x_mm);
                     target.y_mm = pose_.y_mm;
-                    target.z_mm = std::clamp(pose_.z_mm, 220.0f, 330.0f);
-                    target.pitch_deg = std::clamp(pose_.pitch_deg, -60.0f, -22.0f);
+                    target.z_mm = std::clamp(pose_.z_mm, 230.0f, 290.0f);
+                    target.pitch_deg =
+                        std::clamp(pose_.pitch_deg, policy_.pitch_min_deg, policy_.pitch_max_deg);
                 }
                 const auto st = guard_.validatePose(target, cmd.duration_ms);
                 if (!st.ok()) {
@@ -316,10 +340,16 @@ public:
             }
             case luma::core::SkillAction::kTrackBookStart:
                 tracking_active_ = true;
-                std::cout << "[CMD] kTrackBookStart\n";
+                servo_locked_ = false;
+                is_repositioning_ = false;
+                align_start_ms_ = 0;
+                in_deadband_since_ms_ = 0;
+                relock_shift_since_ms_ = 0;
+                std::cout << "[CMD] kTrackBookStart (settle-and-lock low-torque mode)\n";
                 break;
             case luma::core::SkillAction::kTrackBookStop:
                 tracking_active_ = false;
+                servo_locked_ = false;
                 std::cout << "[CMD] kTrackBookStop\n";
                 break;
             case luma::core::SkillAction::kSetLightPwm: {
@@ -372,14 +402,132 @@ public:
         if (!tracking_active_) {
             return luma::core::Status::Ok();
         }
-        const auto step = servo_.computeStep(pose_, offset);
-        if (!step.should_move) {
+        // 人手避让安全门禁：腕部相机看到人手/肢体在灯头正下方时立刻静默暂停运动，防止翻页/伸手被吓到
+        if (wrist_person_in_view_.load(std::memory_order_acquire)) {
+            relock_shift_since_ms_ = 0;
+            in_deadband_since_ms_ = 0;
             return luma::core::Status::Ok();
         }
-        const auto st = guard_.validatePose(step.next_pose, step.duration_ms);
-        if (!st.ok()) {
-            return st;
+
+        const luma::core::SteadyMs now_ms =
+            (offset.timestamp_ms > 0) ? offset.timestamp_ms : luma::core::steadyNowMs();
+
+        // 1) 静默锁定态（kLocked）：看书期间零电机指令、零微抖、低发热；
+        //    仅当无手遮挡 + 书本发生明显大位移(>28%)并持续静止 >=2s 时，才缓慢重定位一次再锁死。
+        if (servo_locked_) {
+            const bool valid_shift =
+                offset.valid != 0 && offset.confidence >= policy_.relock_min_conf &&
+                std::isfinite(offset.dx_norm) && std::isfinite(offset.dy_norm) &&
+                (std::fabs(offset.dx_norm) > policy_.relock_offset_thresh ||
+                 std::fabs(offset.dy_norm) > policy_.relock_offset_thresh);
+            if (valid_shift && (now_ms - locked_since_ms_) >= policy_.relock_cooldown_ms) {
+                if (relock_shift_since_ms_ == 0) {
+                    relock_shift_since_ms_ = now_ms;
+                } else if ((now_ms - relock_shift_since_ms_) >= policy_.relock_dwell_ms) {
+                    servo_locked_ = false;
+                    is_repositioning_ = true;
+                    align_start_ms_ = now_ms;
+                    in_deadband_since_ms_ = 0;
+                    relock_shift_since_ms_ = 0;
+                    std::cout << std::fixed << std::setprecision(2)
+                              << "[SERVO-UNLOCK] Book shifted (dx=" << offset.dx_norm
+                              << ", dy=" << offset.dy_norm
+                              << ") & settled -> gentle reposition\n";
+                }
+            } else {
+                relock_shift_since_ms_ = 0;
+            }
+            if (servo_locked_) {
+                return luma::core::Status::Ok();
+            }
         }
+
+        // 2) 对齐/重定位态：硬上限时长保护（默认 3.5s），彻底杜绝高频拉锯烤机
+        if (align_start_ms_ == 0) {
+            align_start_ms_ = now_ms;
+        }
+        if ((now_ms - align_start_ms_) >= policy_.align_budget_ms) {
+            lockServoLocked(now_ms, "budget");
+            return luma::core::Status::Ok();
+        }
+
+        auto step = servo_.computeStep(pose_, offset);
+        step.duration_ms =
+            is_repositioning_ ? policy_.reposition_duration_ms : policy_.align_duration_ms;
+        if (!step.should_move) {
+            if (offset.valid != 0 && offset.confidence >= servo_.config().min_confidence &&
+                std::isfinite(offset.dx_norm) && std::isfinite(offset.dy_norm)) {
+                if (in_deadband_since_ms_ == 0) {
+                    in_deadband_since_ms_ = now_ms;
+                } else if ((now_ms - in_deadband_since_ms_) >= policy_.settle_hold_ms) {
+                    lockServoLocked(now_ms, "centered");
+                }
+            }
+            return luma::core::Status::Ok();
+        }
+
+        // 3) 低力矩舒适区钳位（X<=240mm, R<=250mm）+ 远距腕部俯仰投光（用轻负载 ID4 抬角替代肩部 ID2 前伸）
+        const auto& lim = guard_.limits();
+        const float x_cap = std::min(lim.x_max_mm, policy_.max_x_mm);
+        const float raw_want_x = step.next_pose.x_mm;
+        step.next_pose.x_mm = std::clamp(step.next_pose.x_mm, lim.x_min_mm, x_cap);
+        step.next_pose.y_mm = std::clamp(step.next_pose.y_mm, lim.y_min_mm, lim.y_max_mm);
+        const float planar_r = std::hypot(step.next_pose.x_mm, step.next_pose.y_mm);
+        if (planar_r > policy_.max_radius_mm && planar_r > 1e-3f) {
+            const float scale = policy_.max_radius_mm / planar_r;
+            step.next_pose.x_mm *= scale;
+            step.next_pose.y_mm *= scale;
+        }
+
+        const bool want_farther =
+            (offset.dy_norm < -servo_.config().deadband_norm) &&
+            (raw_want_x > x_cap - 1.0f || planar_r >= policy_.max_radius_mm - 1.0f);
+        const bool want_closer_pitch =
+            (offset.dy_norm > servo_.config().deadband_norm) && (pose_.pitch_deg > -45.0f);
+        if (want_farther) {
+            const float dp =
+                std::clamp(-offset.dy_norm * policy_.pitch_kp_deg, 0.0f, policy_.pitch_max_step_deg);
+            step.next_pose.pitch_deg =
+                std::clamp(pose_.pitch_deg + dp, policy_.pitch_min_deg, policy_.pitch_max_deg);
+        } else if (want_closer_pitch) {
+            const float dp =
+                std::clamp(offset.dy_norm * policy_.pitch_kp_deg, 0.0f, policy_.pitch_max_step_deg);
+            step.next_pose.pitch_deg =
+                std::clamp(pose_.pitch_deg - dp, -45.0f, policy_.pitch_max_deg);
+        }
+
+        auto st = guard_.validatePose(step.next_pose, step.duration_ms);
+        if (!st.ok()) {
+            // 若触及动态偏航角墙（如 ID1<=+28°），尝试单轴回退
+            luma::core::ArmPose x_only = step.next_pose;
+            x_only.y_mm = pose_.y_mm;
+            luma::core::ArmPose y_only = step.next_pose;
+            y_only.x_mm = pose_.x_mm;
+            if (std::fabs(y_only.y_mm - pose_.y_mm) >= 1.5f &&
+                guard_.validatePose(y_only, step.duration_ms).ok()) {
+                step.next_pose = y_only;
+                st = luma::core::Status::Ok();
+            } else if ((std::fabs(x_only.x_mm - pose_.x_mm) >= 1.5f ||
+                        std::fabs(x_only.pitch_deg - pose_.pitch_deg) >= 1.0f) &&
+                       guard_.validatePose(x_only, step.duration_ms).ok()) {
+                step.next_pose = x_only;
+                st = luma::core::Status::Ok();
+            } else {
+                return st;
+            }
+        }
+        if (std::fabs(step.next_pose.x_mm - pose_.x_mm) < 1.5f &&
+            std::fabs(step.next_pose.y_mm - pose_.y_mm) < 1.5f &&
+            std::fabs(step.next_pose.pitch_deg - pose_.pitch_deg) < 1.0f) {
+            if (in_deadband_since_ms_ == 0) {
+                in_deadband_since_ms_ = now_ms;
+            } else if ((now_ms - in_deadband_since_ms_) >= policy_.settle_hold_ms) {
+                lockServoLocked(now_ms, "boundary_settled");
+            }
+            return luma::core::Status::Ok();
+        }
+        in_deadband_since_ms_ = 0;
+
         if (execute_ && driver_ != nullptr) {
             const auto drv_st = driver_->moveToPose(step.next_pose, step.duration_ms);
             if (!drv_st.ok()) {
@@ -391,6 +539,7 @@ public:
                   << "[SERVO] dx=" << offset.dx_norm << " dy=" << offset.dy_norm
                   << " -> X=" << std::setprecision(1) << pose_.x_mm
                   << " Y=" << pose_.y_mm << " Z=" << pose_.z_mm
+                  << " Pitch=" << pose_.pitch_deg
                   << (execute_ ? " [EXEC]" : " [DRY]") << "\n";
         return luma::core::Status::Ok();
     }
@@ -406,6 +555,18 @@ public:
     }
 
 private:
+    void lockServoLocked(luma::core::SteadyMs now_ms, const char* reason) {
+        servo_locked_ = true;
+        is_repositioning_ = false;
+        locked_since_ms_ = now_ms;
+        in_deadband_since_ms_ = 0;
+        relock_shift_since_ms_ = 0;
+        std::cout << std::fixed << std::setprecision(1)
+                  << "[SERVO-LOCK] Settled (" << reason << ") at X=" << pose_.x_mm
+                  << " Y=" << pose_.y_mm << " Z=" << pose_.z_mm
+                  << " Pitch=" << pose_.pitch_deg << " (quiet locked reading hold)\n";
+    }
+
     bool isCuriosityActive() const {
         std::function<bool()> fn;
         {
@@ -420,9 +581,11 @@ private:
     luma::execution::AsyncTtsSpeaker* speaker_;
     luma::safety::SafetyGuard guard_;
     luma::algo::VisualServoController servo_;
+    ServoPolicyConfig policy_;
     bool execute_;
     bool keep_target_on_approach_;
     std::atomic<bool> book_in_view_{false};
+    std::atomic<bool> wrist_person_in_view_{false};
     mutable std::mutex probe_mu_;
     std::function<bool()> curiosity_probe_;
     mutable std::mutex mu_;
@@ -430,6 +593,12 @@ private:
     luma::core::ArmPose pose_;
     uint8_t light_percent_ = 0;
     bool tracking_active_ = false;
+    bool servo_locked_ = false;
+    bool is_repositioning_ = false;
+    luma::core::SteadyMs align_start_ms_ = 0;
+    luma::core::SteadyMs in_deadband_since_ms_ = 0;
+    luma::core::SteadyMs locked_since_ms_ = 0;
+    luma::core::SteadyMs relock_shift_since_ms_ = 0;
     bool curiosity_lifted_ = false;
 };
 
@@ -485,6 +654,7 @@ void printUsage(const char* prog) {
               << "  --lux <float>         (default -1.0 = missing sensor -> dark allowed)\n"
               << "  --x-sign <1|-1>       (default -1.0)\n"
               << "  --y-sign <1|-1>       (default -1.0)\n"
+              << "  --deadband <float>    (default 0.08, normalized center deadband for visual servo)\n"
               << "  --mjpeg-port <port>   (default 8088, 0=off)\n"
               << "  --duration-sec <S>    (default 0 = run until Ctrl-C)\n"
               << "  --assume-person       (inject person presence when testing with desk wrist cam)\n"
@@ -585,6 +755,7 @@ int main(int argc, char** argv) {
     float lux_override = -1.0f;
     float x_sign = -1.0f;
     float y_sign = -1.0f;
+    float servo_deadband = 0.08f;
     uint16_t mjpeg_port = 8088;
     int duration_sec = 0;
     int warmup_frames = -1;
@@ -670,6 +841,7 @@ int main(int argc, char** argv) {
         else if (arg == "--lux") lux_override = std::stof(needVal("--lux"));
         else if (arg == "--x-sign") x_sign = std::stof(needVal("--x-sign"));
         else if (arg == "--y-sign") y_sign = std::stof(needVal("--y-sign"));
+        else if (arg == "--deadband") servo_deadband = std::stof(needVal("--deadband"));
         else if (arg == "--mjpeg-port")
             mjpeg_port = static_cast<uint16_t>(std::stoul(needVal("--mjpeg-port")));
         else if (arg == "--duration-sec") duration_sec = std::stoi(needVal("--duration-sec"));
@@ -852,14 +1024,18 @@ int main(int argc, char** argv) {
 
     luma::safety::SafetyLimits limits{};
     luma::algo::VisualServoConfig servo_cfg{};
-    servo_cfg.min_confidence = conf_thresh;
+    // 与开灯态滞回阈值对齐：避免暖光反光把 book 置信度压到 [track_conf, conf) 区间时保灯不关却停止追书
+    servo_cfg.min_confidence = std::min(conf_thresh, track_conf_thresh);
+    servo_cfg.deadband_norm = servo_deadband;
     servo_cfg.x_sign = x_sign;
     servo_cfg.y_sign = y_sign;
-    servo_cfg.default_duration_ms = 250;
+    servo_cfg.default_duration_ms = 500;
+    ServoPolicyConfig servo_policy{};
+    servo_policy.relock_min_conf = conf_thresh;
 
     auto executor = std::make_shared<NexArmExecutor>(driver.get(), relay.get(), speaker.get(),
-                                                     limits, servo_cfg, execute, true,
-                                                     initial_pose);
+                                                     limits, servo_cfg, servo_policy, execute,
+                                                     true, initial_pose);
     if (!goto_spec.empty()) {
         luma::core::ArmPose gp{};
         char comma = 0;
@@ -909,6 +1085,9 @@ int main(int argc, char** argv) {
     app_cfg.reading_cfg.book_lost_confirm_ms = book_lost_ms;
     app_cfg.reading_cfg.require_person_during_tracking = false;
     app_cfg.reading_cfg.require_debounced_on_scene_trigger = true;
+    // 实机桌面低力矩俯拍伴读默认位姿：收紧 X=220/Z=270 减轻肩部 ID2 重力力矩，远距靠腕部 Pitch 抬角投光
+    app_cfg.reading_cfg.fallback_reading_pose =
+        luma::core::ArmPose{220.0f, 0.0f, 270.0f, -45.0f, 0.0f, -45.0f};
     if (global_cam_ready || auto_search) {
         app_cfg.reading_cfg.orient_timeout_ms = 20000;
     }
@@ -1184,13 +1363,13 @@ int main(int argc, char** argv) {
     }
 
     const luma::algo::GlobalHandEyeMapper global_mapper(global_he_cfg);
-    // 安全巡检候选点（覆盖 -Y 到 +Y 桌面扇区，claw=-50 张开减少夹爪遮挡，全部受 SafetyGuard 校验）
+    // 低力矩安全巡检候选点（收紧 X<=235/Z=285 减轻 ID2 悬臂负载，claw=-50 张开减少夹爪遮挡）
     const std::vector<luma::core::ArmPose> search_waypoints = {
-        {220.0f, -20.0f, 320.0f, -45.0f, 0.0f, -50.0f},
-        {240.0f, -65.0f, 320.0f, -45.0f, 0.0f, -50.0f},
-        {250.0f, -95.0f, 320.0f, -45.0f, 0.0f, -50.0f},
-        {240.0f, 20.0f, 320.0f, -45.0f, 0.0f, -50.0f},
-        {240.0f, 70.0f, 320.0f, -45.0f, 0.0f, -50.0f},
+        {215.0f, -20.0f, 285.0f, -45.0f, 0.0f, -50.0f},
+        {225.0f, -60.0f, 285.0f, -45.0f, 0.0f, -50.0f},
+        {230.0f, -90.0f, 285.0f, -45.0f, 0.0f, -50.0f},
+        {225.0f, 20.0f, 285.0f, -45.0f, 0.0f, -50.0f},
+        {225.0f, 65.0f, 285.0f, -45.0f, 0.0f, -50.0f},
     };
     std::vector<luma::core::ArmPose> global_guided_sweep;
     std::size_t global_sweep_idx = 0;
@@ -1348,6 +1527,7 @@ int main(int argc, char** argv) {
             std::cout << "\n";
         }
         executor->setBookInView(saw_book);
+        executor->setWristPersonInView(saw_person);
 
         // Snapshot latest Global Eye observation (lock held only for tiny copy/ref-count)
         GlobalObservation gobs_copy{};

@@ -3,6 +3,7 @@
 > **维护规范**：开发调试、构建、算法与真机联调中遇到的真实阻塞问题、硬件/模型限制与工程坑点，统一按 `ISS-NNN` 编号简明追加至本台账，便于后续复盘与系统性调整。
 > 状态标识：`🔴 未解决` ｜ `🟡 已规避` ｜ `🟢 已根治`
 > 解决并提炼出通用准则/面试讲法后，同步沉淀至 [coding-standards.md](coding-standards.md)（`CS-NNN`）或求职工作区痛点库（`PP-NNN`）。
+> **上游 PR 评估**：凡调试中涉及修改上游库源码或在业务层写 workaround 绕过上游行为的条目，须补充一行 `上游 PR 评估`（标注 `待排查复现` / `已提交 PR` / `闭源不可提` / `纯硬件特例`），并按 4 项门禁判断：① 根因属上游通用路径而非私有特例；② 上游开源且活跃；③ 可构造脱离本机硬件的最小复现与单测；④ 改动聚焦且不破坏兼容性。
 
 ---
 
@@ -22,6 +23,9 @@
 | `ISS-010` | 2026-11-30 | `hal/perception` | 🟢 已根治 | ALSA 采集 `PREPARED` 空等超时、连播 `drain()` 后 `SETUP/-EBADFD` 与 DAPM 自动关功放及 KWS 声学标定 | `CS-009` / `PP-007`（Exp 1–4 实测全过：3/3 召回、0 自激、0 XRUN、`VmHWM=380.4 MiB`） |
 | `ISS-011` | 2026-12-01 | `hal` | 🟢 已根治 | RK3588 冷重启后喇叭仅“滴”一声无语音、麦克风全零/单极性失真（`snd_ctl` 命名错配 + `i2c-7` `-ENXIO` 丢写致 `0x08=0x80`/`0x04=0xc0`/`0x0c=0x06`） | [alsa_audio_device.cpp](../src/hal/alsa_audio_device.cpp) 全双工读回校验自愈 + 死 ADC 看门狗 |
 | `ISS-012` | 2026-12-01 | `execution/hal` | 🟢 已根治 | `vits-melo-tts-zh_en` 中英混读 `"我是 Luma"` 子句坍塌为 `-77dB` 静音 + 热路径 `i2c_fix_count=414` 欠载环 + 3.5mm 耳机麦接右声道 `Headset Mic` 与板载左声道 `Main Mic` 物理分离 | `normalizeTtsTextForZhEn()` + `applyFastPlaybackLock()` 3-pass 无阻塞锁 + 双摄端到端闭环实测 |
+| `ISS-013` | 2026-12-01 | `hal/skills` | 🟢 已根治 | 长跑多轮后 TTS 静默与伴读态暖光反光误判离席关灯 | `AlsaAudioDevice` 关键 6 寄存器强校验 + `AsyncTtsSpeaker` 重试 + 书本优先双阈值滞回 |
+| `ISS-014` | 2026-12-05 | `perception/execution/mech` | 🟡 已规避 | 桌面抓取真机三联坑：① 同 USB 2.0 控制器双 UVC 触发 `-ENOSPC (-28)`；② 斜拍 2D 单应性取 BBox 中心引发 25~45mm 高度视差；③ 抬臂指令出现 `ID2` 少抬 `25°~35°`（`ΔZ=-84~150mm`，待核实为前端负载力矩下垂或舵机发热） | `DualCameraMux` 分时复用 + `--anchor bottom` 瓶底锚点 + `luma_pick_demo` 到位闭环下垂熔断 |
+| `ISS-015` | 2026-12-07 | `algo/safety/mech` | 🟡 已规避 | 伴读高频伺服（12.5Hz）叠加 `X=340mm` 大悬臂烤热肩部 `ID2` 触发热保护断力跌落，暴露开环围栏与物理无刹车失效边界 | `luma_brain_demo` 改「到位锁死 + 人手暂停 + `R≤250mm` 低力矩区 + 腕部 `Pitch` 远距投光」 |
 
 ---
 
@@ -73,12 +77,13 @@
 
 ### `ISS-009`｜RK3588 `ES8388` `0x17=0x1c` 格式错位噪音、默认闭喇叭与单边左声道拾音（🟡 已规避）
 - **现象与实测根因**：
-  1. **扬声器全频段刺耳噪音主因（闭环 FFT 实锤）**：Linux 6.1.141 `ES8323` 驱动在每次 `hw_params` 准备播放时将 `7-0011` 寄存器 `0x17 (DACCONTROL1)` 设为 **`0x1c`**（`DACWL=16bit` 但 `DACFORMAT=100` 非法值），导致 16-bit I²S 符号位/字长错位，输入 `800 Hz` 纯正弦被扭曲成 **`1600 Hz (96.1%)`** 满幅倍频噪音（`-35.0 dB`），即使把音量降到 `-48 dB` 仍刺耳；`S24_LE` 同样被扭曲为 `1800 Hz (99.0%)`。播音期间通过 `/dev/i2c-7` 将 `0x17` 修正为 **`0x18`**（标准 16-bit I²S）后，`1600 Hz` 失真瞬间消失（底噪降 `22.4 dB` 还原纯 `800 Hz`）；随后复测 C 大调音乐盒琶音 4 音精准还原（`530/1040`、`665/1325`、`785/1565`、`1040/2090 Hz`），标准人声 `Front_Center` 录得清晰 `+14.7 dB` 语音频段包络（`clip=0`）；
+  1. **扬声器全频段刺耳噪音主因（闭环 FFT 实锤）**：Linux 6.1.141 `ES8323` 驱动在每次 `hw_params` 准备播放时将 `7-0011` 寄存器 `0x17 (DACCONTROL1)` 设为 **`0x1c`**（`DACWL=011` 16-bit 但 `DACFORMAT=10` Right-Justified 而非 `00` I²S），导致 16-bit I²S 符号位/字长错位，输入 `800 Hz` 纯正弦被扭曲成 **`1600 Hz (96.1%)`** 满幅倍频噪音（`-35.0 dB`），即使把音量降到 `-48 dB` 仍刺耳；`S24_LE` 同样被扭曲为 `1800 Hz (99.0%)`。播音期间通过 `/dev/i2c-7` 将 `0x17` 修正为 **`0x18`**（标准 16-bit I²S）后，`1600 Hz` 失真瞬间消失（底噪降 `22.4 dB` 还原纯 `800 Hz`）；随后复测 C 大调音乐盒琶音 4 音精准还原（`530/1040`、`665/1325`、`785/1565`、`1040/2090 Hz`），标准人声 `Front_Center` 录得清晰 `+14.7 dB` 语音频段包络（`clip=0`）；
   2. **声卡编号与偶发 I2C `-ENXIO`**：`rockchip-es8388` 位于 **`card 1`**（`card 0` 为只录 `rockchiphdmiin`）；`wireplumber` 仅占 `controlC1..3` 不锁 PCM；`7-0011` 在 `i2c-7` 启停期间偶发返回 `-6 (-ENXIO)`；
   3. **出厂默认闭喇叭**：`'Headphone Jack'` 为 `on` 导致 `'Speaker'` 与 `'spk switch'` 默认均为 `off`，须显式开启，舒适音量档为 `Output 1/2 = 22`（`0x17=0x18` 消噪后）或 `12~18`、`PCM = 176~186`、`3D Mode = 'No 3D  '`；
   4. **单边左声道拾音与近场串扰**：`hw:CARD=rockchipes8388,DEV=0` 原生仅支持 `2ch (8~96kHz, S16_LE/S24_LE)`，板载咪头仅接 **左声道 `L`**（默认增益下 `L=-66.56 dBFS` vs `R=-89.46 dBFS`）；`Left Channel=6 (+18 dB)` 下 48kHz 稳态底噪 `-59.13 dBFS`、`dc=-2.44`，`--period-size=960 --buffer-size=3840`（20ms）5s 采音 **240000 帧、0 XRUN**（冷启动零帧窗在 48kHz 下为 `69.83ms`、16kHz 下为 `~200ms`）；全双工播放时左声道回采抬升 `+15~38 dB`；
   5. **生态缺口**：板端与 WSL 均缺 `libasound2-dev`（`/usr/include/alsa/asoundlib.h`），板端缺离线 `sherpa-onnx` / `piper`。
 - **工程规避基线**：① 统一使用 `hw:CARD=rockchipes8388,DEV=0`（`48kHz 2ch S16_LE`）打开双工，播放由 `AlsaAudioDevice` 在 `snd_pcm_prepare()` 后通过 `/dev/i2c-7`（`0x11`）写入 `0x17 = 0x18` 同步通过 `snd_ctl` 自动置位 `'Speaker'`/`'spk switch'`；② 拾音抽取左声道 `L` 并做 `48k→16k` 降采样、丢弃首 `~250ms` 启动窗；③ Stage 3 已落地播报期半双工静音门控与 `300ms` 尾音消散冷却窗，实测邻近喇叭场景自激清零。
+- **上游 PR 评估**：`闭源不可提 / 板级特例`（2026-12-06 核查收口：ES8388 与 ES8323 在 `0x17`/`0x0c` 位域一致，主线 `es8328.c`/`es8323.c` 及公开 Rockchip/Armbian/Radxa 6.1 BSP 源码均写 `0x18` 不会写 `0x1c`；正点原子 ATK-DLRK3588 `6.1.141` 内核源码闭源且 `rockchip-linux/kernel` 为只读镜像；`i2c-7` `-ENXIO` 属板级共享总线电气特例且 Linux I²C 规范禁止对 NACK 自动重试，保留用户态自愈）。
 
 ### `ISS-010`｜ALSA 全双工状态机隐式卡死、DAPM 自动闭喇叭与端侧 KWS 声学标定（🟢 已根治）
 - **现象与真机排查根因**：
@@ -106,6 +111,7 @@
   - 在 [tts_engine.cpp](../src/execution/tts_engine.cpp) / [sherpa_tts_engine.cpp](../src/execution/sherpa_tts_engine.cpp) 新增 `normalizeTtsTextForZhEn()`（中文语境整词 `"Luma"`→`"露玛"`，英文语境保持原词，新增单测 `T05`），实测 `"你好，我是 Luma..."` 完整输出 **`4008 ms`** 无丢句；
   - 在 [alsa_audio_device.cpp](../src/hal/alsa_audio_device.cpp) 拆分冷启动全量自愈与热路径 3 寄存器 `applyFastPlaybackLock()`（零 `sleep`、播放缓冲扩至 `160ms`、静音前导 `120ms`），`i2c_fix_count` 从 **`414 → 2`**（0 欠载），800Hz 闭环 FFT 实证纯 **`800 Hz (1.00)`** 零失真，`你好露玛`（`2051ms`）与 `恢复伴读`（`2406ms`）声学回环均命中；
   - 落地 `GlobalHandEyeMapper`（[global_hand_eye.cpp](../src/algo/global_hand_eye.cpp)）、`evaluateLightChange()`（[scene_builder.cpp](../src/perception/scene_builder.cpp)）与 [luma_brain_demo.cpp](../tools/luma_brain_demo.cpp) **一脑双摄双核 NPU（Core 0 腕部 + Core 1 全局）+ 模拟唤醒 + 客观全局验灯**；RK3588 真机 `--execute` 30s 全闭环实测一次通过：初始折叠态 0 书 → 唤醒寻书 → 腕部锁定（`book 0.77`）→ 开真灯 + 播报 → 全局眼确认亮灯（`p95: 149→195, delta=+46, confirmed=YES`）→ 12 步伺服居中（`X: 220→344.1, dx: +0.206→+0.027`）→ 6s 后关灯归位 → 全局眼确认灯灭（`p95_drop=49, confirmed_off=YES`）。
+- **上游 PR 评估**：`不提 PR（模型导出固有限制）`（2026-12-06 核查收口：板端为最新 `sherpa-onnx v2.0.3`，`melo-tts-lexicon.cc` 已统一 `ToLowerCase` 且 `lexicon.txt` 含 `luma` 全部合法音素，非 C++ 前端大小写/OOV Bug；真正根因是 `scripts/melo-tts/export-onnx.py` 硬编码零 BERT 特征叠加 `#1186` 逗号低延迟切句导致的短中英混排模型权重坍塌，保留业务层 `normalizeTtsTextForZhEn()` 规避；另在源码审计中发现并提交独立 Bug 修复 PR `k2-fsa/sherpa-onnx#4411`：`MeloTtsLexicon`/`CharacterLexicon` 标点归一化结果 `s` 未传入 `SplitUtf8`）。
 
 ### `ISS-013`｜长跑多轮后 TTS 静默与伴读态暖光反光误判离席关灯（🟢 已根治）
 - **现象与根因**：
@@ -114,3 +120,21 @@
 - **根治方案**：
   - **音频长跑自愈**：[alsa_audio_device.cpp](../src/hal/alsa_audio_device.cpp) 播音 `open()` 仅对 6 个关键播音寄存器（`0x08/0x17/0x18/0x19/0x04/0x02`）执行 25 次强校验，共享录音寄存器改为尽力自愈不阻断播音；热路径 `applyFastPlaybackLock()` 增加 `0x19=0x02` 解静音保护；[tts_engine.cpp](../src/execution/tts_engine.cpp) 为 `open()` 增加 3 次×60ms 瞬态重试并在写失败时主动关闭旧句柄（新增单测 `T06`），[luma_brain_demo.cpp](../tools/luma_brain_demo.cpp) 在 `[SUMMARY]` 输出 `tts_spoken/tts_err` 可观测指标。
   - **书本优先 + 滞回防眩光**：[reading_assist_sm.hpp](../include/luma/skills/reading_assist_sm.hpp) / [reading_assist_sm.cpp](../src/skills/reading_assist_sm.cpp) 默认 `require_person_during_tracking=false`、`book_lost_confirm_ms=18000`（见书即保灯、合书 18s 或语音指令才退场，新增单测 `R09`）；[luma_brain_demo.cpp](../tools/luma_brain_demo.cpp) 新增 `--track-conf`（默认 `0.18`）与 `--book-lost-ms`（默认 `18000`），进入 `kIlluminatingTrack` 后对 `book` 实施双阈值施密特滞回（入场 `0.30` / 维持 `0.18`）。
+
+### `ISS-014`｜桌面抓取真机三联坑：双 UVC `-ENOSPC`、斜拍高度视差与 `ID2` 过温降扭（🟡 已规避）
+- **现象与实测根因**：
+  1. **双 USB 摄像头同总线 `-ENOSPC (-28)`**：新增俯拍摄像头 `/dev/video83`（1080P UVC）与腕部 `/dev/video81`（YUYV-only UVC）挂在同一 USB 2.0 控制器（`fc880000.usb`），同开流式采集触发内核 `uvcvideo: Failed to submit URB 0 (-28)`；
+  2. **斜拍 2D 单应性 3D 高度视差**：在 ~45° 俯拍下，高 15cm 喷雾瓶的 YOLO 框中心 `(cx, cy)` 位于瓶身半高，投影到 `Z=0` 桌面平面产生 25~45mm 径向偏移；
+  3. **抬臂阶段 `ID2` 位置滞后（原因待核实）**：同一指令 `(190, 0/50, 150, -30°)` 在「从高位下放」时 `ID2=2087 / Z=135mm`，在「从低位上抬」时 `ID2=1813 / Z=51mm`（`ID3/ID4` 脉冲一致，唯独 `ID2` 少抬 `274` 脉冲 ≈ `24°`），导致高位越障指令滞留低空引发碰瓶。用户反馈 `ID2` 无异常发热（仅另一总线舵机发烫）且系手动关电，**疑似与前端相机+灯盘悬臂自重导致上抬力矩不足/背隙有关，待重新上电后实测核实**。
+- **工程修复**：
+  - 在 [luma_pick_demo.cpp](../tools/luma_pick_demo.cpp) 落地 **`DualCameraMux` 自动分时复用**（`kScanningGlobal` 与 `kAligningWrist` 互斥切换，`125~352ms`，彻底消除 `-28`）、**`--anchor bottom`（`y1 + 0.92*(y2-y1)` 瓶底贴桌锚点）**消除斜拍高度视差，以及 **运动到位闭环下垂熔断**（`|ΔZ|>40mm` 或 `|ΔPitch|>15°` 立刻中止并告警 `ID2` 过载）；
+  - 将作业与标定包络收紧至低力矩舒适区 `X ∈ [160, 260] mm`，间隙及时回位/卸力防止 `ID2` 持续悬臂发热。
+
+### `ISS-015`｜伴读高频视觉伺服叠加 `X=340mm` 大悬臂致肩部 `ID2` 过热断力跌落与 HRI 交互重构（🟡 已规避）
+- **现象与日志实证**：
+  1. 2026-12-07 实机伴读连续运行约 4 分钟期间，软件下发指令全程保持 `Z=320.0mm`，但肩部舵机 `ID2` 严重发热并突然泄力，导致整条机械臂在重力下自由落体砸到桌面人手；同时持续微动也带来明显心理惊吓。
+  2. 回溯实时日志定位出 4 重叠加根因：① 冷启动初始位姿 `X=500` 超围栏曾误退回过近过陡位姿 `(180,20,250,-65°)` 丢书；② 伴读伺服原采用 `conf_thresh=0.30` 与开灯态滞回 `0.18` 脱节，且 `X>375mm` 超出 NexArm 物理逆解极限引发固件静默丢包与软硬件位姿脱节；③ 放宽至 `R=345mm` 后叠加过紧死区 `--deadband 0.06` 触发了 12.5 Hz 极限环拉锯（4 分钟发 800+ 次微调）；④ 消费级无刹车总线舵机在 `X≈340mm` 大悬臂长期满载下触发热保护切断力矩，而开环 `SafetyGuard` 仅校验下发目标坐标，无法兜底硬件泄力自由落体。
+- **架构与交互重构（[luma_brain_demo.cpp](../tools/luma_brain_demo.cpp)）**：
+  - **1) 到位即锁死（Settle & Lock）+ 人手避让门禁**：居中稳定 `450ms` 或单次对齐达硬上限 `3.5s` 立即锁定进入静默伴读（零电机指令、零微抖）；腕部相机检出近景 `person`（人手）立即硬暂停一切伺服动作；仅在无手遮挡且书本明显位移（`>28%`）并稳定静止 `2.0s` 后，才以极慢速（`800ms`）重定位一次并再次锁死；
+  - **2) 低力矩舒适区 + 腕部俯仰远距投光**：将伴读与巡检包络收紧至低力矩区（`X ≤ 240mm, R ≤ 250mm, Z ∈ [230, 290]mm`），显著降低肩部 `ID2` 重力力矩；当书本偏远触及前伸上限时，不再拉长大臂，改由轻负载腕部俯仰舵机 `ID4` 将灯头 `Pitch` 从 `-45°` 平滑前扬至 `-20°` 延伸照明覆盖距离；
+  - **3) 硬件边界沉淀**：纯软件围栏无法替无刹车舵机兜底热泄力；长期悬停人手上方需物理层轻量化/自锁或重力平衡结构配合，后续再按需补充闭环下垂看门狗（`getCurrentState()` `Z` 偏差预警软着陆）。
