@@ -1,0 +1,756 @@
+#include "luma/skills/pick_place_skill.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <utility>
+
+namespace luma::skills {
+
+const char* pickPlaceStateName(PickPlaceState state) noexcept {
+    switch (state) {
+        case PickPlaceState::kIdle:
+            return "kIdle";
+        case PickPlaceState::kScanningGlobal:
+            return "kScanningGlobal";
+        case PickPlaceState::kApproachingCoarse:
+            return "kApproachingCoarse";
+        case PickPlaceState::kAligningWrist:
+            return "kAligningWrist";
+        case PickPlaceState::kPreGraspOffset:
+            return "kPreGraspOffset";
+        case PickPlaceState::kDescending:
+            return "kDescending";
+        case PickPlaceState::kClosingClaw:
+            return "kClosingClaw";
+        case PickPlaceState::kLifting:
+            return "kLifting";
+        case PickPlaceState::kMovingToDrop:
+            return "kMovingToDrop";
+        case PickPlaceState::kPlacing:
+            return "kPlacing";
+        case PickPlaceState::kReleasingClaw:
+            return "kReleasingClaw";
+        case PickPlaceState::kRetracting:
+            return "kRetracting";
+        case PickPlaceState::kReturningHome:
+            return "kReturningHome";
+    }
+    return "kUnknown";
+}
+
+PickPlaceSkill::PickPlaceSkill(const safety::SafetyGuard& safety_guard,
+                               algo::HomographyMapper homography,
+                               PickPlaceConfig cfg,
+                               int priority)
+    : safety_guard_(safety_guard),
+      homography_(std::move(homography)),
+      cfg_(std::move(cfg)),
+      servo_(cfg_.servo_cfg),
+      priority_(priority),
+      slot_occupied_(cfg_.drop_slots.size(), false) {}
+
+core::SkillCmdMsg PickPlaceSkill::makeCmd(core::SkillAction action,
+                                          core::SteadyMs now_ms) noexcept {
+    core::SkillCmdMsg cmd{};
+    cmd.cmd_seq = next_cmd_seq_++;
+    cmd.issued_ms = now_ms;
+    cmd.ttl_ms = cfg_.default_cmd_ttl_ms;
+    cmd.action = action;
+    cmd.tcp_type = core::TcpType::kGripper;
+    return cmd;
+}
+
+core::SkillCmdMsg PickPlaceSkill::makeSpeakCmd(const std::string& text,
+                                               core::SteadyMs now_ms) noexcept {
+    core::SkillCmdMsg cmd = makeCmd(core::SkillAction::kSpeakText, now_ms);
+    const std::size_t n = std::min(text.size(), sizeof(cmd.tts_text) - 1);
+    std::memcpy(cmd.tts_text, text.data(), n);
+    cmd.tts_text[n] = '\0';
+    return cmd;
+}
+
+bool PickPlaceSkill::validateMovePose(const core::ArmPose& pose,
+                                      uint16_t duration_ms) const noexcept {
+    if (pose.z_mm < cfg_.min_lamp_safe_z_mm) {
+        return false;
+    }
+    return safety_guard_.validatePose(pose, duration_ms).ok();
+}
+
+bool PickPlaceSkill::emitCheckedMove(const core::ArmPose& pose,
+                                     uint16_t duration_ms,
+                                     core::SteadyMs now_ms,
+                                     SkillStepOutput& out) {
+    if (!validateMovePose(pose, duration_ms)) {
+        ++stats_.safety_rejects;
+        return false;
+    }
+    core::SkillCmdMsg cmd = makeCmd(core::SkillAction::kMovePose, now_ms);
+    cmd.target_pose = pose;
+    cmd.duration_ms = duration_ms;
+    pending_cmd_seq_ = cmd.cmd_seq;
+    pending_target_pose_ = pose;
+    has_pending_target_pose_ = true;
+    out.cmds.push_back(cmd);
+    return true;
+}
+
+bool PickPlaceSkill::isLabelAllowed(const std::string& label) const noexcept {
+    if (cfg_.target_labels.empty()) {
+        return true;
+    }
+    return std::find(cfg_.target_labels.begin(), cfg_.target_labels.end(), label) !=
+           cfg_.target_labels.end();
+}
+
+bool PickPlaceSkill::isInsideAnyDropZone(float x_mm, float y_mm) const noexcept {
+    for (const auto& slot : cfg_.drop_slots) {
+        const float dist = std::hypot(x_mm - slot.x_mm, y_mm - slot.y_mm);
+        if (dist <= slot.exclusion_radius_mm) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PickPlaceSkill::isTargetSkipped(float x_mm, float y_mm) const noexcept {
+    for (const auto& pt : skipped_targets_) {
+        if (std::hypot(x_mm - pt.x, y_mm - pt.y) <= cfg_.skip_target_radius_mm) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::optional<std::size_t> PickPlaceSkill::selectFreeDropSlot(
+    const std::string& label) const noexcept {
+    // 1. 优先匹配显式绑定该类别的空闲槽位
+    for (std::size_t i = 0; i < cfg_.drop_slots.size(); ++i) {
+        if (i < slot_occupied_.size() && !slot_occupied_[i] &&
+            !cfg_.drop_slots[i].preferred_label.empty() &&
+            cfg_.drop_slots[i].preferred_label == label) {
+            return i;
+        }
+    }
+    // 2. 回退到任意通配空闲槽位
+    for (std::size_t i = 0; i < cfg_.drop_slots.size(); ++i) {
+        if (i < slot_occupied_.size() && !slot_occupied_[i] &&
+            cfg_.drop_slots[i].preferred_label.empty()) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+void PickPlaceSkill::enterScanningGlobal(core::SteadyMs now_ms, SkillStepOutput& out) {
+    state_ = PickPlaceState::kScanningGlobal;
+    state_entered_ms_ = now_ms;
+    pending_cmd_seq_ = 0;
+    has_pending_target_pose_ = false;
+    scan_parked_ = false;
+    active_target_.reset();
+
+    if (!emitCheckedMove(cfg_.scan_pose, cfg_.scan_duration_ms, now_ms, out)) {
+        // 扫描位姿本身不合法时直接安全归位
+        enterReturningHome(now_ms, "扫描停泊位姿超出安全围栏，已取消整理", out);
+    }
+}
+
+void PickPlaceSkill::enterApproachingCoarse(core::SteadyMs now_ms, SkillStepOutput& out) {
+    if (!active_target_.has_value()) {
+        enterScanningGlobal(now_ms, out);
+        return;
+    }
+    state_ = PickPlaceState::kApproachingCoarse;
+    state_entered_ms_ = now_ms;
+
+    core::ArmPose coarse{};
+    coarse.x_mm = active_target_->desk_x_mm;
+    coarse.y_mm = active_target_->desk_y_mm;
+    coarse.z_mm = cfg_.hover_z_mm;
+    coarse.pitch_deg = cfg_.hover_pitch_deg;
+    coarse.roll_deg = cfg_.hover_roll_deg;
+    coarse.claw_deg = cfg_.claw_open_deg;
+
+    if (!emitCheckedMove(coarse, cfg_.approach_duration_ms, now_ms, out)) {
+        skipped_targets_.push_back(
+            algo::DeskPoint2f{active_target_->desk_x_mm, active_target_->desk_y_mm});
+        ++stats_.targets_skipped;
+        enterScanningGlobal(now_ms, out);
+    }
+}
+
+void PickPlaceSkill::enterAligningWrist(core::SteadyMs now_ms) noexcept {
+    state_ = PickPlaceState::kAligningWrist;
+    state_entered_ms_ = now_ms;
+    last_wrist_seen_ms_ = now_ms;
+    last_align_step_ms_ = 0;
+    align_stable_count_ = 0;
+    align_step_count_ = 0;
+    pending_cmd_seq_ = 0;
+    has_pending_target_pose_ = false;
+}
+
+void PickPlaceSkill::enterPreGraspOffset(core::SteadyMs now_ms, SkillStepOutput& out) {
+    state_ = PickPlaceState::kPreGraspOffset;
+    state_entered_ms_ = now_ms;
+
+    core::ArmPose pre = current_pose_;
+    pre.x_mm += cfg_.grasp_offset_x_mm;
+    pre.y_mm += cfg_.grasp_offset_y_mm;
+    pre.z_mm = cfg_.pre_grasp_z_mm;
+    pre.pitch_deg = cfg_.grasp_pitch_deg;
+    pre.roll_deg = cfg_.grasp_roll_deg;
+    pre.claw_deg = cfg_.claw_open_deg;
+
+    if (!emitCheckedMove(pre, cfg_.pre_grasp_duration_ms, now_ms, out)) {
+        if (active_target_.has_value()) {
+            skipped_targets_.push_back(
+                algo::DeskPoint2f{active_target_->desk_x_mm, active_target_->desk_y_mm});
+            ++stats_.targets_skipped;
+        }
+        enterScanningGlobal(now_ms, out);
+    }
+}
+
+void PickPlaceSkill::enterDescending(core::SteadyMs now_ms, SkillStepOutput& out) {
+    state_ = PickPlaceState::kDescending;
+    state_entered_ms_ = now_ms;
+
+    core::ArmPose grasp = current_pose_;
+    grasp.z_mm = cfg_.grasp_z_mm;
+    grasp.pitch_deg = cfg_.grasp_pitch_deg;
+    grasp.roll_deg = cfg_.grasp_roll_deg;
+    grasp.claw_deg = cfg_.claw_open_deg;
+
+    if (!emitCheckedMove(grasp, cfg_.descend_duration_ms, now_ms, out)) {
+        if (active_target_.has_value()) {
+            skipped_targets_.push_back(
+                algo::DeskPoint2f{active_target_->desk_x_mm, active_target_->desk_y_mm});
+            ++stats_.targets_skipped;
+        }
+        enterScanningGlobal(now_ms, out);
+    }
+}
+
+void PickPlaceSkill::enterClosingClaw(core::SteadyMs now_ms, SkillStepOutput& out) {
+    state_ = PickPlaceState::kClosingClaw;
+    state_entered_ms_ = now_ms;
+
+    core::ArmPose closed = current_pose_;
+    closed.claw_deg = cfg_.claw_close_deg;
+
+    if (!emitCheckedMove(closed, cfg_.claw_duration_ms, now_ms, out)) {
+        enterScanningGlobal(now_ms, out);
+    }
+}
+
+void PickPlaceSkill::enterLifting(core::SteadyMs now_ms, SkillStepOutput& out) {
+    state_ = PickPlaceState::kLifting;
+    state_entered_ms_ = now_ms;
+
+    core::ArmPose lift = current_pose_;
+    lift.z_mm = cfg_.transit_z_mm;
+    lift.claw_deg = cfg_.claw_close_deg;
+
+    if (!emitCheckedMove(lift, cfg_.lift_duration_ms, now_ms, out)) {
+        out.cmds.push_back(makeCmd(core::SkillAction::kStop, now_ms));
+        resetToIdle();
+    }
+}
+
+void PickPlaceSkill::enterMovingToDrop(core::SteadyMs now_ms, SkillStepOutput& out) {
+    if (!active_target_.has_value() || active_target_->slot_index >= cfg_.drop_slots.size()) {
+        out.cmds.push_back(makeCmd(core::SkillAction::kStop, now_ms));
+        resetToIdle();
+        return;
+    }
+    state_ = PickPlaceState::kMovingToDrop;
+    state_entered_ms_ = now_ms;
+
+    const auto& slot = cfg_.drop_slots[active_target_->slot_index];
+    core::ArmPose over_drop = current_pose_;
+    over_drop.x_mm = slot.x_mm;
+    over_drop.y_mm = slot.y_mm;
+    over_drop.z_mm = cfg_.transit_z_mm;
+    over_drop.pitch_deg = cfg_.grasp_pitch_deg;
+    over_drop.roll_deg = cfg_.grasp_roll_deg;
+    over_drop.claw_deg = cfg_.claw_close_deg;
+
+    if (!emitCheckedMove(over_drop, cfg_.transit_duration_ms, now_ms, out)) {
+        out.cmds.push_back(makeCmd(core::SkillAction::kStop, now_ms));
+        resetToIdle();
+    }
+}
+
+void PickPlaceSkill::enterPlacing(core::SteadyMs now_ms, SkillStepOutput& out) {
+    if (!active_target_.has_value() || active_target_->slot_index >= cfg_.drop_slots.size()) {
+        out.cmds.push_back(makeCmd(core::SkillAction::kStop, now_ms));
+        resetToIdle();
+        return;
+    }
+    state_ = PickPlaceState::kPlacing;
+    state_entered_ms_ = now_ms;
+
+    const auto& slot = cfg_.drop_slots[active_target_->slot_index];
+    core::ArmPose place = current_pose_;
+    place.z_mm = slot.place_z_mm;
+    place.claw_deg = cfg_.claw_close_deg;
+
+    if (!emitCheckedMove(place, cfg_.place_duration_ms, now_ms, out)) {
+        out.cmds.push_back(makeCmd(core::SkillAction::kStop, now_ms));
+        resetToIdle();
+    }
+}
+
+void PickPlaceSkill::enterReleasingClaw(core::SteadyMs now_ms, SkillStepOutput& out) {
+    state_ = PickPlaceState::kReleasingClaw;
+    state_entered_ms_ = now_ms;
+
+    core::ArmPose open = current_pose_;
+    open.claw_deg = cfg_.claw_open_deg;
+
+    if (!emitCheckedMove(open, cfg_.claw_duration_ms, now_ms, out)) {
+        out.cmds.push_back(makeCmd(core::SkillAction::kStop, now_ms));
+        resetToIdle();
+    }
+}
+
+void PickPlaceSkill::enterRetracting(core::SteadyMs now_ms, SkillStepOutput& out) {
+    state_ = PickPlaceState::kRetracting;
+    state_entered_ms_ = now_ms;
+
+    core::ArmPose retract = current_pose_;
+    retract.z_mm = cfg_.transit_z_mm;
+    retract.claw_deg = cfg_.claw_open_deg;
+
+    if (!emitCheckedMove(retract, cfg_.retract_duration_ms, now_ms, out)) {
+        enterReturningHome(now_ms, "", out);
+    }
+}
+
+void PickPlaceSkill::enterReturningHome(core::SteadyMs now_ms,
+                                        const std::string& tts,
+                                        SkillStepOutput& out) {
+    state_ = PickPlaceState::kReturningHome;
+    state_entered_ms_ = now_ms;
+    has_pending_target_pose_ = false;
+    active_target_.reset();
+
+    if (cfg_.speak_feedback && !tts.empty()) {
+        out.cmds.push_back(makeSpeakCmd(tts, now_ms));
+    }
+    core::SkillCmdMsg home = makeCmd(core::SkillAction::kHome, now_ms);
+    pending_cmd_seq_ = home.cmd_seq;
+    out.cmds.push_back(home);
+}
+
+void PickPlaceSkill::handleAlignmentFailure(core::SteadyMs now_ms, SkillStepOutput& out) {
+    if (!active_target_.has_value()) {
+        enterScanningGlobal(now_ms, out);
+        return;
+    }
+    if (active_target_->retry_count < cfg_.max_pick_retries) {
+        ++active_target_->retry_count;
+        ++stats_.pick_retries;
+        enterApproachingCoarse(now_ms, out);
+    } else {
+        skipped_targets_.push_back(
+            algo::DeskPoint2f{active_target_->desk_x_mm, active_target_->desk_y_mm});
+        ++stats_.targets_skipped;
+        enterScanningGlobal(now_ms, out);
+    }
+}
+
+void PickPlaceSkill::resetToIdle() noexcept {
+    state_ = PickPlaceState::kIdle;
+    pending_cmd_seq_ = 0;
+    scan_parked_ = false;
+    has_pending_target_pose_ = false;
+    active_target_.reset();
+    align_stable_count_ = 0;
+    align_step_count_ = 0;
+    emit_session_ended_on_idle_ = false;
+}
+
+SkillStepOutput PickPlaceSkill::startSession(core::SteadyMs now_ms) {
+    SkillStepOutput out{};
+    if (state_ != PickPlaceState::kIdle) {
+        return out;
+    }
+    if (!homography_.isValid()) {
+        if (cfg_.speak_feedback) {
+            out.cmds.push_back(makeSpeakCmd("尚未完成桌面单应性标定，无法开始整理", now_ms));
+        }
+        return out;
+    }
+    slot_occupied_.assign(cfg_.drop_slots.size(), false);
+    skipped_targets_.clear();
+    stats_ = {};
+    holding_object_ = false;
+    emit_session_ended_on_idle_ = true;
+
+    if (cfg_.speak_feedback) {
+        out.cmds.push_back(makeSpeakCmd("开始整理桌面物品", now_ms));
+    }
+    enterScanningGlobal(now_ms, out);
+    return out;
+}
+
+SkillStepOutput PickPlaceSkill::onGlobalDetections(const std::vector<GlobalTargetDet>& dets,
+                                                   core::SteadyMs now_ms) {
+    SkillStepOutput out{};
+    if (state_ != PickPlaceState::kScanningGlobal || !scan_parked_ || !homography_.isValid()) {
+        return out;
+    }
+
+    // 已经达到最大整理数或收纳槽全满
+    if (static_cast<int>(stats_.objects_tidied) >= cfg_.max_objects_per_session) {
+        enterReturningHome(now_ms, "桌面物品整理完成", out);
+        return out;
+    }
+
+    std::optional<ActiveTarget> best;
+    float best_score = std::numeric_limits<float>::infinity();  // 优先挑离机械臂原点较近且可安全到达的目标
+
+    for (const auto& det : dets) {
+        if (!std::isfinite(det.u_norm) || !std::isfinite(det.v_norm) ||
+            !std::isfinite(det.confidence)) {
+            continue;
+        }
+        if (det.confidence < cfg_.global_min_confidence) {
+            continue;
+        }
+        if (!isLabelAllowed(det.label)) {
+            continue;
+        }
+        const auto desk_pt = homography_.mapNormalizedToDesk(det.u_norm, det.v_norm);
+        if (!desk_pt.has_value()) {
+            continue;
+        }
+        if (isInsideAnyDropZone(desk_pt->x, desk_pt->y) ||
+            isTargetSkipped(desk_pt->x, desk_pt->y)) {
+            continue;
+        }
+
+        // 预检粗趋近位姿与抓姿是否在安全围栏内，避免向不可达目标出发
+        core::ArmPose probe_hover{desk_pt->x, desk_pt->y, cfg_.hover_z_mm,
+                                  cfg_.hover_pitch_deg, cfg_.hover_roll_deg, cfg_.claw_open_deg};
+        core::ArmPose probe_grasp{desk_pt->x + cfg_.grasp_offset_x_mm,
+                                  desk_pt->y + cfg_.grasp_offset_y_mm,
+                                  cfg_.grasp_z_mm,
+                                  cfg_.grasp_pitch_deg, cfg_.grasp_roll_deg, cfg_.claw_open_deg};
+        if (!validateMovePose(probe_hover, cfg_.approach_duration_ms) ||
+            !validateMovePose(probe_grasp, cfg_.descend_duration_ms)) {
+            ++stats_.safety_rejects;
+            continue;
+        }
+
+        const auto slot_idx = selectFreeDropSlot(det.label);
+        if (!slot_idx.has_value()) {
+            continue;
+        }
+
+        const float dist = std::hypot(desk_pt->x, desk_pt->y);
+        if (dist < best_score) {
+            best_score = dist;
+            best = ActiveTarget{det.label, desk_pt->x, desk_pt->y, *slot_idx, 0};
+        }
+    }
+
+    if (best.has_value()) {
+        active_target_ = *best;
+        enterApproachingCoarse(now_ms, out);
+    }
+    return out;
+}
+
+SkillStepOutput PickPlaceSkill::onWristTargetOffset(const core::BookOffsetMsg& offset) {
+    SkillStepOutput out{};
+    if (state_ != PickPlaceState::kAligningWrist) {
+        return out;
+    }
+
+    const core::SteadyMs now_ms = offset.timestamp_ms;
+
+    // 有在途伺服步尚未完成时不叠发
+    if (pending_cmd_seq_ != 0) {
+        return out;
+    }
+
+    if (offset.valid == 0 || offset.confidence < cfg_.servo_cfg.min_confidence ||
+        !std::isfinite(offset.dx_norm) || !std::isfinite(offset.dy_norm)) {
+        align_stable_count_ = 0;
+        if (now_ms - last_wrist_seen_ms_ >= cfg_.wrist_lost_timeout_ms) {
+            handleAlignmentFailure(now_ms, out);
+        }
+        return out;
+    }
+
+    last_wrist_seen_ms_ = now_ms;
+
+    core::BookOffsetMsg shifted = offset;
+    shifted.dx_norm = offset.dx_norm - cfg_.align_target_dx_norm;
+    shifted.dy_norm = offset.dy_norm - cfg_.align_target_dy_norm;
+
+    const auto step = servo_.computeStep(current_pose_, shifted);
+    if (!step.should_move) {
+        // 已落入光心死区，累计稳定帧
+        ++align_stable_count_;
+        if (align_stable_count_ >= std::max(1, cfg_.align_stable_frames)) {
+            enterPreGraspOffset(now_ms, out);
+        }
+        return out;
+    }
+
+    align_stable_count_ = 0;
+
+    if (align_step_count_ >= cfg_.max_align_steps) {
+        handleAlignmentFailure(now_ms, out);
+        return out;
+    }
+
+    if (last_align_step_ms_ != 0 && (now_ms - last_align_step_ms_) < cfg_.align_step_interval_ms) {
+        return out;
+    }
+
+    if (!emitCheckedMove(step.next_pose, step.duration_ms, now_ms, out)) {
+        handleAlignmentFailure(now_ms, out);
+        return out;
+    }
+
+    last_align_step_ms_ = now_ms;
+    ++align_step_count_;
+    ++stats_.align_steps_sent;
+    return out;
+}
+
+SkillStepOutput PickPlaceSkill::onSceneState(const core::SceneStateMsg& scene) {
+    // 兼容 ISkill 接口：若未接入专用 onGlobalDetections，仅驱动心跳超时逻辑
+    return onTick(scene.timestamp_ms);
+}
+
+SkillStepOutput PickPlaceSkill::onVoiceCommand(const VoiceCommandEvent& voice) {
+    SkillStepOutput out{};
+    if (voice.type == VoiceCommandType::kStop) {
+        return onPreempted(PreemptReason::kUserStop, voice.timestamp_ms);
+    }
+    return out;
+}
+
+SkillStepOutput PickPlaceSkill::onVlmResult(const VlmConfirmResult& result,
+                                            core::SteadyMs now_ms) {
+    (void)result;
+    (void)now_ms;
+    return {};
+}
+
+SkillStepOutput PickPlaceSkill::onCmdAck(const core::SkillCmdAckMsg& ack) {
+    SkillStepOutput out{};
+    if (state_ == PickPlaceState::kIdle || pending_cmd_seq_ == 0 ||
+        ack.cmd_seq != pending_cmd_seq_) {
+        return out;
+    }
+    if (ack.state == core::CmdAckState::kAccepted) {
+        return out;
+    }
+
+    pending_cmd_seq_ = 0;
+    const core::SteadyMs now_ms = ack.timestamp_ms;
+
+    if (ack.state != core::CmdAckState::kCompleted) {
+        has_pending_target_pose_ = false;
+        if (holding_object_) {
+            // 持物期执行失败：原地急停，绝不空中撒手或盲目回零
+            out.cmds.push_back(makeCmd(core::SkillAction::kStop, now_ms));
+            if (cfg_.speak_feedback) {
+                out.cmds.push_back(makeSpeakCmd("搬运指令被拒绝，已原地悬停保护", now_ms));
+            }
+            resetToIdle();
+            return out;
+        }
+        if (state_ == PickPlaceState::kReturningHome) {
+            resetToIdle();
+            return out;
+        }
+        if (active_target_.has_value()) {
+            skipped_targets_.push_back(
+                algo::DeskPoint2f{active_target_->desk_x_mm, active_target_->desk_y_mm});
+            ++stats_.targets_skipped;
+        }
+        enterScanningGlobal(now_ms, out);
+        return out;
+    }
+
+    if (has_pending_target_pose_) {
+        current_pose_ = pending_target_pose_;
+        has_pending_target_pose_ = false;
+    }
+
+    switch (state_) {
+        case PickPlaceState::kScanningGlobal:
+            scan_parked_ = true;
+            state_entered_ms_ = now_ms;
+            break;
+        case PickPlaceState::kApproachingCoarse:
+            enterAligningWrist(now_ms);
+            break;
+        case PickPlaceState::kAligningWrist:
+            // 单步 IBVS 到位，等待下一帧腕部视觉反馈
+            last_wrist_seen_ms_ = now_ms;
+            break;
+        case PickPlaceState::kPreGraspOffset:
+            enterDescending(now_ms, out);
+            break;
+        case PickPlaceState::kDescending:
+            enterClosingClaw(now_ms, out);
+            break;
+        case PickPlaceState::kClosingClaw:
+            holding_object_ = true;
+            enterLifting(now_ms, out);
+            break;
+        case PickPlaceState::kLifting:
+            enterMovingToDrop(now_ms, out);
+            break;
+        case PickPlaceState::kMovingToDrop:
+            enterPlacing(now_ms, out);
+            break;
+        case PickPlaceState::kPlacing:
+            enterReleasingClaw(now_ms, out);
+            break;
+        case PickPlaceState::kReleasingClaw:
+            holding_object_ = false;
+            enterRetracting(now_ms, out);
+            break;
+        case PickPlaceState::kRetracting:
+            if (active_target_.has_value() && active_target_->slot_index < slot_occupied_.size()) {
+                slot_occupied_[active_target_->slot_index] = true;
+            }
+            ++stats_.objects_tidied;
+            if (static_cast<int>(stats_.objects_tidied) >= cfg_.max_objects_per_session ||
+                !selectFreeDropSlot("").has_value()) {
+                // 检查是否仍有其他可匹配槽位：若全部占满则直接回零结束
+                bool any_free = false;
+                for (bool occ : slot_occupied_) {
+                    if (!occ) {
+                        any_free = true;
+                        break;
+                    }
+                }
+                if (!any_free ||
+                    static_cast<int>(stats_.objects_tidied) >= cfg_.max_objects_per_session) {
+                    enterReturningHome(now_ms, "桌面整理完成，收纳区已归位", out);
+                    break;
+                }
+            }
+            enterScanningGlobal(now_ms, out);
+            break;
+        case PickPlaceState::kReturningHome: {
+            const bool emit_event = emit_session_ended_on_idle_;
+            resetToIdle();
+            if (emit_event) {
+                SkillDomainEvent ev{};
+                ev.type = SkillDomainEventType::kPickPlaceSessionEnded;
+                ev.timestamp_ms = now_ms;
+                ev.source_skill = name();
+                ev.detail = "tidied=" + std::to_string(stats_.objects_tidied);
+                out.domain_events.push_back(std::move(ev));
+            }
+            break;
+        }
+        case PickPlaceState::kIdle:
+            break;
+    }
+    return out;
+}
+
+SkillStepOutput PickPlaceSkill::onTick(core::SteadyMs now_ms) {
+    SkillStepOutput out{};
+    if (state_ == PickPlaceState::kIdle) {
+        return out;
+    }
+
+    if (state_ == PickPlaceState::kScanningGlobal) {
+        if (pending_cmd_seq_ != 0 && (now_ms - state_entered_ms_) >= cfg_.motion_ack_timeout_ms) {
+            enterReturningHome(now_ms, "", out);
+            return out;
+        }
+        if (scan_parked_ && (now_ms - state_entered_ms_) >= cfg_.scan_timeout_ms) {
+            const std::string msg =
+                (stats_.objects_tidied > 0) ? "桌面物品已整理完毕" : "桌面很整洁，没有需要整理的物品";
+            enterReturningHome(now_ms, msg, out);
+            return out;
+        }
+        return out;
+    }
+
+    if (state_ == PickPlaceState::kAligningWrist) {
+        if (pending_cmd_seq_ != 0 && (now_ms - last_align_step_ms_) >= cfg_.motion_ack_timeout_ms) {
+            pending_cmd_seq_ = 0;
+            has_pending_target_pose_ = false;
+            handleAlignmentFailure(now_ms, out);
+            return out;
+        }
+        if (pending_cmd_seq_ == 0 && (now_ms - last_wrist_seen_ms_) >= cfg_.wrist_lost_timeout_ms) {
+            handleAlignmentFailure(now_ms, out);
+            return out;
+        }
+        return out;
+    }
+
+    // 其余确定性运动态的超时守护
+    if (pending_cmd_seq_ != 0 && (now_ms - state_entered_ms_) >= cfg_.motion_ack_timeout_ms) {
+        pending_cmd_seq_ = 0;
+        has_pending_target_pose_ = false;
+        if (holding_object_) {
+            out.cmds.push_back(makeCmd(core::SkillAction::kStop, now_ms));
+            resetToIdle();
+        } else if (state_ == PickPlaceState::kReturningHome) {
+            resetToIdle();
+        } else {
+            enterReturningHome(now_ms, "", out);
+        }
+    }
+    return out;
+}
+
+SkillStepOutput PickPlaceSkill::onPreempted(PreemptReason reason, core::SteadyMs now_ms) {
+    SkillStepOutput out{};
+    if (state_ == PickPlaceState::kIdle) {
+        return out;
+    }
+
+    out.epoch_invalidated = true;
+    const bool was_holding = holding_object_;
+    resetToIdle();
+
+    switch (reason) {
+        case PreemptReason::kPreemptedByHigherSkill:
+            // 软抢占：严禁发 kHome，防止抽搐；若持物则发 kStop 保持安全
+            if (was_holding) {
+                out.cmds.push_back(makeCmd(core::SkillAction::kStop, now_ms));
+            }
+            break;
+        case PreemptReason::kUserStop:
+            if (was_holding) {
+                // 持物不盲目回零、不空中松爪，原地停稳提示用户接住
+                out.cmds.push_back(makeCmd(core::SkillAction::kStop, now_ms));
+                if (cfg_.speak_feedback) {
+                    out.cmds.push_back(
+                        makeSpeakCmd("已暂停，夹爪里还拿着物品，请先接住再复位", now_ms));
+                }
+            } else {
+                out.cmds.push_back(makeCmd(core::SkillAction::kHome, now_ms));
+            }
+            break;
+        case PreemptReason::kSafetyFault:
+            // 物理安全熔断：原地 kStop 锁死，严禁 kHome、严禁空中松爪
+            out.cmds.push_back(makeCmd(core::SkillAction::kStop, now_ms));
+            break;
+    }
+    return out;
+}
+
+}  // namespace luma::skills

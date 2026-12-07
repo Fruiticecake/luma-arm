@@ -1,4 +1,5 @@
 add_library(luma_skills STATIC
+    pick_place_skill.cpp
     reading_assist_sm.cpp
     reading_assist_skill.cpp
     post_reading_curiosity_skill.cpp

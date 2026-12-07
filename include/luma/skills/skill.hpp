@@ -18,6 +18,7 @@ constexpr int kPrioritySafetyFault = 100;
 constexpr int kPriorityVoiceStop = 90;
 constexpr int kPriorityVoiceWake = 80;
 constexpr int kPriorityReadingAssist = 60;
+constexpr int kPriorityPickPlace = 50;
 constexpr int kPriorityPostReadingCuriosity = 40;
 constexpr int kPriorityPostureGuard = 30;
 
@@ -48,6 +49,7 @@ inline const char* preemptReasonName(PreemptReason reason) noexcept {
 enum class SkillDomainEventType : uint8_t {
     kReadingSessionEnded = 0,    // 伴读自然合书/环境变亮正常退场完毕
     kSafetyReviewRequested = 1,  // 物理安全熔断等待到期，请求 Brain 经全景摄像头复检现场安全
+    kPickPlaceSessionEnded = 2,  // 桌面整理会话完成或桌面已清空
 };
 
 struct SkillDomainEvent {

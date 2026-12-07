@@ -114,6 +114,14 @@ if(LUMA_BUILD_TOOLS)
             luma::execution
             luma_compile_options
         )
+
+        add_executable(luma_pick_demo tools/luma_pick_demo.cpp)
+        target_link_libraries(luma_pick_demo PRIVATE
+            luma::skills
+            luma::perception_rknn
+            luma::execution
+            luma_compile_options
+        )
     endif()
 endif()
 
