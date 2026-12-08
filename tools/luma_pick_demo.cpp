@@ -265,6 +265,134 @@ std::vector<luma::perception::Detection> filterGripperMask(
     return filtered;
 }
 
+std::optional<luma::perception::Detection> detectOrangeBottleWrist(
+    const cv::Mat& bgr,
+    float gripper_mask_ratio,
+    const std::vector<luma::perception::Detection>& yolo_dets) {
+    if (bgr.empty() || bgr.cols <= 0 || bgr.rows <= 0) {
+        return std::nullopt;
+    }
+    cv::Mat hsv;
+    cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
+    cv::Mat mask;
+    // Calibrated on RK3588 wrist camera for the well-lit orange spray bottle on white desk.
+    // V>=138 rejects darker wooden floor visible past the desk edge.
+    cv::inRange(hsv, cv::Scalar(6, 52, 138), cv::Scalar(24, 195, 255), mask);
+
+    const int y_cut = std::max(0, std::min(bgr.rows,
+        static_cast<int>(static_cast<float>(bgr.rows) * gripper_mask_ratio)));
+    if (y_cut < bgr.rows) {
+        mask(cv::Rect(0, y_cut, bgr.cols, bgr.rows - y_cut)).setTo(0);
+    }
+    // Suppress any YOLO-detected person/hand region so nearby skin does not hijack IBVS.
+    for (const auto& d : yolo_dets) {
+        if (d.label == "person" && d.confidence >= 0.25f) {
+            const int x1 = std::max(0, std::min(bgr.cols, static_cast<int>(d.x1)));
+            const int y1 = std::max(0, std::min(bgr.rows, static_cast<int>(d.y1)));
+            const int x2 = std::max(x1, std::min(bgr.cols, static_cast<int>(d.x2)));
+            const int y2 = std::max(y1, std::min(bgr.rows, static_cast<int>(d.y2)));
+            if (x2 > x1 && y2 > y1) {
+                mask(cv::Rect(x1, y1, x2 - x1, y2 - y1)).setTo(0);
+            }
+        }
+    }
+
+    const cv::Mat k_open = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5));
+    const cv::Mat k_close = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(11, 11));
+    cv::morphologyEx(mask, mask, cv::MORPH_OPEN, k_open);
+    cv::morphologyEx(mask, mask, cv::MORPH_CLOSE, k_close);
+
+    cv::Mat labels;
+    cv::Mat stats;
+    cv::Mat centroids;
+    const int n_comp = cv::connectedComponentsWithStats(mask, labels, stats, centroids, 8, CV_32S);
+    int best_idx = -1;
+    double best_score = 0.0;
+    const double ref_cx = 0.5 * static_cast<double>(bgr.cols);
+    const double ref_cy = 0.4 * static_cast<double>(bgr.rows);
+    for (int i = 1; i < n_comp; ++i) {
+        const int area = stats.at<int>(i, cv::CC_STAT_AREA);
+        const int bx = stats.at<int>(i, cv::CC_STAT_LEFT);
+        const int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
+        const int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+        if (area < 1200 || bw < 20 || bh < 20) {
+            continue;
+        }
+        // Reject tall background strips hugging the far-left edge (wooden floor beyond desk).
+        if (bx <= 4 && bh > static_cast<int>(0.45 * static_cast<double>(bgr.rows)) &&
+            bw < static_cast<int>(0.35 * static_cast<double>(bgr.cols))) {
+            continue;
+        }
+        const float aspect = static_cast<float>(bw) / static_cast<float>(bh);
+        if (aspect < 0.35f || aspect > 2.8f) {
+            continue;
+        }
+        const double cx = centroids.at<double>(i, 0);
+        const double cy = centroids.at<double>(i, 1);
+        const double dist_norm =
+            std::hypot((cx - ref_cx) / static_cast<double>(bgr.cols),
+                       (cy - ref_cy) / static_cast<double>(bgr.rows));
+        const double score = static_cast<double>(area) / (1.0 + 3.0 * dist_norm);
+        if (score > best_score) {
+            best_score = score;
+            best_idx = i;
+        }
+    }
+    if (best_idx < 0) {
+        return std::nullopt;
+    }
+
+    luma::perception::Detection det{};
+    det.class_id = 39;  // COCO bottle
+    det.label = "bottle";
+    det.confidence = 0.85f;
+    det.x1 = static_cast<float>(stats.at<int>(best_idx, cv::CC_STAT_LEFT));
+    det.y1 = static_cast<float>(stats.at<int>(best_idx, cv::CC_STAT_TOP));
+    det.x2 = det.x1 + static_cast<float>(stats.at<int>(best_idx, cv::CC_STAT_WIDTH));
+    det.y2 = det.y1 + static_cast<float>(stats.at<int>(best_idx, cv::CC_STAT_HEIGHT));
+    return det;
+}
+
+luma::core::BookOffsetMsg buildMultiLabelWristOffset(
+    const std::vector<luma::perception::Detection>& dets,
+    int img_w,
+    int img_h,
+    luma::core::SteadyMs now_ms,
+    uint32_t seq,
+    const std::vector<std::string>& targets) {
+    luma::core::BookOffsetMsg msg{};
+    msg.timestamp_ms = now_ms;
+    msg.seq = seq;
+    msg.camera_id = 1;
+    msg.valid = 0;
+    if (img_w <= 0 || img_h <= 0) {
+        return msg;
+    }
+    const luma::perception::Detection* best = nullptr;
+    for (const auto& d : dets) {
+        if (!labelMatchesList(d.label, targets)) {
+            continue;
+        }
+        if (best == nullptr || d.confidence > best->confidence) {
+            best = &d;
+        }
+    }
+    if (best == nullptr) {
+        return msg;
+    }
+    const float w_f = static_cast<float>(img_w);
+    const float h_f = static_cast<float>(img_h);
+    const float cx = 0.5f * (best->x1 + best->x2);
+    const float cy = 0.5f * (best->y1 + best->y2);
+    msg.dx_norm = std::clamp((cx / w_f - 0.5f) * 2.0f, -1.0f, 1.0f);
+    msg.dy_norm = std::clamp((cy / h_f - 0.5f) * 2.0f, -1.0f, 1.0f);
+    msg.area_ratio = std::clamp(((best->x2 - best->x1) * (best->y2 - best->y1)) / (w_f * h_f),
+                                0.0f, 1.0f);
+    msg.confidence = std::clamp(best->confidence, 0.0f, 1.0f);
+    msg.valid = 1;
+    return msg;
+}
+
 std::vector<luma::skills::GlobalTargetDet> toGlobalTargetDets(
     const luma::perception::DetectionFrame& frame,
     bool use_bottom_anchor) {
@@ -422,6 +550,10 @@ void printUsage(const char* prog) {
         << "  --claw-close <deg>    Claw close angle (default 5)\n"
         << "  --offset-x <mm>       Camera-to-gripper X offset after IBVS (default 0)\n"
         << "  --offset-y <mm>       Camera-to-gripper Y offset after IBVS (default 0)\n"
+        << "  --align-dx <float>    Desired wrist IBVS target dx_norm (default 0.0)\n"
+        << "  --align-dy <float>    Desired wrist IBVS target dy_norm (default 0.0)\n"
+        << "  --wrist-detector <m>  Wrist target mode: yolo|orange|auto (default auto)\n"
+        << "  --max-objects <int>   Max objects to tidy per session (default 6)\n"
         << "  --drop-x <mm>         Primary drop-zone slot X (default 190)\n"
         << "  --drop-y <mm>         Primary drop-zone slot Y (default 130)\n"
         << "  --drop-z <mm>         Primary drop-zone place Z (default 110)\n"
@@ -452,7 +584,9 @@ int main(int argc, char** argv) {
     std::string batch_points;
     std::string goto_pose_spec;
     std::string target_csv = "bottle";
+    std::string wrist_detector_mode = "auto";
     bool use_bottom_anchor = true;
+    bool custom_drop_slot = false;
     float conf_thresh = 0.25f;
     float gripper_mask = 0.78f;
     int inspect_frames = 5;
@@ -539,12 +673,23 @@ int main(int argc, char** argv) {
             pick_cfg.grasp_offset_x_mm = std::strtof(needVal("--offset-x"), nullptr);
         } else if (arg == "--offset-y") {
             pick_cfg.grasp_offset_y_mm = std::strtof(needVal("--offset-y"), nullptr);
+        } else if (arg == "--align-dx") {
+            pick_cfg.align_target_dx_norm = std::strtof(needVal("--align-dx"), nullptr);
+        } else if (arg == "--align-dy") {
+            pick_cfg.align_target_dy_norm = std::strtof(needVal("--align-dy"), nullptr);
+        } else if (arg == "--wrist-detector") {
+            wrist_detector_mode = needVal("--wrist-detector");
+        } else if (arg == "--max-objects") {
+            pick_cfg.max_objects_per_session = std::max(1, std::atoi(needVal("--max-objects")));
         } else if (arg == "--drop-x") {
             pick_cfg.drop_slots[0].x_mm = std::strtof(needVal("--drop-x"), nullptr);
+            custom_drop_slot = true;
         } else if (arg == "--drop-y") {
             pick_cfg.drop_slots[0].y_mm = std::strtof(needVal("--drop-y"), nullptr);
+            custom_drop_slot = true;
         } else if (arg == "--drop-z") {
             pick_cfg.drop_slots[0].place_z_mm = std::strtof(needVal("--drop-z"), nullptr);
+            custom_drop_slot = true;
         } else if (arg == "--x-sign") {
             pick_cfg.servo_cfg.x_sign = std::strtof(needVal("--x-sign"), nullptr);
         } else if (arg == "--y-sign") {
@@ -560,6 +705,10 @@ int main(int argc, char** argv) {
 
     pick_cfg.global_min_confidence = conf_thresh;
     pick_cfg.servo_cfg.min_confidence = conf_thresh;
+    if (custom_drop_slot && pick_cfg.max_objects_per_session == 1 &&
+        pick_cfg.drop_slots.size() > 1) {
+        pick_cfg.drop_slots.resize(1);
+    }
 
     if ((mode == "execute" || mode == "goto") && !execute_flag) {
         std::cerr << "[SAFETY] Refusing --mode " << mode << " without explicit --execute unlock flag.\n";
@@ -954,35 +1103,59 @@ int main(int argc, char** argv) {
                     luma::core::SkillCmdAckMsg ack{};
                     ack.cmd_seq = cmd.cmd_seq;
                     if (is_exec) {
-                        const auto mst = arm->moveToPose(pose, dur);
+                        // Avoid USB 2.0 hub contention between global UVC (1.4.2) and CH340 1Mbps
+                        // NexArm serial (1.4.1) during motion commands.
+                        if (cams.gcap.isOpened()) {
+                            cams.gcap.release();
+                            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                        }
+                        auto sendAndVerify = [&](luma::core::ArmStateMsg& out_st,
+                                                 float& out_dz,
+                                                 float& out_dp) -> luma::core::Status {
+                            const auto mst = arm->moveToPose(pose, dur);
+                            if (!mst.ok()) {
+                                return mst;
+                            }
+                            std::this_thread::sleep_for(
+                                std::chrono::milliseconds(static_cast<int>(dur) + 300));
+                            (void)arm->getCurrentState(out_st, 500);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                            if (arm->getCurrentState(out_st, 600).ok()) {
+                                out_dz = std::fabs(out_st.gripper_pose.z_mm - pose.z_mm);
+                                out_dp = std::fabs(out_st.gripper_pose.pitch_deg - pose.pitch_deg);
+                            } else {
+                                out_dz = 0.0f;
+                                out_dp = 0.0f;
+                            }
+                            return luma::core::Status::Ok();
+                        };
+
+                        luma::core::ArmStateMsg actual_st{};
+                        float dz = 0.0f;
+                        float dp = 0.0f;
+                        auto mst = sendAndVerify(actual_st, dz, dp);
+                        if (mst.ok() && (dz > 50.0f || dp > 22.0f)) {
+                            std::cerr << "[WARN] Pose mismatch after move (|dZ|=" << dz
+                                      << "mm, |dPitch|=" << dp
+                                      << "deg), retrying command once...\n";
+                            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                            mst = sendAndVerify(actual_st, dz, dp);
+                        }
                         if (!mst.ok()) {
                             std::cerr << "[ERR] moveToPose rejected: " << mst.message << "\n";
                             ack.result = mst.code;
                             ack.state = luma::core::CmdAckState::kRejected;
+                        } else if (dz > 85.0f || dp > 28.0f) {
+                            printPose("[FAULT ACTUAL]", actual_st.gripper_pose, 0);
+                            std::cerr << "[FAULT] Severe sag/stall detected"
+                                      << " (|dZ|=" << dz << "mm, |dPitch|=" << dp
+                                      << "deg)! Aborting to protect desk.\n";
+                            ack.result = luma::core::ErrorCode::kHardwareFault;
+                            ack.state = luma::core::CmdAckState::kRejected;
                         } else {
-                            std::this_thread::sleep_for(
-                                std::chrono::milliseconds(static_cast<int>(dur) + 250));
-                            luma::core::ArmStateMsg actual_st{};
-                            (void)arm->getCurrentState(actual_st, 500);
-                            std::this_thread::sleep_for(std::chrono::milliseconds(60));
-                            if (arm->getCurrentState(actual_st, 600).ok()) {
-                                const float dz = std::fabs(actual_st.gripper_pose.z_mm - pose.z_mm);
-                                const float dp =
-                                    std::fabs(actual_st.gripper_pose.pitch_deg - pose.pitch_deg);
-                                if (dz > 85.0f || dp > 28.0f) {
-                                    std::cerr << "[FAULT] Severe sag/stall detected"
-                                              << " (|dZ|=" << dz << "mm, |dPitch|=" << dp
-                                              << "deg)! Aborting to protect desk.\n";
-                                    ack.result = luma::core::ErrorCode::kHardwareFault;
-                                    ack.state = luma::core::CmdAckState::kRejected;
-                                } else {
-                                    ack.result = luma::core::ErrorCode::kOk;
-                                    ack.state = luma::core::CmdAckState::kCompleted;
-                                }
-                            } else {
-                                ack.result = luma::core::ErrorCode::kOk;
-                                ack.state = luma::core::CmdAckState::kCompleted;
-                            }
+                            printPose("[EXEC ACTUAL]", actual_st.gripper_pose, 0);
+                            ack.result = luma::core::ErrorCode::kOk;
+                            ack.state = luma::core::CmdAckState::kCompleted;
                         }
                     } else {
                         std::this_thread::sleep_for(std::chrono::milliseconds(80));
@@ -1035,16 +1208,42 @@ int main(int argc, char** argv) {
             cv::Mat wframe;
             if (cams.ensureWrist() && readFreshFrame(cams.wcap, wframe, wrist_rotate, 2)) {
                 luma::perception::DetectionFrame wdf;
-                if (wrist_det.detect(wframe, wdf).ok()) {
+                wdf.image_width = wframe.cols;
+                wdf.image_height = wframe.rows;
+                bool ok = true;
+                if (wrist_detector_mode != "orange") {
+                    ok = wrist_det.detect(wframe, wdf).ok();
+                }
+                if (ok) {
+                    const auto raw_yolo = wdf.detections;
                     wdf.detections = filterGripperMask(wdf.detections, wdf.image_height,
                                                        gripper_mask);
-                    const auto offset = luma::perception::SceneBuilder::buildTargetOffset(
-                        wdf.detections, wdf.image_width, wdf.image_height, now_ms, wrist_seq++, 1,
-                        target_csv);
+                    auto offset = buildMultiLabelWristOffset(
+                        wdf.detections, wdf.image_width, wdf.image_height, now_ms, wrist_seq++,
+                        pick_cfg.target_labels);
+                    if (offset.valid == 0 &&
+                        (wrist_detector_mode == "orange" || wrist_detector_mode == "auto")) {
+                        const auto orange =
+                            detectOrangeBottleWrist(wframe, gripper_mask, raw_yolo);
+                        if (orange.has_value()) {
+                            wdf.detections.push_back(*orange);
+                            offset = buildMultiLabelWristOffset(
+                                {*orange}, wdf.image_width, wdf.image_height, now_ms, wrist_seq - 1,
+                                {"bottle"});
+                        }
+                    }
+                    if (offset.valid != 0) {
+                        std::cout << "[IBVS] dx=" << std::fixed << std::setprecision(3)
+                                  << offset.dx_norm << " dy=" << offset.dy_norm
+                                  << " target=(" << pick_cfg.align_target_dx_norm << ","
+                                  << pick_cfg.align_target_dy_norm << ") conf="
+                                  << std::setprecision(2) << offset.confidence << "\n";
+                    }
+                    cv::Mat vis = wframe.clone();
+                    drawDetectionsOverlay(vis, wdf, nullptr, nullptr,
+                                          std::string("PICK ") + skill.stateName());
+                    cv::imwrite("/tmp/pick_exec_wrist.jpg", vis);
                     if (mjpeg != nullptr) {
-                        cv::Mat vis = wframe.clone();
-                        drawDetectionsOverlay(vis, wdf, nullptr, nullptr,
-                                              std::string("PICK ") + skill.stateName());
                         mjpeg->updateFrame(vis);
                     }
                     if (!dispatchOutput(skill.onWristTargetOffset(offset))) {

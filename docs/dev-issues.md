@@ -26,6 +26,7 @@
 | `ISS-013` | 2026-12-01 | `hal/skills` | 🟢 已根治 | 长跑多轮后 TTS 静默与伴读态暖光反光误判离席关灯 | `AlsaAudioDevice` 关键 6 寄存器强校验 + `AsyncTtsSpeaker` 重试 + 书本优先双阈值滞回 |
 | `ISS-014` | 2026-12-05 | `perception/execution/mech` | 🟡 已规避 | 桌面抓取真机三联坑：① 同 USB 2.0 控制器双 UVC 触发 `-ENOSPC (-28)`；② 斜拍 2D 单应性取 BBox 中心引发 25~45mm 高度视差；③ 抬臂指令出现 `ID2` 少抬 `25°~35°`（`ΔZ=-84~150mm`，待核实为前端负载力矩下垂或舵机发热） | `DualCameraMux` 分时复用 + `--anchor bottom` 瓶底锚点 + `luma_pick_demo` 到位闭环下垂熔断 |
 | `ISS-015` | 2026-12-07 | `algo/safety/mech` | 🟡 已规避 | 伴读高频伺服（12.5Hz）叠加 `X=340mm` 大悬臂烤热肩部 `ID2` 触发热保护断力跌落，暴露开环围栏与物理无刹车失效边界 | `luma_brain_demo` 改「到位锁死 + 人手暂停 + `R≤250mm` 低力矩区 + 腕部 `Pitch` 远距投光」 |
+| `ISS-016` | 2026-12-08 | `perception/hal/tools` | 🟢 已根治 | 橙色喷雾瓶端到端抓取三联实测坑：① 全局俯拍被 COCO 检成 `cup`/`bottle` 且腕眼近距顶拍失检；② 腕眼左侧桌外暖色木地板触发 HSV 误吸；③ 全局 UVC（`1.4.2`）与 NexArm CH340（`1.4.1`, `1Mbps`）同 Hub 并发致 `0x08` 静默丢包 | `luma_pick_demo` 增 `--wrist-detector auto`（HSV 橙瓶 + 人手/木地板边缘抑制）、发指令前释放全局 UVC + 闭环读回一次重试，跑通 13 态全闭环 `tidied=1` |
 
 ---
 
@@ -138,3 +139,13 @@
   - **1) 到位即锁死（Settle & Lock）+ 人手避让门禁**：居中稳定 `450ms` 或单次对齐达硬上限 `3.5s` 立即锁定进入静默伴读（零电机指令、零微抖）；腕部相机检出近景 `person`（人手）立即硬暂停一切伺服动作；仅在无手遮挡且书本明显位移（`>28%`）并稳定静止 `2.0s` 后，才以极慢速（`800ms`）重定位一次并再次锁死；
   - **2) 低力矩舒适区 + 腕部俯仰远距投光**：将伴读与巡检包络收紧至低力矩区（`X ≤ 240mm, R ≤ 250mm, Z ∈ [230, 290]mm`），显著降低肩部 `ID2` 重力力矩；当书本偏远触及前伸上限时，不再拉长大臂，改由轻负载腕部俯仰舵机 `ID4` 将灯头 `Pitch` 从 `-45°` 平滑前扬至 `-20°` 延伸照明覆盖距离；
   - **3) 硬件边界沉淀**：纯软件围栏无法替无刹车舵机兜底热泄力；长期悬停人手上方需物理层轻量化/自锁或重力平衡结构配合，后续再按需补充闭环下垂看门狗（`getCurrentState()` `Z` 偏差预警软着陆）。
+
+### `ISS-016`｜桌面抓取端到端真机三联坑：顶拍域盲区、桌外木地板 HSV 干扰与同 USB Hub 串口丢包（🟢 已根治）
+- **现象与实测根因**：
+  1. **COCO 顶拍域盲区**：全局 1080P UVC（`/dev/video83`）将桌面橙色喷雾瓶交替检为 `cup`（0.33~0.58）与 `bottle`（0.16~0.35）；而腕部相机（`/dev/video81`）在 `Z=205mm, Pitch=-65°~-75°` 顶拍距离下，通用 `yolov8.rknn` 将瓶顶误判为 `toilet` 或返回 `0` 检出，且原 `SceneBuilder::buildTargetOffset` 仅支持单标签字符串，无法匹配 `bottle,cup` 多标签列表；
+  2. **桌外木地板暖色干扰**：腕眼俯拍左侧露出的桌下暖色木地板落入橙色 HSV 区间（`H∈[6,24]`），若仅按最大面积取连通域会把 IBVS 目标拉偏至左边缘；
+  3. **同 USB 2.0 Hub 并发致 NexArm `0x08` 静默丢包**：`/dev/ttyUSB0`（NexArm `1Mbps`, `fc880000.usb-1.4.1`）与 `/dev/video83`（`1.4.2`）挂在同一 USB Hub；`kScanningGlobal` 刚打开 `/dev/video83` 后直接发 `kApproachingCoarse` 运动帧时，偶发出现机械臂原地不动（被闭环读回看门狗拦截 `|dZ|=74mm, |dPitch|=32.6°`），而关闭 `/dev/video83` 或重发一次立即 100% 到位。
+- **工程根治与全闭环实测（[luma_pick_demo.cpp](../tools/luma_pick_demo.cpp)）**：
+  - **1) 多标签匹配 + 腕眼混合检测（`--wrist-detector auto`）**：修复腕眼多标签匹配，新增 `detectOrangeBottleWrist()`（`H∈[6,24], S∈[52,195], V≥138` 过滤暗木地板、剔除左边界细长条与 YOLO `person` 人手框、按 `area/(1+3*dist)` 中心加权），并开放 `--align-dx/--align-dy/--max-objects`；
+  - **2) USB 互斥防争用 + 运动闭环一次重试**：`execute` 模式每次发 `moveToPose()` 前先释放 `gcap` 腾出 Hub 带宽，读回若检测到 `|dZ|>50mm` 或 `|dPitch|>22°` 自动重发一次（仍超 `85mm/28°` 再触发熔断）；
+  - **3) 13 态全自主实抓验收（2026-12-08）**：重标定 `desk_homography.cfg`（`rms=0.00mm`, `projective`，实测 `(335.7, 10.0mm)` 误差 `<1mm`），执行 `luma_pick_demo --mode execute --execute` 一气呵成跑通 **`kScanningGlobal → kApproachingCoarse → kAligningWrist（2 步 IBVS 闭环收敛 `Y: 18.6→14.9→11.5`, `dx: 0.106→0.062`, 3 帧稳定锁死）→ kPreGraspOffset → kDescending (Z=138mm) → kClosingClaw (实测咬合 Claw=-9.0°) → kLifting (Z=203mm) → kMovingToDrop (272,5) → kPlacing → kReleasingClaw → kRetracting → kReturningHome`**，最终 `tidied=1, retries=0, skipped=0`，全局/腕眼双抓拍实证喷雾瓶平稳落位直立；WSL（Release/ASan）与 RK3588 原生 `22/22` 单测全绿。
