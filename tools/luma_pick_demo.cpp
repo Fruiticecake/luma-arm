@@ -353,6 +353,89 @@ std::optional<luma::perception::Detection> detectOrangeBottleWrist(
     return det;
 }
 
+std::optional<luma::perception::Detection> detectOrangeBottleGlobal(
+    const cv::Mat& bgr,
+    const luma::algo::HomographyMapper& homography,
+    const std::vector<luma::perception::Detection>& yolo_dets,
+    bool use_bottom_anchor) {
+    if (bgr.empty() || bgr.cols <= 0 || bgr.rows <= 0 || !homography.isValid()) {
+        return std::nullopt;
+    }
+    cv::Mat hsv;
+    cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
+    cv::Mat mask;
+    // Calibrated on /dev/video83 for the orange spray bottle body against white desk.
+    cv::inRange(hsv, cv::Scalar(7, 45, 130), cv::Scalar(23, 195, 255), mask);
+
+    // Mask out YOLO-detected persons so hands/arms on the desk cannot trigger false bottles.
+    for (const auto& d : yolo_dets) {
+        if (d.label == "person" && d.confidence >= 0.25f) {
+            const int x1 = std::max(0, std::min(bgr.cols, static_cast<int>(d.x1)));
+            const int y1 = std::max(0, std::min(bgr.rows, static_cast<int>(d.y1)));
+            const int x2 = std::max(x1, std::min(bgr.cols, static_cast<int>(d.x2)));
+            const int y2 = std::max(y1, std::min(bgr.rows, static_cast<int>(d.y2)));
+            if (x2 > x1 && y2 > y1) {
+                mask(cv::Rect(x1, y1, x2 - x1, y2 - y1)).setTo(0);
+            }
+        }
+    }
+
+    const cv::Mat k_open = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5));
+    const cv::Mat k_close = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(11, 11));
+    cv::morphologyEx(mask, mask, cv::MORPH_OPEN, k_open);
+    cv::morphologyEx(mask, mask, cv::MORPH_CLOSE, k_close);
+
+    cv::Mat labels;
+    cv::Mat stats;
+    cv::Mat centroids;
+    const int n_comp = cv::connectedComponentsWithStats(mask, labels, stats, centroids, 8, CV_32S);
+    const float inv_w = 1.0f / static_cast<float>(bgr.cols);
+    const float inv_h = 1.0f / static_cast<float>(bgr.rows);
+
+    int best_idx = -1;
+    int best_area = 0;
+    for (int i = 1; i < n_comp; ++i) {
+        const int area = stats.at<int>(i, cv::CC_STAT_AREA);
+        const int bx = stats.at<int>(i, cv::CC_STAT_LEFT);
+        const int by = stats.at<int>(i, cv::CC_STAT_TOP);
+        const int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
+        const int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+        if (area < 500 || bw < 20 || bh < 20 || bw > 260 || bh > 260) {
+            continue;
+        }
+        const float u = (static_cast<float>(bx) + 0.5f * static_cast<float>(bw)) * inv_w;
+        const float ay = use_bottom_anchor
+                             ? (static_cast<float>(by) + 0.92f * static_cast<float>(bh))
+                             : (static_cast<float>(by) + 0.5f * static_cast<float>(bh));
+        const float v = ay * inv_h;
+        const auto xy = homography.mapNormalizedToDesk(u, v);
+        if (!xy.has_value()) {
+            continue;
+        }
+        // Only accept orange blobs physically inside the arm's reachable white desk workspace.
+        if (xy->x < 120.0f || xy->x > 365.0f || xy->y < -140.0f || xy->y > 140.0f) {
+            continue;
+        }
+        if (area > best_area) {
+            best_area = area;
+            best_idx = i;
+        }
+    }
+    if (best_idx < 0) {
+        return std::nullopt;
+    }
+
+    luma::perception::Detection det{};
+    det.class_id = 39;
+    det.label = "bottle";
+    det.confidence = 0.80f;
+    det.x1 = static_cast<float>(stats.at<int>(best_idx, cv::CC_STAT_LEFT));
+    det.y1 = static_cast<float>(stats.at<int>(best_idx, cv::CC_STAT_TOP));
+    det.x2 = det.x1 + static_cast<float>(stats.at<int>(best_idx, cv::CC_STAT_WIDTH));
+    det.y2 = det.y1 + static_cast<float>(stats.at<int>(best_idx, cv::CC_STAT_HEIGHT));
+    return det;
+}
+
 luma::core::BookOffsetMsg buildMultiLabelWristOffset(
     const std::vector<luma::perception::Detection>& dets,
     int img_w,
@@ -965,6 +1048,32 @@ int main(int argc, char** argv) {
                 if (readFreshFrame(cams.gcap, gframe, global_rotate, 2)) {
                     luma::perception::DetectionFrame gdf;
                     if (global_det.detect(gframe, gdf).ok()) {
+                        if (wrist_detector_mode == "auto" || wrist_detector_mode == "orange") {
+                            bool has_reachable_target = false;
+                            for (const auto& d : gdf.detections) {
+                                if (!labelMatchesList(d.label, pick_cfg.target_labels)) {
+                                    continue;
+                                }
+                                const float u = 0.5f * (d.x1 + d.x2) / static_cast<float>(gdf.image_width);
+                                const float ay = use_bottom_anchor
+                                                     ? (d.y1 + 0.92f * (d.y2 - d.y1))
+                                                     : (0.5f * (d.y1 + d.y2));
+                                const auto xy = homography.mapNormalizedToDesk(
+                                    u, ay / static_cast<float>(gdf.image_height));
+                                if (xy.has_value() && xy->x >= 120.0f && xy->x <= 365.0f &&
+                                    xy->y >= -140.0f && xy->y <= 140.0f) {
+                                    has_reachable_target = true;
+                                    break;
+                                }
+                            }
+                            if (!has_reachable_target) {
+                                const auto orange_g = detectOrangeBottleGlobal(
+                                    gframe, homography, gdf.detections, use_bottom_anchor);
+                                if (orange_g.has_value()) {
+                                    gdf.detections.push_back(*orange_g);
+                                }
+                            }
+                        }
                         std::cout << "[GLOBAL #" << f << "] npu=" << std::fixed
                                   << std::setprecision(1) << gdf.timing.npu_ms
                                   << "ms dets=" << gdf.detections.size() << "\n";
@@ -1191,6 +1300,33 @@ int main(int argc, char** argv) {
             if (cams.ensureGlobal() && readFreshFrame(cams.gcap, gframe, global_rotate, 2)) {
                 luma::perception::DetectionFrame gdf;
                 if (global_det.detect(gframe, gdf).ok()) {
+                    if (wrist_detector_mode == "auto" || wrist_detector_mode == "orange") {
+                        bool has_reachable_target = false;
+                        for (const auto& d : gdf.detections) {
+                            if (d.confidence < conf_thresh ||
+                                !labelMatchesList(d.label, pick_cfg.target_labels)) {
+                                continue;
+                            }
+                            const float u =
+                                0.5f * (d.x1 + d.x2) / static_cast<float>(gdf.image_width);
+                            const float ay = use_bottom_anchor ? (d.y1 + 0.92f * (d.y2 - d.y1))
+                                                               : (0.5f * (d.y1 + d.y2));
+                            const auto xy = homography.mapNormalizedToDesk(
+                                u, ay / static_cast<float>(gdf.image_height));
+                            if (xy.has_value() && xy->x >= 120.0f && xy->x <= 365.0f &&
+                                xy->y >= -140.0f && xy->y <= 140.0f) {
+                                has_reachable_target = true;
+                                break;
+                            }
+                        }
+                        if (!has_reachable_target) {
+                            const auto orange_g = detectOrangeBottleGlobal(
+                                gframe, homography, gdf.detections, use_bottom_anchor);
+                            if (orange_g.has_value()) {
+                                gdf.detections.push_back(*orange_g);
+                            }
+                        }
+                    }
                     if (mjpeg != nullptr) {
                         cv::Mat vis = gframe.clone();
                         drawDetectionsOverlay(vis, gdf, &homography, &pick_cfg.drop_slots,
