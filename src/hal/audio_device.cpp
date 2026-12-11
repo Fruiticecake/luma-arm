@@ -15,6 +15,8 @@ core::Status MockAudioDevice::open(const AudioConfig& cfg) {
     cfg_ = cfg;
     open_ = true;
     drop_epoch_active_ = false;
+    active_mic_source_.store(static_cast<uint8_t>(cfg.capture_mic_source),
+                             std::memory_order_release);
     open_count_.fetch_add(1, std::memory_order_relaxed);
     return core::Status::Ok();
 }
@@ -190,6 +192,24 @@ void MockAudioDevice::clearRecordedPlayback() {
     std::lock_guard<std::mutex> lock(mu_);
     playback_buf_.clear();
     written_frames_.store(0, std::memory_order_relaxed);
+}
+
+void MockAudioDevice::setDiagnosticsCounters(uint64_t i2c_fix,
+                                             uint64_t i2c_retry,
+                                             uint64_t dead_adc) noexcept {
+    i2c_fix_count_.store(i2c_fix, std::memory_order_release);
+    i2c_retry_count_.store(i2c_retry, std::memory_order_release);
+    dead_adc_recovery_count_.store(dead_adc, std::memory_order_release);
+}
+
+AudioDiagnostics MockAudioDevice::diagnostics() const noexcept {
+    AudioDiagnostics diag{};
+    diag.i2c_fix_count = i2c_fix_count_.load(std::memory_order_acquire);
+    diag.i2c_retry_count = i2c_retry_count_.load(std::memory_order_acquire);
+    diag.dead_adc_recovery_count = dead_adc_recovery_count_.load(std::memory_order_acquire);
+    diag.active_mic_source =
+        static_cast<CaptureMicSource>(active_mic_source_.load(std::memory_order_acquire));
+    return diag;
 }
 
 }  // namespace luma::hal

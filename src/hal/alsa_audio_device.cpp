@@ -31,13 +31,16 @@ bool readEs8388Reg(int fd, uint8_t reg, uint8_t& out_val) noexcept {
 }
 
 bool writeEs8388RegVerified(int fd, uint8_t reg, uint8_t val, int max_attempts,
-                            int& out_last_err) noexcept {
+                            int& out_last_err, uint64_t* out_retries = nullptr) noexcept {
     // Fast path: if register already holds the target value, avoid unnecessary write traffic.
     uint8_t existing = 0;
     if (readEs8388Reg(fd, reg, existing) && existing == val) {
         return true;
     }
     for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        if (attempt > 0 && out_retries != nullptr) {
+            ++(*out_retries);
+        }
         const uint8_t payload[2] = {reg, val};
         const ssize_t n = ::write(fd, payload, sizeof(payload));
         if (n == 2) {
@@ -118,7 +121,8 @@ bool openEs8388I2c(const std::string& dev, uint8_t addr, int max_attempts, int& 
 
 // Fast hot-path lock: only verify/write DAC format (0x17=0x18) and DAC power (0x04=0x3c)
 // without touching ALSA snd_ctl or capture registers (< 2ms when clean, prevents underrun loops).
-bool applyFastPlaybackLock(const std::string& i2c_dev, uint8_t i2c_addr) noexcept {
+bool applyFastPlaybackLock(const std::string& i2c_dev, uint8_t i2c_addr,
+                           uint64_t* out_retries = nullptr) noexcept {
     std::lock_guard<std::mutex> i2c_lock(g_es8388_i2c_mu);
     I2cBusLock cross_proc_lock("/tmp/luma_i2c7.lock", 150);
     int fd = -1;
@@ -127,10 +131,10 @@ bool applyFastPlaybackLock(const std::string& i2c_dev, uint8_t i2c_addr) noexcep
         return false;
     }
     bool ok = true;
-    ok = ok && writeEs8388RegVerified(fd, 0x08, 0x00, 8, last_err);
-    ok = ok && writeEs8388RegVerified(fd, 0x17, 0x18, 8, last_err);
-    ok = ok && writeEs8388RegVerified(fd, 0x19, 0x02, 8, last_err);
-    ok = ok && writeEs8388RegVerified(fd, 0x04, 0x3c, 8, last_err);
+    ok = ok && writeEs8388RegVerified(fd, 0x08, 0x00, 8, last_err, out_retries);
+    ok = ok && writeEs8388RegVerified(fd, 0x17, 0x18, 8, last_err, out_retries);
+    ok = ok && writeEs8388RegVerified(fd, 0x19, 0x02, 8, last_err, out_retries);
+    ok = ok && writeEs8388RegVerified(fd, 0x04, 0x3c, 8, last_err, out_retries);
     ::close(fd);
     return ok;
 }
@@ -170,9 +174,17 @@ core::Status AlsaAudioDevice::applyEs8388I2cFix() noexcept {
                         // Disable ES8388 3D phase-shift filter (enum item 0 = 'No 3D  ').
                         setMixerEnum(ctl, "3D Mode", 0);
                     }
-                    setMixerBool(ctl, "Main Mic Switch", 1);
-                    setMixerBool(ctl, "Capture Mute", 0);
-                    setMixerInt(ctl, "Left Channel Capture Volume", 6);
+                    if (cfg_.capture_mic_source == CaptureMicSource::kHeadsetMicRight) {
+                        setMixerBool(ctl, "Main Mic Switch", 0);
+                        setMixerBool(ctl, "Headset Mic Switch", 1);
+                        setMixerBool(ctl, "Capture Mute", 0);
+                        setMixerInt(ctl, "Right Channel Capture Volume", 6);
+                    } else {
+                        setMixerBool(ctl, "Headset Mic Switch", 0);
+                        setMixerBool(ctl, "Main Mic Switch", 1);
+                        setMixerBool(ctl, "Capture Mute", 0);
+                        setMixerInt(ctl, "Left Channel Capture Volume", 6);
+                    }
                     snd_ctl_close(ctl);
                 }
             }
@@ -215,47 +227,52 @@ core::Status AlsaAudioDevice::applyEs8388I2cFix() noexcept {
     }
 
     bool ok = true;
+    uint64_t retries = 0;
     // Always enforce I2S Slave Mode (0x08=0x00) so ES8388 never fights RK3588 I2S0 clocks.
-    ok = ok && writeEs8388RegVerified(fd, 0x08, 0x00, 25, last_err);
+    ok = ok && writeEs8388RegVerified(fd, 0x08, 0x00, 25, last_err, &retries);
 
     if (cfg_.direction == AudioDirection::kPlayback) {
         // Playback critical registers (strictly verified with generous retries against shared
         // i2c-7 contention with IMX415 camera).
-        ok = ok && writeEs8388RegVerified(fd, 0x17, 0x18, 25, last_err);  // DAC 16-bit I2S
-        ok = ok && writeEs8388RegVerified(fd, 0x18, 0x02, 25, last_err);  // DAC 256fs
-        ok = ok && writeEs8388RegVerified(fd, 0x19, 0x02, 25, last_err);  // DAC unmuted
-        ok = ok && writeEs8388RegVerified(fd, 0x04, 0x3c, 25, last_err);  // DAC L/R + LOUT1/2 ON
-        ok = ok && writeEs8388RegVerified(fd, 0x02, 0x00, 25, last_err);  // State machine ON
+        ok = ok && writeEs8388RegVerified(fd, 0x17, 0x18, 25, last_err, &retries);  // DAC 16-bit I2S
+        ok = ok && writeEs8388RegVerified(fd, 0x18, 0x02, 25, last_err, &retries);  // DAC 256fs
+        ok = ok && writeEs8388RegVerified(fd, 0x19, 0x02, 25, last_err, &retries);  // DAC unmuted
+        ok = ok && writeEs8388RegVerified(fd, 0x04, 0x3c, 25, last_err, &retries);  // DAC L/R + LOUT1/2 ON
+        ok = ok && writeEs8388RegVerified(fd, 0x02, 0x00, 25, last_err, &retries);  // State machine ON
 
         // Best-effort heal of shared capture regs so playback open() never fails due to a
         // transient i2c-7 NACK on non-playback ADC registers while capture watchdog heals itself.
         int cap_err = 0;
-        (void)writeEs8388RegVerified(fd, 0x03, 0x00, 8, cap_err);  // ADC + MICBIAS ON
-        (void)writeEs8388RegVerified(fd, 0x09, 0x66, 8, cap_err);  // Mic PGA +18dB
-        (void)writeEs8388RegVerified(fd, 0x0a, 0xf8, 8, cap_err);  // Diff input mux
-        (void)writeEs8388RegVerified(fd, 0x0b, 0x82, 8, cap_err);  // Diff Line 2
-        (void)writeEs8388RegVerified(fd, 0x0c, 0x0c, 8, cap_err);  // ADC 16-bit I2S
-        (void)writeEs8388RegVerified(fd, 0x0d, 0x02, 8, cap_err);  // ADC 256fs
-        (void)writeEs8388RegVerified(fd, 0x10, 0x00, 8, cap_err);  // LADC 0dB
-        (void)writeEs8388RegVerified(fd, 0x11, 0x00, 8, cap_err);  // RADC 0dB
-        (void)writeEs8388RegVerified(fd, 0x16, 0x00, 8, cap_err);  // Noise gate OFF
+        (void)writeEs8388RegVerified(fd, 0x03, 0x00, 8, cap_err, &retries);  // ADC + MICBIAS ON
+        (void)writeEs8388RegVerified(fd, 0x09, 0x66, 8, cap_err, &retries);  // Mic PGA +18dB
+        (void)writeEs8388RegVerified(fd, 0x0a, 0xf8, 8, cap_err, &retries);  // Diff input mux
+        (void)writeEs8388RegVerified(fd, 0x0b, 0x82, 8, cap_err, &retries);  // Diff Line 2
+        (void)writeEs8388RegVerified(fd, 0x0c, 0x0c, 8, cap_err, &retries);  // ADC 16-bit I2S
+        (void)writeEs8388RegVerified(fd, 0x0d, 0x02, 8, cap_err, &retries);  // ADC 256fs
+        (void)writeEs8388RegVerified(fd, 0x10, 0x00, 8, cap_err, &retries);  // LADC 0dB
+        (void)writeEs8388RegVerified(fd, 0x11, 0x00, 8, cap_err, &retries);  // RADC 0dB
+        (void)writeEs8388RegVerified(fd, 0x16, 0x00, 8, cap_err, &retries);  // Noise gate OFF
     } else {
         // Capture path self-heal: cycle 0x02 (0x55 -> 0x00) to lock ADC state machine onto
         // I2S0 clocks, power up ADC + MICBIAS (0x03=0x00), and lock 16-bit I2S (0x0c=0x0c).
-        ok = ok && writeEs8388RegVerified(fd, 0x02, 0x55, 15, last_err);
-        ok = ok && writeEs8388RegVerified(fd, 0x03, 0x00, 15, last_err);
-        ok = ok && writeEs8388RegVerified(fd, 0x09, 0x66, 15, last_err);
-        ok = ok && writeEs8388RegVerified(fd, 0x0a, 0xf8, 15, last_err);
-        ok = ok && writeEs8388RegVerified(fd, 0x0b, 0x82, 15, last_err);
-        ok = ok && writeEs8388RegVerified(fd, 0x0c, 0x0c, 15, last_err);
-        ok = ok && writeEs8388RegVerified(fd, 0x0d, 0x02, 15, last_err);
-        ok = ok && writeEs8388RegVerified(fd, 0x0f, 0x20, 15, last_err);
-        ok = ok && writeEs8388RegVerified(fd, 0x10, 0x00, 15, last_err);
-        ok = ok && writeEs8388RegVerified(fd, 0x11, 0x00, 15, last_err);
-        ok = ok && writeEs8388RegVerified(fd, 0x12, 0x00, 15, last_err);
-        ok = ok && writeEs8388RegVerified(fd, 0x16, 0x00, 15, last_err);
+        ok = ok && writeEs8388RegVerified(fd, 0x02, 0x55, 15, last_err, &retries);
+        ok = ok && writeEs8388RegVerified(fd, 0x03, 0x00, 15, last_err, &retries);
+        ok = ok && writeEs8388RegVerified(fd, 0x09, 0x66, 15, last_err, &retries);
+        ok = ok && writeEs8388RegVerified(fd, 0x0a, 0xf8, 15, last_err, &retries);
+        ok = ok && writeEs8388RegVerified(fd, 0x0b, 0x82, 15, last_err, &retries);
+        ok = ok && writeEs8388RegVerified(fd, 0x0c, 0x0c, 15, last_err, &retries);
+        ok = ok && writeEs8388RegVerified(fd, 0x0d, 0x02, 15, last_err, &retries);
+        ok = ok && writeEs8388RegVerified(fd, 0x0f, 0x20, 15, last_err, &retries);
+        ok = ok && writeEs8388RegVerified(fd, 0x10, 0x00, 15, last_err, &retries);
+        ok = ok && writeEs8388RegVerified(fd, 0x11, 0x00, 15, last_err, &retries);
+        ok = ok && writeEs8388RegVerified(fd, 0x12, 0x00, 15, last_err, &retries);
+        ok = ok && writeEs8388RegVerified(fd, 0x16, 0x00, 15, last_err, &retries);
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        ok = ok && writeEs8388RegVerified(fd, 0x02, 0x00, 15, last_err);
+        ok = ok && writeEs8388RegVerified(fd, 0x02, 0x00, 15, last_err, &retries);
+    }
+
+    if (retries > 0) {
+        i2c_retry_count_.fetch_add(retries, std::memory_order_release);
     }
 
     ::close(fd);
@@ -338,6 +355,8 @@ core::Status AlsaAudioDevice::open(const AudioConfig& cfg) {
     cfg_.period_frames = static_cast<uint32_t>(period);
     cfg_.buffer_frames = static_cast<uint32_t>(buffer);
     impl_ = impl;
+    active_mic_source_.store(static_cast<uint8_t>(cfg_.capture_mic_source),
+                             std::memory_order_release);
     open_.store(true, std::memory_order_release);
 
     // 紧接 snd_pcm_prepare() 之后补写 ES8388 0x17=0x18，消除内核驱动 0x1c 导致的倍频失真噪音。
@@ -436,10 +455,12 @@ core::Status AlsaAudioDevice::readFrames(int16_t* pcm_out,
     // (160ms) triggers an automatic ES8388 capture register self-heal (rate-limited to 1s).
     if (cfg_.enable_es8388_i2c_fix && cfg_.direction == AudioDirection::kCapture && out_frames > 0) {
         const std::size_t ch = std::max<std::size_t>(1, cfg_.channels);
+        const std::size_t active_ch =
+            static_cast<std::size_t>(captureChannelIndex(cfg_.capture_mic_source)) % ch;
         int16_t min_s = 32767;
         int16_t max_s = -32768;
         for (std::size_t i = 0; i < out_frames; ++i) {
-            const int16_t s = pcm_out[i * ch];
+            const int16_t s = pcm_out[i * ch + active_ch];
             if (s < min_s) min_s = s;
             if (s > max_s) max_s = s;
         }
@@ -451,6 +472,7 @@ core::Status AlsaAudioDevice::readFrames(int16_t* pcm_out,
                 (now_ms - impl_->last_zero_heal_ms) >= 1000) {
                 impl_->consecutive_zero_chunks = 0;
                 impl_->last_zero_heal_ms = now_ms;
+                dead_adc_recovery_count_.fetch_add(1, std::memory_order_release);
                 (void)applyEs8388I2cFix();
             }
         } else {
@@ -502,8 +524,13 @@ core::Status AlsaAudioDevice::writeFrames(const int16_t* pcm_in,
                 ++impl_->playback_lock_passes;
                 if (cfg_.enable_es8388_i2c_fix && cfg_.bits_per_sample == 16 &&
                     !cfg_.es8388_i2c_dev.empty()) {
-                    if (applyFastPlaybackLock(cfg_.es8388_i2c_dev, cfg_.es8388_i2c_addr)) {
+                    uint64_t fast_retries = 0;
+                    if (applyFastPlaybackLock(cfg_.es8388_i2c_dev, cfg_.es8388_i2c_addr,
+                                              &fast_retries)) {
                         i2c_fix_count_.fetch_add(1, std::memory_order_release);
+                    }
+                    if (fast_retries > 0) {
+                        i2c_retry_count_.fetch_add(fast_retries, std::memory_order_release);
                     }
                 }
             }
@@ -538,8 +565,13 @@ core::Status AlsaAudioDevice::writeFrames(const int16_t* pcm_in,
                 impl_->playback_lock_passes = 0;
                 if (cfg_.enable_es8388_i2c_fix && cfg_.bits_per_sample == 16 &&
                     !cfg_.es8388_i2c_dev.empty()) {
-                    if (applyFastPlaybackLock(cfg_.es8388_i2c_dev, cfg_.es8388_i2c_addr)) {
+                    uint64_t fast_retries = 0;
+                    if (applyFastPlaybackLock(cfg_.es8388_i2c_dev, cfg_.es8388_i2c_addr,
+                                              &fast_retries)) {
                         i2c_fix_count_.fetch_add(1, std::memory_order_release);
+                    }
+                    if (fast_retries > 0) {
+                        i2c_retry_count_.fetch_add(fast_retries, std::memory_order_release);
                     }
                 }
             }
@@ -584,6 +616,16 @@ core::Status AlsaAudioDevice::drop() {
                                    std::string("snd_pcm_drop failed: ") + snd_strerror(err));
     }
     return core::Status::Ok();
+}
+
+AudioDiagnostics AlsaAudioDevice::diagnostics() const noexcept {
+    AudioDiagnostics diag{};
+    diag.i2c_fix_count = i2c_fix_count_.load(std::memory_order_acquire);
+    diag.i2c_retry_count = i2c_retry_count_.load(std::memory_order_acquire);
+    diag.dead_adc_recovery_count = dead_adc_recovery_count_.load(std::memory_order_acquire);
+    diag.active_mic_source =
+        static_cast<CaptureMicSource>(active_mic_source_.load(std::memory_order_acquire));
+    return diag;
 }
 
 }  // namespace luma::hal

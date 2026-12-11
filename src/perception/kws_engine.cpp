@@ -198,6 +198,10 @@ AudioFrontEnd::AudioFrontEnd(std::shared_ptr<hal::IAudioDevice> audio_dev,
     if (cfg_.kws_sample_rate_hz == 0) {
         cfg_.kws_sample_rate_hz = 16000;
     }
+    if (cfg_.capture_channel_index == 0 &&
+        cfg_.audio_cfg.capture_mic_source == hal::CaptureMicSource::kHeadsetMicRight) {
+        cfg_.capture_channel_index = hal::captureChannelIndex(cfg_.audio_cfg.capture_mic_source);
+    }
 }
 
 AudioFrontEnd::~AudioFrontEnd() {
@@ -215,6 +219,17 @@ core::Status AudioFrontEnd::setMuteGate(MuteGateFn gate_fn) {
     }
     std::lock_guard<std::mutex> lock(cb_mu_);
     mute_gate_ = std::move(gate_fn);
+    return core::Status::Ok();
+}
+
+core::Status AudioFrontEnd::setCaptureMicSource(hal::CaptureMicSource source) {
+    if (running_.load(std::memory_order_acquire)) {
+        return core::Status::Error(core::ErrorCode::kBusy,
+                                   "cannot change capture mic source while AudioFrontEnd is running");
+    }
+    std::lock_guard<std::mutex> lock(cb_mu_);
+    cfg_.audio_cfg.capture_mic_source = source;
+    cfg_.capture_channel_index = hal::captureChannelIndex(source);
     return core::Status::Ok();
 }
 
@@ -274,9 +289,27 @@ void AudioFrontEnd::stop() noexcept {
     muted_by_gate_.store(false, std::memory_order_release);
 }
 
+hal::AudioDiagnostics AudioFrontEnd::deviceDiagnostics() const noexcept {
+    if (audio_dev_ == nullptr) {
+        return hal::AudioDiagnostics{};
+    }
+    return audio_dev_->diagnostics();
+}
+
 AudioFrontEndStats AudioFrontEnd::stats() const {
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    return stats_;
+    AudioFrontEndStats copy{};
+    {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        copy = stats_;
+    }
+    if (audio_dev_ != nullptr) {
+        const hal::AudioDiagnostics diag = audio_dev_->diagnostics();
+        copy.hal_i2c_fix_count = diag.i2c_fix_count;
+        copy.hal_i2c_retry_count = diag.i2c_retry_count;
+        copy.hal_dead_adc_recoveries = diag.dead_adc_recovery_count;
+        copy.active_mic_source = diag.active_mic_source;
+    }
+    return copy;
 }
 
 void AudioFrontEnd::resetPeakRms() noexcept {
