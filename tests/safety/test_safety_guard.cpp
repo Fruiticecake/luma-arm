@@ -92,4 +92,82 @@ LUMA_TEST(S04_SingleServoId1PulseRedlineAndBounds) {
     LUMA_EXPECT_EQ(guard.validateSingleServo(1, 2048, 100).code, ErrorCode::kSafetyViolation);
 }
 
+LUMA_TEST(S05_RadialReachEnvelopeAndCustomTorqueCap) {
+    SafetyGuard default_guard;
+
+    // 默认最大悬臂半径 420mm：正前 (400, 0) -> R=400mm 合法，
+    // 但斜角大悬臂 (350, 350) -> R≈495mm 虽然在矩形盒内，必须拦截防 ID2 过热！
+    ArmPose front{};
+    front.x_mm = 400.0f;
+    front.y_mm = 0.0f;
+    front.z_mm = 200.0f;
+    LUMA_EXPECT_TRUE(default_guard.validatePose(front, 1000).ok());
+
+    ArmPose diagonal = front;
+    diagonal.x_mm = 350.0f;
+    diagonal.y_mm = 350.0f;
+    LUMA_EXPECT_EQ(default_guard.validatePose(diagonal, 1000).code, ErrorCode::kSafetyViolation);
+
+    // 伴读低力矩模式（ISS-015）：收紧至 R <= 250mm
+    SafetyLimits low_torque{};
+    low_torque.max_reach_radius_mm = 250.0f;
+    SafetyGuard reading_guard(low_torque);
+
+    ArmPose within_250{};
+    within_250.x_mm = 200.0f;
+    within_250.y_mm = 150.0f;  // R = 250.0mm
+    within_250.z_mm = 220.0f;
+    LUMA_EXPECT_TRUE(reading_guard.validatePose(within_250, 800).ok());
+
+    ArmPose over_250 = within_250;
+    over_250.x_mm = 240.0f;
+    over_250.y_mm = 100.0f;    // R = 260.0mm > 250mm
+    LUMA_EXPECT_EQ(reading_guard.validatePose(over_250, 800).code, ErrorCode::kSafetyViolation);
+}
+
+LUMA_TEST(S06_PoseReadbackDroopProtection) {
+    SafetyGuard guard;
+
+    ArmPose cmd{};
+    cmd.x_mm = 220.0f;
+    cmd.y_mm = 0.0f;
+    cmd.z_mm = 215.0f;
+
+    // 正常小幅偏差（30mm <= 35mm）与轻微上冲（actual > cmd）均放行
+    ArmPose ok_actual = cmd;
+    ok_actual.z_mm = 185.0f;
+    LUMA_EXPECT_TRUE(guard.validatePoseReadback(cmd, ok_actual).ok());
+
+    ArmPose overshoot = cmd;
+    overshoot.z_mm = 230.0f;
+    LUMA_EXPECT_TRUE(guard.validatePoseReadback(cmd, overshoot).ok());
+
+    // ISS-014 典型肩部舵机欠抬（ΔZ = -84mm）必须触发安全熔断
+    ArmPose drooped = cmd;
+    drooped.z_mm = 131.0f;
+    LUMA_EXPECT_EQ(guard.validatePoseReadback(cmd, drooped).code, ErrorCode::kSafetyViolation);
+
+    // 非有限读回拦截
+    ArmPose nan_actual = cmd;
+    nan_actual.z_mm = std::numeric_limits<float>::quiet_NaN();
+    LUMA_EXPECT_EQ(guard.validatePoseReadback(cmd, nan_actual).code, ErrorCode::kSafetyViolation);
+}
+
+LUMA_TEST(S07_DisableOptionalRadialAndDroopLimits) {
+    SafetyLimits relaxed{};
+    relaxed.max_reach_radius_mm = 0.0f;
+    relaxed.max_z_droop_mm = 0.0f;
+    SafetyGuard guard(relaxed);
+
+    ArmPose diagonal{};
+    diagonal.x_mm = 350.0f;
+    diagonal.y_mm = 350.0f;
+    diagonal.z_mm = 200.0f;
+    LUMA_EXPECT_TRUE(guard.validatePose(diagonal, 1000).ok());
+
+    ArmPose drooped = diagonal;
+    drooped.z_mm = 80.0f;
+    LUMA_EXPECT_TRUE(guard.validatePoseReadback(diagonal, drooped).ok());
+}
+
 LUMA_TEST_MAIN()

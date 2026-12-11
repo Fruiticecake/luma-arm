@@ -35,6 +35,13 @@ struct SafetyLimits {
 
     // 限速底线：单次运动时长不得低于 200ms，防止非法短时间高速猛甩
     uint16_t min_duration_ms = 200;
+
+    // 悬臂力矩保护（ISS-014 / ISS-015）：
+    // - max_reach_radius_mm：水平悬臂半径上限 sqrt(X^2 + Y^2)，默认 420mm（<= 0 表示关闭）；
+    //   伴读低力矩场景可收紧至 250mm 防止肩部舵机 ID2 过热断力。
+    // - max_z_droop_mm：到位读回允许的最大 Z 轴下垂偏差 (commanded.z - actual.z)，默认 35mm（<= 0 表示关闭）。
+    float max_reach_radius_mm = 420.0f;
+    float max_z_droop_mm = 35.0f;
 };
 
 // ============================================================================
@@ -54,6 +61,11 @@ public:
     // 返回：合法返回 Status::Ok()；违规返回 ErrorCode::kSafetyViolation 并附明具体超限原因。
     core::Status validatePose(const core::ArmPose& pose, uint16_t duration_ms) const;
 
+    // 作用：校验闭环到位读回是否存在异常 Z 轴下垂（ISS-014 肩部舵机欠抬/断力保护）。
+    // 返回：正常返回 Status::Ok()；读回非有限值或 (commanded.z - actual.z) > max_z_droop_mm 返 kSafetyViolation。
+    core::Status validatePoseReadback(const core::ArmPose& commanded,
+                                      const core::ArmPose& actual) const;
+
     // 作用：校验单舵机目标脉冲是否安全（重点拦截 ID1 超出 [id1_pulse_min, id1_pulse_max]）。
     // 返回：servo_id 不在 [1,6] 返 kInvalidArg；越界返 kSafetyViolation；合法返 kOk。
     core::Status validateSingleServo(uint8_t servo_id, int16_t pulse, uint16_t duration_ms) const;
@@ -61,6 +73,9 @@ public:
     // 作用：根据 (X, Y) 坐标计算底座 ID1 偏航角（单位：度）。
     // 实机标定方向：Y < 0 为正向 (+deg)，公式 atan2(-y_mm, x_mm) * 180 / pi。
     static float computeBaseYawDeg(float x_mm, float y_mm) noexcept;
+
+    // 作用：计算水平悬臂半径 sqrt(X^2 + Y^2)（单位：mm）。
+    static float computeHorizontalRadiusMm(float x_mm, float y_mm) noexcept;
 
 private:
     SafetyLimits limits_;
