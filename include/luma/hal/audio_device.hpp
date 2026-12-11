@@ -17,9 +17,26 @@ enum class AudioDirection : uint8_t {
     kPlayback = 1,
 };
 
+enum class CaptureMicSource : uint8_t {
+    kMainMicLeft = 0,      // ES8388 onboard main mic wired to Left channel (ch 0)
+    kHeadsetMicRight = 1,  // 3.5mm TRRS headset mic wired to Right channel (ch 1)
+};
+
+constexpr uint16_t captureChannelIndex(CaptureMicSource source) noexcept {
+    return source == CaptureMicSource::kHeadsetMicRight ? uint16_t{1} : uint16_t{0};
+}
+
+struct AudioDiagnostics {
+    uint64_t i2c_fix_count = 0;
+    uint64_t i2c_retry_count = 0;
+    uint64_t dead_adc_recovery_count = 0;
+    CaptureMicSource active_mic_source = CaptureMicSource::kMainMicLeft;
+};
+
 struct AudioConfig {
     std::string device_name = "hw:CARD=rockchipes8388,DEV=0";
     AudioDirection direction = AudioDirection::kPlayback;
+    CaptureMicSource capture_mic_source = CaptureMicSource::kMainMicLeft;
     uint32_t sample_rate_hz = 48000;
     uint16_t channels = 2;
     uint16_t bits_per_sample = 16;
@@ -63,6 +80,8 @@ public:
     }
 
     virtual const AudioConfig& config() const noexcept = 0;
+
+    virtual AudioDiagnostics diagnostics() const noexcept { return AudioDiagnostics{}; }
 };
 
 /**
@@ -91,9 +110,11 @@ public:
     core::Status drop() override;
 
     const AudioConfig& config() const noexcept override { return cfg_; }
+    AudioDiagnostics diagnostics() const noexcept override;
 
     void setSimulatedChunkDelayMs(uint32_t delay_ms) noexcept;
     void setCaptureData(std::vector<int16_t> interleaved_pcm);
+    void setDiagnosticsCounters(uint64_t i2c_fix, uint64_t i2c_retry, uint64_t dead_adc) noexcept;
     std::vector<int16_t> writtenSamples() const;
     uint64_t writtenFramesTotal() const noexcept;
     uint64_t openCount() const noexcept;
@@ -118,6 +139,11 @@ private:
     std::atomic<uint64_t> close_count_{0};
     std::atomic<uint64_t> drain_count_{0};
     std::atomic<uint64_t> drop_count_{0};
+    std::atomic<uint64_t> i2c_fix_count_{0};
+    std::atomic<uint64_t> i2c_retry_count_{0};
+    std::atomic<uint64_t> dead_adc_recovery_count_{0};
+    std::atomic<uint8_t> active_mic_source_{
+        static_cast<uint8_t>(CaptureMicSource::kMainMicLeft)};
 };
 
 #ifdef LUMA_HAS_ALSA
@@ -150,6 +176,7 @@ public:
     core::Status drop() override;
 
     const AudioConfig& config() const noexcept override { return cfg_; }
+    AudioDiagnostics diagnostics() const noexcept override;
 
     uint64_t i2cFixCount() const noexcept {
         return i2c_fix_count_.load(std::memory_order_acquire);
@@ -163,6 +190,10 @@ private:
     AudioConfig cfg_{};
     std::atomic<bool> open_{false};
     std::atomic<uint64_t> i2c_fix_count_{0};
+    std::atomic<uint64_t> i2c_retry_count_{0};
+    std::atomic<uint64_t> dead_adc_recovery_count_{0};
+    std::atomic<uint8_t> active_mic_source_{
+        static_cast<uint8_t>(CaptureMicSource::kMainMicLeft)};
 };
 #endif
 

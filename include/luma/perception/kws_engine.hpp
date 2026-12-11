@@ -112,6 +112,10 @@ struct AudioFrontEndStats {
     uint64_t kws_triggers = 0;
     uint64_t kws_cooldown_suppressed = 0;
     uint64_t xrun_recoveries = 0;
+    uint64_t hal_i2c_fix_count = 0;
+    uint64_t hal_i2c_retry_count = 0;
+    uint64_t hal_dead_adc_recoveries = 0;
+    hal::CaptureMicSource active_mic_source = hal::CaptureMicSource::kMainMicLeft;
     float last_rms_dbfs = -96.0f;
     float peak_rms_dbfs = -96.0f;
 };
@@ -138,12 +142,16 @@ public:
     // Must be called before start(); returns Error if already running.
     core::Status setMuteGate(MuteGateFn gate_fn);
 
+    // Must be called before start(); switches ES8388 onboard (Left) vs headset (Right) capture routing.
+    core::Status setCaptureMicSource(hal::CaptureMicSource source);
+
     core::Status start(AudioEventCallback event_cb);
     void stop() noexcept;
 
     bool isRunning() const noexcept { return running_.load(std::memory_order_acquire); }
     bool isHealthy() const noexcept { return healthy_.load(std::memory_order_acquire); }
     bool isMutedByGate() const noexcept { return muted_by_gate_.load(std::memory_order_acquire); }
+    hal::AudioDiagnostics deviceDiagnostics() const noexcept;
     AudioFrontEndStats stats() const;
     void resetPeakRms() noexcept;
 

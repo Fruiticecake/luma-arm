@@ -126,6 +126,8 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         cfg_ = cfg;
         open_ = true;
+        active_mic_source_.store(static_cast<uint8_t>(cfg.capture_mic_source),
+                                 std::memory_order_release);
         return Status::Ok();
     }
 
@@ -181,12 +183,33 @@ public:
     Status drop() override { return Status::Ok(); }
     const luma::hal::AudioConfig& config() const noexcept override { return cfg_; }
 
+    luma::hal::AudioDiagnostics diagnostics() const noexcept override {
+        luma::hal::AudioDiagnostics diag{};
+        diag.i2c_fix_count = i2c_fix_count_.load(std::memory_order_acquire);
+        diag.i2c_retry_count = i2c_retry_count_.load(std::memory_order_acquire);
+        diag.dead_adc_recovery_count = dead_adc_recovery_count_.load(std::memory_order_acquire);
+        diag.active_mic_source = static_cast<luma::hal::CaptureMicSource>(
+            active_mic_source_.load(std::memory_order_acquire));
+        return diag;
+    }
+
+    void setSimulatedDiagnostics(uint64_t fix_cnt, uint64_t retry_cnt, uint64_t dead_adc_cnt) {
+        i2c_fix_count_.store(fix_cnt, std::memory_order_release);
+        i2c_retry_count_.store(retry_cnt, std::memory_order_release);
+        dead_adc_recovery_count_.store(dead_adc_cnt, std::memory_order_release);
+    }
+
 private:
     mutable std::mutex mu_;
     luma::hal::AudioConfig cfg_{};
     bool open_ = false;
     int pending_errors_ = 0;
     std::atomic<uint32_t> delay_ms_{2};
+    std::atomic<uint64_t> i2c_fix_count_{0};
+    std::atomic<uint64_t> i2c_retry_count_{0};
+    std::atomic<uint64_t> dead_adc_recovery_count_{0};
+    std::atomic<uint8_t> active_mic_source_{
+        static_cast<uint8_t>(luma::hal::CaptureMicSource::kMainMicLeft)};
     std::deque<std::vector<int16_t>> chunks_;
 };
 
@@ -423,6 +446,116 @@ LUMA_TEST(K05_XrunRecoveryAndConcurrentTSanStress) {
 
     frontend.stop();
     LUMA_EXPECT_FALSE(frontend.isRunning());
+}
+
+LUMA_TEST(K06_CaptureMicSourceRoutingSelectsLeftVsRightChannel) {
+    auto cap_dev = std::make_shared<StreamingFaultAudioDevice>();
+    cap_dev->setChunkDelayMs(2);
+    auto kws = std::make_shared<StubKwsEngine>();
+
+    luma::perception::AudioFrontEndConfig fe_cfg{};
+    fe_cfg.startup_discard_ms = 0;
+    fe_cfg.trigger_cooldown_ms = 50;
+    fe_cfg.enable_half_duplex_gate = false;
+
+    luma::perception::AudioFrontEnd frontend(cap_dev, kws, fe_cfg);
+    LUMA_EXPECT_EQ(luma::hal::captureChannelIndex(luma::hal::CaptureMicSource::kMainMicLeft),
+                   uint16_t{0});
+    LUMA_EXPECT_EQ(luma::hal::captureChannelIndex(luma::hal::CaptureMicSource::kHeadsetMicRight),
+                   uint16_t{1});
+
+    // 1. Default kMainMicLeft: Right-only tone must NOT trigger; Left-only tone MUST trigger.
+    std::mutex ev_mu;
+    std::vector<luma::perception::AudioEvent> events;
+    kws->triggerOnNextNonSilentChunk("你好露玛", 0.08f);
+    LUMA_EXPECT_TRUE(frontend.start([&](const luma::perception::AudioEvent& ev) {
+        std::lock_guard<std::mutex> lock(ev_mu);
+        events.push_back(ev);
+    }).ok());
+
+    // Cannot switch mic routing while capture thread is running.
+    LUMA_EXPECT_EQ(
+        frontend.setCaptureMicSource(luma::hal::CaptureMicSource::kHeadsetMicRight).code,
+        ErrorCode::kBusy);
+
+    const uint64_t chunks_before_right = frontend.stats().kws_chunks_fed;
+    cap_dev->queueCaptureChunk(makeStereoToneFrames(960, 0, 18000));
+    LUMA_EXPECT_TRUE(waitUntil([&]() {
+        return frontend.stats().kws_chunks_fed >= chunks_before_right + 2;
+    }));
+    {
+        std::lock_guard<std::mutex> lock(ev_mu);
+        LUMA_EXPECT_EQ(events.size(), std::size_t{0});
+    }
+
+    cap_dev->queueCaptureChunk(makeStereoToneFrames(960, 18000, 0));
+    LUMA_EXPECT_TRUE(waitUntil([&]() {
+        std::lock_guard<std::mutex> lock(ev_mu);
+        return events.size() == 1;
+    }));
+    LUMA_EXPECT_EQ(frontend.stats().active_mic_source,
+                   luma::hal::CaptureMicSource::kMainMicLeft);
+    frontend.stop();
+
+    // 2. Switch to kHeadsetMicRight: Left-only tone must NOT trigger; Right-only tone MUST trigger.
+    LUMA_EXPECT_TRUE(
+        frontend.setCaptureMicSource(luma::hal::CaptureMicSource::kHeadsetMicRight).ok());
+    {
+        std::lock_guard<std::mutex> lock(ev_mu);
+        events.clear();
+    }
+    kws->triggerOnNextNonSilentChunk("你好露玛", 0.08f);
+    LUMA_EXPECT_TRUE(frontend.start([&](const luma::perception::AudioEvent& ev) {
+        std::lock_guard<std::mutex> lock(ev_mu);
+        events.push_back(ev);
+    }).ok());
+
+    const uint64_t chunks_before_left = frontend.stats().kws_chunks_fed;
+    cap_dev->queueCaptureChunk(makeStereoToneFrames(960, 18000, 0));
+    LUMA_EXPECT_TRUE(waitUntil([&]() {
+        return frontend.stats().kws_chunks_fed >= chunks_before_left + 2;
+    }));
+    {
+        std::lock_guard<std::mutex> lock(ev_mu);
+        LUMA_EXPECT_EQ(events.size(), std::size_t{0});
+    }
+
+    cap_dev->queueCaptureChunk(makeStereoToneFrames(960, 0, 18000));
+    LUMA_EXPECT_TRUE(waitUntil([&]() {
+        std::lock_guard<std::mutex> lock(ev_mu);
+        return events.size() == 1;
+    }));
+    LUMA_EXPECT_EQ(frontend.stats().active_mic_source,
+                   luma::hal::CaptureMicSource::kHeadsetMicRight);
+    frontend.stop();
+}
+
+LUMA_TEST(K07_AudioDiagnosticsCountersPropagateFromHalToFrontEnd) {
+    auto cap_dev = std::make_shared<luma::hal::MockAudioDevice>(0);
+    cap_dev->setDiagnosticsCounters(4, 17, 2);
+
+    luma::hal::AudioConfig open_cfg{};
+    open_cfg.direction = luma::hal::AudioDirection::kCapture;
+    open_cfg.capture_mic_source = luma::hal::CaptureMicSource::kHeadsetMicRight;
+    LUMA_EXPECT_TRUE(cap_dev->open(open_cfg).ok());
+
+    const auto hal_diag = cap_dev->diagnostics();
+    LUMA_EXPECT_EQ(hal_diag.i2c_fix_count, uint64_t{4});
+    LUMA_EXPECT_EQ(hal_diag.i2c_retry_count, uint64_t{17});
+    LUMA_EXPECT_EQ(hal_diag.dead_adc_recovery_count, uint64_t{2});
+    LUMA_EXPECT_EQ(hal_diag.active_mic_source, luma::hal::CaptureMicSource::kHeadsetMicRight);
+
+    auto kws = std::make_shared<StubKwsEngine>();
+    luma::perception::AudioFrontEndConfig fe_cfg{};
+    fe_cfg.audio_cfg.capture_mic_source = luma::hal::CaptureMicSource::kHeadsetMicRight;
+    luma::perception::AudioFrontEnd frontend(cap_dev, kws, fe_cfg);
+
+    const auto fe_stats = frontend.stats();
+    LUMA_EXPECT_EQ(fe_stats.hal_i2c_fix_count, uint64_t{4});
+    LUMA_EXPECT_EQ(fe_stats.hal_i2c_retry_count, uint64_t{17});
+    LUMA_EXPECT_EQ(fe_stats.hal_dead_adc_recoveries, uint64_t{2});
+    LUMA_EXPECT_EQ(fe_stats.active_mic_source, luma::hal::CaptureMicSource::kHeadsetMicRight);
+    LUMA_EXPECT_EQ(frontend.deviceDiagnostics().i2c_retry_count, uint64_t{17});
 }
 
 LUMA_TEST_MAIN()
