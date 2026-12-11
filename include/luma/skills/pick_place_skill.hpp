@@ -132,6 +132,8 @@ struct PickPlaceConfig {
     uint32_t default_cmd_ttl_ms = 2500;
 
     bool speak_feedback = true;
+    // 若为 true，全局扫描发现收纳槽排斥半径内已有物体时自动标为已占用，避免叠放碰撞
+    bool detect_preoccupied_drop_slots = false;
 };
 
 struct PickPlaceStats {
@@ -140,6 +142,7 @@ struct PickPlaceStats {
     uint32_t pick_retries = 0;
     uint32_t targets_skipped = 0;
     uint32_t safety_rejects = 0;
+    uint32_t preoccupied_slots_detected = 0;
 };
 
 class PickPlaceSkill final : public ISkill {
@@ -169,6 +172,7 @@ public:
     const algo::HomographyMapper& homography() const noexcept { return homography_; }
     const PickPlaceStats& stats() const noexcept { return stats_; }
     const core::ArmPose& currentPose() const noexcept { return current_pose_; }
+    std::size_t occupiedSlotCount() const noexcept;
 
     void setHomography(algo::HomographyMapper homography) { homography_ = std::move(homography); }
     void setCurrentPose(const core::ArmPose& pose) noexcept { current_pose_ = pose; }
@@ -203,6 +207,8 @@ private:
     bool isLabelAllowed(const std::string& label) const noexcept;
     bool isInsideAnyDropZone(float x_mm, float y_mm) const noexcept;
     bool isTargetSkipped(float x_mm, float y_mm) const noexcept;
+    bool allSlotsOccupied() const noexcept;
+    void markPreoccupiedSlotIfInside(float x_mm, float y_mm) noexcept;
     std::optional<std::size_t> selectFreeDropSlot(const std::string& label) const noexcept;
 
     void enterScanningGlobal(core::SteadyMs now_ms, SkillStepOutput& out);

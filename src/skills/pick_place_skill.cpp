@@ -124,6 +124,41 @@ bool PickPlaceSkill::isTargetSkipped(float x_mm, float y_mm) const noexcept {
     return false;
 }
 
+std::size_t PickPlaceSkill::occupiedSlotCount() const noexcept {
+    std::size_t count = 0;
+    for (bool occ : slot_occupied_) {
+        if (occ) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool PickPlaceSkill::allSlotsOccupied() const noexcept {
+    if (slot_occupied_.empty()) {
+        return true;
+    }
+    for (bool occ : slot_occupied_) {
+        if (!occ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void PickPlaceSkill::markPreoccupiedSlotIfInside(float x_mm, float y_mm) noexcept {
+    for (std::size_t i = 0; i < cfg_.drop_slots.size() && i < slot_occupied_.size(); ++i) {
+        const auto& slot = cfg_.drop_slots[i];
+        if (std::hypot(x_mm - slot.x_mm, y_mm - slot.y_mm) <= slot.exclusion_radius_mm) {
+            if (!slot_occupied_[i]) {
+                slot_occupied_[i] = true;
+                ++stats_.preoccupied_slots_detected;
+            }
+            return;
+        }
+    }
+}
+
 std::optional<std::size_t> PickPlaceSkill::selectFreeDropSlot(
     const std::string& label) const noexcept {
     // 1. 优先匹配显式绑定该类别的空闲槽位
@@ -406,8 +441,26 @@ SkillStepOutput PickPlaceSkill::onGlobalDetections(const std::vector<GlobalTarge
         return out;
     }
 
+    // 先识别并标记收纳槽内已存在的预占物品，避免后续新物体与已归位物体叠放碰撞
+    if (cfg_.detect_preoccupied_drop_slots) {
+        for (const auto& det : dets) {
+            if (!std::isfinite(det.u_norm) || !std::isfinite(det.v_norm) ||
+                !std::isfinite(det.confidence)) {
+                continue;
+            }
+            if (det.confidence < cfg_.global_min_confidence || !isLabelAllowed(det.label)) {
+                continue;
+            }
+            const auto desk_pt = homography_.mapNormalizedToDesk(det.u_norm, det.v_norm);
+            if (desk_pt.has_value()) {
+                markPreoccupiedSlotIfInside(desk_pt->x, desk_pt->y);
+            }
+        }
+    }
+
     // 已经达到最大整理数或收纳槽全满
-    if (static_cast<int>(stats_.objects_tidied) >= cfg_.max_objects_per_session) {
+    if (static_cast<int>(stats_.objects_tidied) >= cfg_.max_objects_per_session ||
+        allSlotsOccupied()) {
         enterReturningHome(now_ms, "桌面物品整理完成", out);
         return out;
     }
