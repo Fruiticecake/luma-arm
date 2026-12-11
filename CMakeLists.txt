@@ -14,6 +14,7 @@ option(LUMA_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 option(LUMA_ENABLE_RKNPU "Build RK3588 RKNPU C++ vision detector" OFF)
 option(LUMA_ENABLE_ALSA "Build Linux ALSA audio backend and TTS probe" OFF)
 option(LUMA_ENABLE_SHERPA_ONNX "Enable offline sherpa-onnx C API TTS/KWS" OFF)
+option(LUMA_ENABLE_ZENOH "Enable optional Zenoh C++17 cross-machine transport bridge" OFF)
 set(LUMA_RKNN_INCLUDE_DIR "" CACHE PATH "Directory containing rknn_api.h")
 set(LUMA_SHERPA_ONNX_DIR "" CACHE PATH "Root directory of sherpa-onnx shared install (include/ and lib/)")
 
@@ -67,6 +68,11 @@ if(LUMA_ENABLE_SHERPA_ONNX)
     )
     get_filename_component(SHERPA_ONNX_LIB_DIR "${SHERPA_ONNX_C_API_LIB}" DIRECTORY)
     set(CMAKE_BUILD_RPATH "${SHERPA_ONNX_LIB_DIR}")
+endif()
+
+if(LUMA_ENABLE_ZENOH)
+    find_package(zenohc REQUIRED)
+    find_package(zenohcxx REQUIRED)
 endif()
 
 # 严格无环 DAG：core -> safety / hal / algo / perception -> execution / cognition -> skills
