@@ -15,7 +15,11 @@ float SafetyGuard::computeBaseYawDeg(float x_mm, float y_mm) noexcept {
     return std::atan2(-y_mm, x_mm) * kRadToDeg;
 }
 
-// 作用：绝对笛卡尔位姿安全安检门（防 NaN/Inf、防猛甩、防越界砸桌、防底座撞墙）
+float SafetyGuard::computeHorizontalRadiusMm(float x_mm, float y_mm) noexcept {
+    return std::hypot(x_mm, y_mm);
+}
+
+// 作用：绝对笛卡尔位姿安全安检门（防 NaN/Inf、防猛甩、防越界砸桌、防底座撞墙、防大悬臂过载）
 core::Status SafetyGuard::validatePose(const core::ArmPose& pose, uint16_t duration_ms) const {
     if (!std::isfinite(pose.x_mm) || !std::isfinite(pose.y_mm) || !std::isfinite(pose.z_mm) ||
         !std::isfinite(pose.pitch_deg) || !std::isfinite(pose.roll_deg) ||
@@ -36,6 +40,30 @@ core::Status SafetyGuard::validatePose(const core::ArmPose& pose, uint16_t durat
     const float yaw_deg = computeBaseYawDeg(pose.x_mm, pose.y_mm);
     if (yaw_deg < limits_.id1_min_deg || yaw_deg > limits_.id1_max_deg) {
         return core::Status::Error(core::ErrorCode::kSafetyViolation, "Yaw out of bounds");
+    }
+    if (std::isfinite(limits_.max_reach_radius_mm) && limits_.max_reach_radius_mm > 0.0f) {
+        const float reach_mm = computeHorizontalRadiusMm(pose.x_mm, pose.y_mm);
+        if (reach_mm > limits_.max_reach_radius_mm) {
+            return core::Status::Error(core::ErrorCode::kSafetyViolation,
+                                       "Horizontal reach radius exceeds torque envelope");
+        }
+    }
+    return core::Status::Ok();
+}
+
+// 作用：闭环到位读回下垂校验（检测肩部舵机 ID2 发热欠抬或力矩跌落）
+core::Status SafetyGuard::validatePoseReadback(const core::ArmPose& commanded,
+                                               const core::ArmPose& actual) const {
+    if (!std::isfinite(commanded.z_mm) || !std::isfinite(actual.z_mm)) {
+        return core::Status::Error(core::ErrorCode::kSafetyViolation,
+                                   "NaN/Inf detected in pose readback");
+    }
+    if (std::isfinite(limits_.max_z_droop_mm) && limits_.max_z_droop_mm > 0.0f) {
+        const float droop_mm = commanded.z_mm - actual.z_mm;
+        if (droop_mm > limits_.max_z_droop_mm) {
+            return core::Status::Error(core::ErrorCode::kSafetyViolation,
+                                       "Z-axis droop exceeds safety threshold");
+        }
     }
     return core::Status::Ok();
 }
