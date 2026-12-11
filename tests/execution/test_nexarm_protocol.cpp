@@ -137,4 +137,104 @@ LUMA_TEST(P03_DriverSingleExitBlocksUnsafePoseZeroBytesSent) {
     LUMA_EXPECT_EQ(mock.tx_log.size(), std::size_t{20});
 }
 
+namespace {
+
+std::vector<uint8_t> makeGetCurCoordsReplyFrame(int16_t x_mm,
+                                                int16_t y_mm,
+                                                int16_t z_mm,
+                                                int16_t pitch_x10 = -450,
+                                                int16_t roll_deg = 0,
+                                                int16_t claw_deg = -50) {
+    auto pushI16 = [](std::vector<uint8_t>& out, int16_t v) {
+        const auto u = static_cast<uint16_t>(v);
+        out.push_back(static_cast<uint8_t>(u & 0xFFU));
+        out.push_back(static_cast<uint8_t>((u >> 8U) & 0xFFU));
+    };
+    std::vector<uint8_t> payload;
+    payload.reserve(24);
+    pushI16(payload, x_mm);
+    pushI16(payload, y_mm);
+    pushI16(payload, z_mm);
+    pushI16(payload, pitch_x10);
+    pushI16(payload, roll_deg);
+    pushI16(payload, claw_deg);
+    for (int i = 0; i < 6; ++i) {
+        pushI16(payload, 2048);
+    }
+    return encodeFrame(kAt32ReplyId, kCmdGetCurCoords, payload);
+}
+
+}  // namespace
+
+LUMA_TEST(P04_VerifyPoseReadbackDetectsId2DroopAndSupportsFoldback) {
+    MockTransport mock;
+    NexArmDriver driver(mock);
+    LUMA_EXPECT_TRUE(driver.connect().ok());
+
+    ArmPose commanded{};
+    commanded.x_mm = 260.0f;
+    commanded.y_mm = 0.0f;
+    commanded.z_mm = 215.0f;
+    commanded.pitch_deg = -45.0f;
+
+    // 1. 正常到位读回（Z=208mm, ΔZ=7mm <= 35mm）：通过且违规计数保持 0
+    mock.rx_queue = makeGetCurCoordsReplyFrame(258, 0, 208);
+    mock.rx_offset = 0;
+    ArmStateMsg state{};
+    LUMA_EXPECT_TRUE(driver.verifyPoseReadback(commanded, state, 200).ok());
+    LUMA_EXPECT_EQ(driver.droopViolationCount(), uint64_t{0});
+    LUMA_EXPECT_EQ(state.gripper_pose.z_mm, 208.0f);
+
+    // 2. 复现 ISS-014 肩部舵机 ID2 热衰减下垂（期望 Z=215mm，实测 Z=131mm，ΔZ=84mm > 35mm）
+    mock.rx_queue = makeGetCurCoordsReplyFrame(258, 0, 131);
+    mock.rx_offset = 0;
+    const auto st_droop = driver.verifyPoseReadback(commanded, state, 200);
+    LUMA_EXPECT_EQ(st_droop.code, ErrorCode::kSafetyViolation);
+    LUMA_EXPECT_EQ(driver.droopViolationCount(), uint64_t{1});
+    LUMA_EXPECT_EQ(state.gripper_pose.z_mm, 131.0f);
+
+    // 3. 折返保护拒绝二次悬臂位姿（R = hypot(260, 100) ≈ 278.6mm > 250mm），0 字节发送
+    mock.tx_log.clear();
+    ArmPose cantilevered{};
+    cantilevered.x_mm = 260.0f;
+    cantilevered.y_mm = 100.0f;
+    cantilevered.z_mm = 220.0f;
+    const auto st_bad_fold = driver.foldbackToSafePose(cantilevered, 1200);
+    LUMA_EXPECT_EQ(st_bad_fold.code, ErrorCode::kSafetyViolation);
+    LUMA_EXPECT_EQ(mock.tx_log.size(), std::size_t{0});
+
+    // 4. 折返至低力矩安全姿态（R = 180mm <= 250mm），正常下发 20B 坐标帧
+    ArmPose low_torque_pose{};
+    low_torque_pose.x_mm = 180.0f;
+    low_torque_pose.y_mm = 0.0f;
+    low_torque_pose.z_mm = 230.0f;
+    low_torque_pose.pitch_deg = -45.0f;
+    LUMA_EXPECT_TRUE(driver.foldbackToSafePose(low_torque_pose, 1200).ok());
+    LUMA_EXPECT_EQ(mock.tx_log.size(), std::size_t{20});
+}
+
+LUMA_TEST(P05_LowTorqueSafetyLimitsRejectCantileveredPoseZeroBytesSent) {
+    luma::safety::SafetyLimits limits{};
+    limits.max_reach_radius_mm = 250.0f;
+
+    MockTransport mock;
+    NexArmDriver driver(mock, luma::safety::SafetyGuard(limits));
+    LUMA_EXPECT_TRUE(driver.connect().ok());
+
+    ArmPose cantilevered{};
+    cantilevered.x_mm = 260.0f;
+    cantilevered.y_mm = 100.0f;
+    cantilevered.z_mm = 215.0f;
+    const auto st_reject = driver.moveToPose(cantilevered, 1000);
+    LUMA_EXPECT_EQ(st_reject.code, ErrorCode::kSafetyViolation);
+    LUMA_EXPECT_EQ(mock.tx_log.size(), std::size_t{0});
+
+    ArmPose compact{};
+    compact.x_mm = 180.0f;
+    compact.y_mm = 0.0f;
+    compact.z_mm = 215.0f;
+    LUMA_EXPECT_TRUE(driver.moveToPose(compact, 1000).ok());
+    LUMA_EXPECT_EQ(mock.tx_log.size(), std::size_t{20});
+}
+
 LUMA_TEST_MAIN()

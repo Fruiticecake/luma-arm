@@ -93,6 +93,19 @@ core::Status NexArmDriver::getCurrentState(core::ArmStateMsg& out, int timeout_m
     return proto::decodeArmState(reply.payload, out);
 }
 
+core::Status NexArmDriver::verifyPoseReadback(const core::ArmPose& commanded,
+                                              core::ArmStateMsg& out_state,
+                                              int timeout_ms) {
+    if (auto st = getCurrentState(out_state, timeout_ms); !st.ok()) {
+        return st;
+    }
+    if (auto st = guard_.validatePoseReadback(commanded, out_state.gripper_pose); !st.ok()) {
+        ++droop_violation_count_;
+        return st;
+    }
+    return core::Status::Ok();
+}
+
 core::Status NexArmDriver::moveToPose(const core::ArmPose& target, uint16_t duration_ms) {
     // 铁律：任何运动指令发出前必须强制通过 SafetyGuard 拦截（违规 0 字节发出）
     if (auto st = guard_.validatePose(target, duration_ms); !st.ok()) {
@@ -107,6 +120,21 @@ core::Status NexArmDriver::moveToPose(const core::ArmPose& target, uint16_t dura
         return core::Status::Error(core::ErrorCode::kProtocolError, "encodeFrame failed");
     }
     return transport_.writeAll(tx.data(), tx.size());
+}
+
+core::Status NexArmDriver::foldbackToSafePose(const core::ArmPose& safe_pose,
+                                              uint16_t duration_ms) {
+    if (auto st = guard_.validatePose(safe_pose, duration_ms); !st.ok()) {
+        return st;
+    }
+    const float radius_mm =
+        safety::SafetyGuard::computeHorizontalRadiusMm(safe_pose.x_mm, safe_pose.y_mm);
+    if (radius_mm > kLowTorqueFoldbackMaxRadiusMm) {
+        return core::Status::Error(
+            core::ErrorCode::kSafetyViolation,
+            "Foldback pose horizontal reach exceeds low-torque 250mm envelope");
+    }
+    return moveToPose(safe_pose, duration_ms);
 }
 
 core::Status NexArmDriver::moveSingleServo(uint8_t servo_id, int16_t pulse, uint16_t duration_ms) {
