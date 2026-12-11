@@ -341,4 +341,144 @@ LUMA_TEST(PP06_MountsCleanlyInSkillRegistryWithPriorityArbitration) {
     LUMA_EXPECT_TRUE(pick_raw->priority() > kPriorityPostReadingCuriosity);
 }
 
+LUMA_TEST(PP07_SequentialThreeObjectTidyDistinctSlotsAndExclusion) {
+    SafetyGuard guard;
+    PickPlaceConfig cfg;
+    cfg.align_stable_frames = 1;
+    cfg.max_objects_per_session = 3;
+    cfg.detect_preoccupied_drop_slots = true;
+    cfg.drop_slots = {
+        {"slot_0", "bottle", 190.0f, 130.0f, 110.0f, 55.0f},
+        {"slot_1", "", 255.0f, 130.0f, 110.0f, 55.0f},
+        {"slot_2", "", 320.0f, 130.0f, 110.0f, 55.0f},
+    };
+
+    PickPlaceSkill skill(guard, makeTestHomography(), cfg);
+    auto out = skill.startSession(1000);
+    out = skill.onCmdAck(makeCompletedAck(out, 1500));
+
+    // Three desk objects at increasing distance from base origin:
+    // - cup    at (u=0.60, v=0.35) -> X=220, Y=0   (closest -> picked 1st -> slot_1 wildcard)
+    // - bottle at (u=0.60, v=0.55) -> X=260, Y=0   (picked 2nd -> slot_0 preferred_label="bottle")
+    // - mouse  at (u=0.60, v=0.75) -> X=300, Y=0   (picked 3rd -> slot_2 wildcard)
+    std::vector<GlobalTargetDet> desk_objects = {
+        {"cup", 0.60f, 0.35f, 0.88f},
+        {"bottle", 0.60f, 0.55f, 0.91f},
+        {"mouse", 0.60f, 0.75f, 0.84f},
+    };
+    // Placed objects remain visible inside their drop zones on subsequent overhead scans.
+    std::vector<GlobalTargetDet> placed_in_slots;
+
+    auto runOnePickAndPlace = [&](SteadyMs& t_ms, float& out_drop_x) {
+        std::vector<GlobalTargetDet> visible = desk_objects;
+        visible.insert(visible.end(), placed_in_slots.begin(), placed_in_slots.end());
+
+        auto step = skill.onGlobalDetections(visible, t_ms);
+        LUMA_EXPECT_EQ(skill.pickState(), PickPlaceState::kApproachingCoarse);
+        const float picked_x = step.cmds[0].target_pose.x_mm;
+
+        step = skill.onCmdAck(makeCompletedAck(step, t_ms += 400));  // -> Aligning
+        BookOffsetMsg centered{};
+        centered.timestamp_ms = (t_ms += 100);
+        centered.valid = 1;
+        centered.confidence = 0.92f;
+        step = skill.onWristTargetOffset(centered);                  // -> PreGrasp
+        step = skill.onCmdAck(makeCompletedAck(step, t_ms += 300));  // -> Descend
+        step = skill.onCmdAck(makeCompletedAck(step, t_ms += 300));  // -> CloseClaw
+        step = skill.onCmdAck(makeCompletedAck(step, t_ms += 300));  // -> Lift
+        step = skill.onCmdAck(makeCompletedAck(step, t_ms += 300));  // -> MoveToDrop
+        LUMA_EXPECT_EQ(skill.pickState(), PickPlaceState::kMovingToDrop);
+        out_drop_x = step.cmds[0].target_pose.x_mm;
+        const float drop_y = step.cmds[0].target_pose.y_mm;
+
+        step = skill.onCmdAck(makeCompletedAck(step, t_ms += 300));  // -> Place
+        step = skill.onCmdAck(makeCompletedAck(step, t_ms += 300));  // -> Release
+        step = skill.onCmdAck(makeCompletedAck(step, t_ms += 300));  // -> Retract
+        step = skill.onCmdAck(makeCompletedAck(step, t_ms += 300));  // -> Scan or ReturnHome
+
+        // Move the picked object from desk_objects to placed_in_slots (using inverse linear map).
+        for (auto it = desk_objects.begin(); it != desk_objects.end(); ++it) {
+            const float expected_x = 150.0f + 200.0f * it->v_norm;
+            if (std::fabs(expected_x - picked_x) < 2.0f) {
+                const float slot_u = (150.0f - drop_y) / 250.0f;
+                const float slot_v = (out_drop_x - 150.0f) / 200.0f;
+                placed_in_slots.push_back(GlobalTargetDet{it->label, slot_u, slot_v, 0.95f});
+                desk_objects.erase(it);
+                break;
+            }
+        }
+        return step;
+    };
+
+    SteadyMs t = 1600;
+    float drop1_x = 0.0f;
+    float drop2_x = 0.0f;
+    float drop3_x = 0.0f;
+
+    out = runOnePickAndPlace(t, drop1_x);
+    LUMA_EXPECT_TRUE(std::fabs(drop1_x - 255.0f) < 0.5f);  // cup -> slot_1 (slot_0 reserved for bottle)
+    LUMA_EXPECT_EQ(skill.pickState(), PickPlaceState::kScanningGlobal);
+    out = skill.onCmdAck(makeCompletedAck(out, t += 400));
+
+    out = runOnePickAndPlace(t, drop2_x);
+    LUMA_EXPECT_TRUE(std::fabs(drop2_x - 190.0f) < 0.5f);  // bottle -> slot_0 (preferred_label)
+    LUMA_EXPECT_EQ(skill.pickState(), PickPlaceState::kScanningGlobal);
+    out = skill.onCmdAck(makeCompletedAck(out, t += 400));
+
+    out = runOnePickAndPlace(t, drop3_x);
+    LUMA_EXPECT_TRUE(std::fabs(drop3_x - 320.0f) < 0.5f);  // mouse -> slot_2
+    LUMA_EXPECT_EQ(skill.pickState(), PickPlaceState::kReturningHome);
+    LUMA_EXPECT_EQ(skill.stats().objects_tidied, uint32_t{3});
+    LUMA_EXPECT_EQ(skill.occupiedSlotCount(), std::size_t{3});
+
+    out = skill.onCmdAck(makeCompletedAck(out, t += 500));
+    LUMA_EXPECT_EQ(skill.pickState(), PickPlaceState::kIdle);
+    LUMA_EXPECT_EQ(out.domain_events.size(), std::size_t{1});
+    LUMA_EXPECT_EQ(out.domain_events[0].detail, std::string("tidied=3"));
+}
+
+LUMA_TEST(PP08_PreoccupiedSlotDetectionAvoidsCollisionAndReturnsHomeWhenFull) {
+    SafetyGuard guard;
+    PickPlaceConfig cfg;
+    cfg.align_stable_frames = 1;
+    cfg.detect_preoccupied_drop_slots = true;
+    cfg.drop_slots = {
+        {"slot_0", "", 190.0f, 130.0f, 110.0f, 55.0f},
+        {"slot_1", "", 260.0f, 130.0f, 110.0f, 55.0f},
+    };
+
+    PickPlaceSkill skill(guard, makeTestHomography(), cfg);
+    auto out = skill.startSession(1000);
+    out = skill.onCmdAck(makeCompletedAck(out, 1500));
+
+    // slot_0 (X=190, Y=130 -> u=0.08, v=0.20) already has a bottle sitting in it.
+    // New cup on desk (X=250, Y=0 -> u=0.60, v=0.50) MUST be routed to slot_1 (X=260), NOT slot_0!
+    out = skill.onGlobalDetections({
+        {"bottle", 0.08f, 0.20f, 0.95f},
+        {"cup", 0.60f, 0.50f, 0.85f},
+    }, 1600);
+    LUMA_EXPECT_EQ(skill.pickState(), PickPlaceState::kApproachingCoarse);
+    LUMA_EXPECT_EQ(skill.stats().preoccupied_slots_detected, uint32_t{1});
+
+    out = skill.onCmdAck(makeCompletedAck(out, 2000));
+    BookOffsetMsg centered{};
+    centered.timestamp_ms = 2100;
+    centered.valid = 1;
+    centered.confidence = 0.90f;
+    out = skill.onWristTargetOffset(centered);
+    out = skill.onCmdAck(makeCompletedAck(out, 2400));  // Descend
+    out = skill.onCmdAck(makeCompletedAck(out, 2700));  // CloseClaw
+    out = skill.onCmdAck(makeCompletedAck(out, 3000));  // Lift
+    out = skill.onCmdAck(makeCompletedAck(out, 3300));  // MoveToDrop -> MUST target slot_1 (X=260)!
+    LUMA_EXPECT_TRUE(std::fabs(out.cmds[0].target_pose.x_mm - 260.0f) < 0.5f);
+
+    out = skill.onCmdAck(makeCompletedAck(out, 3600));  // Place
+    out = skill.onCmdAck(makeCompletedAck(out, 3900));  // Release
+    out = skill.onCmdAck(makeCompletedAck(out, 4200));  // Retract
+    out = skill.onCmdAck(makeCompletedAck(out, 4500));  // Both slots full -> immediate kReturningHome!
+    LUMA_EXPECT_EQ(skill.pickState(), PickPlaceState::kReturningHome);
+    LUMA_EXPECT_EQ(skill.occupiedSlotCount(), std::size_t{2});
+    LUMA_EXPECT_EQ(skill.stats().objects_tidied, uint32_t{1});
+}
+
 LUMA_TEST_MAIN()
