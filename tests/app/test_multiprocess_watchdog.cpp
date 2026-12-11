@@ -69,6 +69,26 @@ bool fileContains(const std::string& path, const std::string& needle) {
     return content.find(needle) != std::string::npos;
 }
 
+uint64_t readProcVmRssKb(pid_t pid) {
+    if (pid <= 0) {
+        return 0;
+    }
+    std::ifstream ifs("/proc/" + std::to_string(pid) + "/status");
+    if (!ifs.is_open()) {
+        return 0;
+    }
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line.rfind("VmRSS:", 0) == 0) {
+            unsigned long long kb = 0;
+            if (std::sscanf(line.c_str(), "VmRSS:%llu", &kb) == 1) {
+                return static_cast<uint64_t>(kb);
+            }
+        }
+    }
+    return 0;
+}
+
 class ManagedChild {
 public:
     ManagedChild() = default;
@@ -505,6 +525,65 @@ LUMA_TEST(MP05_SigstopBraindDeadlockTripsHeartbeatWatchdog) {
     LUMA_EXPECT_TRUE(dt >= 200 && dt < 1500);
     std::cout << "  [METRIC] MP05 SIGSTOP luma-braind -> 300ms heartbeat watchdog trip=" << dt
               << "ms\n";
+}
+
+LUMA_TEST(MP06_ShortSoakMultiRestartRssAndRecovery) {
+    MpCluster cluster("mp06");
+    LUMA_EXPECT_TRUE(cluster.bootAll(400, 100));
+
+    const pid_t motion_pid_start = cluster.motiond.pid();
+    const uint64_t motion_rss_start_kb = readProcVmRssKb(motion_pid_start);
+    LUMA_EXPECT_TRUE(motion_rss_start_kb > uint64_t{0});
+
+    // Cycle 1: kill -9 visiond -> respawn -> verify braind reattaches & lamp stayed alive.
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        const pid_t prev_vpid = cluster.visiond.pid();
+        LUMA_EXPECT_TRUE(cluster.visiond.killSignal(SIGKILL));
+        LUMA_EXPECT_TRUE(cluster.visiond.waitReaped(2000));
+
+        LUMA_EXPECT_TRUE(waitUntil([&]() {
+            std::lock_guard<std::mutex> lock(cluster.obs_mu);
+            return cluster.last_arm.reserved[1] == 1 && cluster.last_arm.light_percent > 0;
+        }, 2000));
+
+        LUMA_EXPECT_TRUE(cluster.visiond.spawn(
+            LUMA_VISIOND_BIN,
+            {"--socket", cluster.sock, "--global-shm", cluster.gshm, "--wrist-shm", cluster.wshm,
+             "--fps", "20", "--hb-ms", "60", "--scenario", "reading", "--mock"}));
+        LUMA_EXPECT_TRUE(cluster.visiond.pid() != prev_vpid);
+
+        LUMA_EXPECT_TRUE(waitUntil([&]() {
+            std::lock_guard<std::mutex> lock(cluster.obs_mu);
+            return cluster.last_arm.reserved[1] == 0;
+        }, 3000));
+    }
+
+    // Cycle 2: kill -9 braind -> E-stop latch -> respawn -> explicit latch clear.
+    LUMA_EXPECT_TRUE(cluster.braind.killSignal(SIGKILL));
+    LUMA_EXPECT_TRUE(cluster.braind.waitReaped(2000));
+    LUMA_EXPECT_TRUE(waitUntil([&]() {
+        std::lock_guard<std::mutex> lock(cluster.obs_mu);
+        return cluster.last_arm.reserved[0] == 1 && cluster.last_arm.light_percent == 0;
+    }, 2000));
+
+    LUMA_EXPECT_TRUE(cluster.braind.spawn(
+        LUMA_BRAIND_BIN,
+        {"--socket", cluster.sock, "--global-shm", cluster.gshm, "--wrist-shm", cluster.wshm,
+         "--hb-ms", "60", "--tick-ms", "20", "--debounce-ms", "80", "--observe-ms", "80",
+         "--book-lost-ms", "15000", "--lux", "10", "--mock"},
+        cluster.brain_log));
+    LUMA_EXPECT_TRUE(waitUntil([&]() {
+        std::lock_guard<std::mutex> lock(cluster.obs_mu);
+        return cluster.last_arm.reserved[0] == 0;
+    }, 3000));
+
+    // luma-motiond must survive uninterrupted with bounded VmRSS growth across restarts.
+    LUMA_EXPECT_EQ(cluster.motiond.pid(), motion_pid_start);
+    const uint64_t motion_rss_end_kb = readProcVmRssKb(motion_pid_start);
+    LUMA_EXPECT_TRUE(motion_rss_end_kb > uint64_t{0});
+    LUMA_EXPECT_TRUE(motion_rss_end_kb <= motion_rss_start_kb + uint64_t{65536});
+    std::cout << "  [METRIC] MP06 luma-motiond VmRSS start=" << motion_rss_start_kb
+              << "KB end=" << motion_rss_end_kb << "KB\n";
 }
 
 LUMA_TEST_MAIN()
