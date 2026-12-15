@@ -1,11 +1,16 @@
 #include "luma/app/daemon_nodes.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <thread>
+
+#include "luma/algo/doa_yaw_mapper.hpp"
+#include "luma/safety/safety_guard.hpp"
 
 namespace {
 
@@ -13,6 +18,20 @@ volatile std::sig_atomic_t g_stop = 0;
 
 void onSignal(int) {
     g_stop = 1;
+}
+
+std::string resolveAutoDoaConfigPath() {
+    const char* candidates[] = {
+        "config/doa_calibration.cfg",
+        "/root/luma-arm/config/doa_calibration.cfg",
+    };
+    for (const char* p : candidates) {
+        std::error_code ec;
+        if (std::filesystem::exists(p, ec) && std::filesystem::is_regular_file(p, ec)) {
+            return p;
+        }
+    }
+    return {};
 }
 
 }  // namespace
@@ -23,6 +42,14 @@ int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
 
     luma::app::AudioDaemonConfig cfg;
+    std::string doa_config_path;
+    luma::algo::DoaYawConfig cli_doa_cfg{};
+    bool doa_zero_set = false;
+    bool doa_sign_set = false;
+    bool doa_yaw_min_set = false;
+    bool doa_yaw_max_set = false;
+    bool doa_rear_margin_set = false;
+
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--socket" && i + 1 < argc) {
@@ -48,24 +75,62 @@ int main(int argc, char** argv) {
             cfg.doa_serial_port = argv[++i];
         } else if (arg == "--doa-baud" && i + 1 < argc) {
             cfg.doa_serial_baud = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--doa-config" && i + 1 < argc) {
+            doa_config_path = argv[++i];
         } else if (arg == "--doa-zero-offset" && i + 1 < argc) {
-            cfg.doa_yaw_cfg.zero_offset_deg = std::stof(argv[++i]);
+            cli_doa_cfg.zero_offset_deg = std::stof(argv[++i]);
+            doa_zero_set = true;
         } else if (arg == "--doa-sign" && i + 1 < argc) {
-            cfg.doa_yaw_cfg.angle_sign = std::stof(argv[++i]);
+            cli_doa_cfg.angle_sign = std::stof(argv[++i]);
+            doa_sign_set = true;
         } else if (arg == "--doa-yaw-min" && i + 1 < argc) {
-            cfg.doa_yaw_cfg.min_yaw_deg = std::stof(argv[++i]);
+            cli_doa_cfg.min_yaw_deg = std::stof(argv[++i]);
+            doa_yaw_min_set = true;
         } else if (arg == "--doa-yaw-max" && i + 1 < argc) {
-            cfg.doa_yaw_cfg.max_yaw_deg = std::stof(argv[++i]);
+            cli_doa_cfg.max_yaw_deg = std::stof(argv[++i]);
+            doa_yaw_max_set = true;
         } else if (arg == "--doa-rear-margin" && i + 1 < argc) {
-            cfg.doa_yaw_cfg.reject_rear_margin_deg = std::stof(argv[++i]);
+            cli_doa_cfg.reject_rear_margin_deg = std::stof(argv[++i]);
+            doa_rear_margin_set = true;
         } else if (arg == "--doa-min-score" && i + 1 < argc) {
             cfg.doa_min_score = std::stof(argv[++i]);
+        } else if (arg == "--doa-cooldown-ms" && i + 1 < argc) {
+            cfg.doa_cooldown_ms = std::atoll(argv[++i]);
         } else if (arg == "--no-doa-gate") {
             cfg.doa_enable_half_duplex_gate = false;
         } else if (arg == "--mock") {
             cfg.mock_mode = true;
         }
     }
+
+    if (!doa_config_path.empty() || !cfg.doa_serial_port.empty()) {
+        const bool explicit_cfg = !doa_config_path.empty();
+        const std::string load_path =
+            explicit_cfg ? doa_config_path : resolveAutoDoaConfigPath();
+        if (!load_path.empty()) {
+            luma::algo::DoaYawConfig file_cfg{};
+            const auto lst = luma::algo::DoaYawMapper::loadConfigFromFile(load_path, file_cfg);
+            if (lst.ok()) {
+                cfg.doa_yaw_cfg = file_cfg;
+                std::cout << "[AUDIOD] Loaded DOA config " << load_path << "\n";
+            } else if (explicit_cfg) {
+                std::cerr << "[AUDIOD] Failed to load --doa-config " << load_path << ": "
+                          << lst.message << "\n";
+                return 1;
+            }
+        }
+    }
+    if (doa_zero_set) cfg.doa_yaw_cfg.zero_offset_deg = cli_doa_cfg.zero_offset_deg;
+    if (doa_sign_set) cfg.doa_yaw_cfg.angle_sign = cli_doa_cfg.angle_sign;
+    if (doa_yaw_min_set) cfg.doa_yaw_cfg.min_yaw_deg = cli_doa_cfg.min_yaw_deg;
+    if (doa_yaw_max_set) cfg.doa_yaw_cfg.max_yaw_deg = cli_doa_cfg.max_yaw_deg;
+    if (doa_rear_margin_set) {
+        cfg.doa_yaw_cfg.reject_rear_margin_deg = cli_doa_cfg.reject_rear_margin_deg;
+    }
+
+    const luma::safety::SafetyLimits hard_lim{};
+    cfg.doa_yaw_cfg.min_yaw_deg = std::max(cfg.doa_yaw_cfg.min_yaw_deg, hard_lim.id1_min_deg);
+    cfg.doa_yaw_cfg.max_yaw_deg = std::min(cfg.doa_yaw_cfg.max_yaw_deg, hard_lim.id1_max_deg);
 
     luma::app::AudioDaemon daemon(cfg);
     const auto st = daemon.start();
@@ -77,8 +142,15 @@ int main(int argc, char** argv) {
     std::cout << "[AUDIOD] Started socket=" << cfg.socket_path
               << " hb_ms=" << cfg.heartbeat_interval_ms
               << " mode=" << (cfg.mock_mode ? "mock" : "alsa")
-              << " doa=" << (cfg.doa_serial_port.empty() ? "off" : cfg.doa_serial_port) << "\n"
-              << std::flush;
+              << " doa=" << (cfg.doa_serial_port.empty() ? "off" : cfg.doa_serial_port);
+    if (!cfg.doa_serial_port.empty()) {
+        std::cout << " zero_offset=" << cfg.doa_yaw_cfg.zero_offset_deg
+                  << " sign=" << cfg.doa_yaw_cfg.angle_sign
+                  << " bounds=[" << cfg.doa_yaw_cfg.min_yaw_deg << ","
+                  << cfg.doa_yaw_cfg.max_yaw_deg << "]"
+                  << " rear_margin=" << cfg.doa_yaw_cfg.reject_rear_margin_deg;
+    }
+    std::cout << "\n" << std::flush;
 
     while (g_stop == 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));

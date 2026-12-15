@@ -21,6 +21,14 @@ namespace luma::app {
 
 namespace {
 
+struct LookAtGuardOptions {
+    float max_radius_mm = execution::NexArmDriver::kLowTorqueFoldbackMaxRadiusMm;
+    int64_t settle_ms = 250;
+    int16_t max_pulse_err = 35;
+    int max_attempts = 2;
+    int readback_timeout_ms = 1000;
+};
+
 // ============================================================================
 // RealMotionArmExecutor：luma-motiond 真机执行器（NexArm 串口 + LCUS-1 继电器）
 // ============================================================================
@@ -30,12 +38,24 @@ public:
                           hal::LcusRelayLight* relay,
                           const safety::SafetyLimits& limits,
                           algo::VisualServoConfig servo_cfg,
-                          bool execute) noexcept
+                          bool execute,
+                          LookAtGuardOptions look_at_opts,
+                          const std::atomic<bool>* running_flag,
+                          std::shared_ptr<MotionDaemonStats> stats,
+                          std::mutex* stats_mu,
+                          core::ArmPose initial_pose = {93.0f, 0.0f, 149.0f, -28.4f, 0.0f, -30.0f},
+                          int16_t initial_id1_pulse = 2048) noexcept
         : driver_(driver),
           relay_(relay),
           guard_(limits),
           servo_(servo_cfg),
-          execute_(execute) {}
+          execute_(execute),
+          look_at_opts_(look_at_opts),
+          running_flag_(running_flag),
+          stats_(std::move(stats)),
+          stats_mu_(stats_mu),
+          pose_(initial_pose),
+          current_id1_pulse_(initial_id1_pulse) {}
 
     core::Status executeCommand(const core::SkillCmdMsg& cmd,
                                 core::SkillCmdAckMsg& out_ack) override {
@@ -63,24 +83,135 @@ public:
                         out_ack.state = core::CmdAckState::kRejected;
                         return drv_st;
                     }
+                    torque_enabled_ = true;
                 }
                 pose_ = cmd.target_pose;
+                current_id1_pulse_ = algo::DoaYawMapper::yawDegToPulse(
+                    safety::SafetyGuard::computeBaseYawDeg(pose_.x_mm, pose_.y_mm));
                 break;
             }
             case core::SkillAction::kLookAtYaw: {
-                const uint16_t dur_ms = (cmd.duration_ms >= 200U) ? cmd.duration_ms : 800U;
+                if (stats_ && stats_mu_) {
+                    std::lock_guard<std::mutex> sl(*stats_mu_);
+                    ++stats_->look_at_cmds;
+                }
+                if (!std::isfinite(cmd.target_yaw_deg)) {
+                    out_ack.result = core::ErrorCode::kSafetyViolation;
+                    out_ack.safety_code = core::SafetyViolationCode::kBaseYawLimit;
+                    out_ack.state = core::CmdAckState::kRejected;
+                    return core::Status::Error(core::ErrorCode::kSafetyViolation,
+                                               "Non-finite target_yaw_deg");
+                }
+                const uint16_t base_dur_ms = (cmd.duration_ms >= 200U) ? cmd.duration_ms : 800U;
                 const int16_t pulse = algo::DoaYawMapper::yawDegToPulse(cmd.target_yaw_deg);
-                const auto st = guard_.validateSingleServo(1, pulse, dur_ms);
+                const auto st = guard_.validateSingleServo(1, pulse, base_dur_ms);
                 if (!st.ok()) {
                     out_ack.result = st.code;
                     out_ack.safety_code = core::SafetyViolationCode::kBaseYawLimit;
                     out_ack.state = core::CmdAckState::kRejected;
                     return st;
                 }
-                if (execute_ && driver_ != nullptr) {
-                    if (!torque_enabled_) {
-                        (void)driver_->setTorque(true);
-                        torque_enabled_ = true;
+                if (!execute_ || driver_ == nullptr) {
+                    current_id1_pulse_ = pulse;
+                    std::cout << "[MOTIOND] kLookAtYaw deg=" << cmd.target_yaw_deg
+                              << " pulse=" << pulse << " dur=" << base_dur_ms << "ms [DRY]\n"
+                              << std::flush;
+                    break;
+                }
+
+                // 1) 刷新 0x0B 当前姿态并实施低力矩姿态护栏（ISS-015：R <= 250mm 再扫转底座）
+                core::ArmStateMsg cur_state{};
+                if (readStateWithRetry(cur_state, 2)) {
+                    pose_ = cur_state.gripper_pose;
+                    current_id1_pulse_ = cur_state.servo_pulses[0];
+                }
+                const float reach_mm =
+                    safety::SafetyGuard::computeHorizontalRadiusMm(pose_.x_mm, pose_.y_mm);
+                if (look_at_opts_.max_radius_mm > 0.0f && reach_mm > look_at_opts_.max_radius_mm) {
+                    const core::ArmPose fold_pose = buildLowTorqueFoldbackPose(pose_, reach_mm);
+                    const uint16_t fold_dur_ms = 1000U;
+                    std::cout << "[MOTIOND] kLookAtYaw reach=" << reach_mm
+                              << "mm > " << look_at_opts_.max_radius_mm
+                              << "mm -> folding back to low-torque posture (" << fold_pose.x_mm
+                              << "," << fold_pose.y_mm << "," << fold_pose.z_mm << ")\n"
+                              << std::flush;
+                    const auto fold_st = driver_->foldbackToSafePose(fold_pose, fold_dur_ms);
+                    if (!fold_st.ok()) {
+                        out_ack.result = fold_st.code;
+                        out_ack.safety_code = core::SafetyViolationCode::kWorkspaceX;
+                        out_ack.state = core::CmdAckState::kRejected;
+                        return fold_st;
+                    }
+                    torque_enabled_ = true;
+                    if (stats_ && stats_mu_) {
+                        std::lock_guard<std::mutex> sl(*stats_mu_);
+                        ++stats_->look_at_foldbacks;
+                    }
+                    const int64_t fold_wait_ms =
+                        (look_at_opts_.settle_ms > 0)
+                            ? (static_cast<int64_t>(fold_dur_ms) + look_at_opts_.settle_ms)
+                            : 0;
+                    if (fold_wait_ms > 0) {
+                        sleepInterruptibleMs(fold_wait_ms);
+                    }
+                    core::ArmStateMsg folded_state{};
+                    if (readStateWithRetry(folded_state, 2)) {
+                        pose_ = folded_state.gripper_pose;
+                        current_id1_pulse_ = folded_state.servo_pulses[0];
+                    } else {
+                        pose_ = fold_pose;
+                    }
+                }
+
+                // 2) ISS-017：单舵机 0x33 在卸力态不自动上电，执行前确保 0x3D 力矩已锁止
+                if (!torque_enabled_) {
+                    const auto tq_st = driver_->setTorque(true);
+                    if (!tq_st.ok()) {
+                        out_ack.result = tq_st.code;
+                        out_ack.state = core::CmdAckState::kRejected;
+                        return tq_st;
+                    }
+                    torque_enabled_ = true;
+                    const int64_t tq_wait_ms =
+                        std::min<int64_t>(std::max<int64_t>(0, look_at_opts_.settle_ms), 150);
+                    if (tq_wait_ms > 0) {
+                        sleepInterruptibleMs(tq_wait_ms);
+                    }
+                }
+
+                // 3) 大跨度偏航自动限速平滑（不超过 45 deg/s，封顶 3000ms）
+                const float delta_deg = std::fabs(
+                    algo::DoaYawMapper::pulseToYawDeg(pulse) -
+                    algo::DoaYawMapper::pulseToYawDeg(current_id1_pulse_));
+                const uint16_t speed_dur_ms = static_cast<uint16_t>(std::clamp<long>(
+                    std::lround(static_cast<double>(delta_deg) / 45.0 * 1000.0), 200L, 3000L));
+                const uint16_t dur_ms = std::max(base_dur_ms, speed_dur_ms);
+                const auto dur_st = guard_.validateSingleServo(1, pulse, dur_ms);
+                if (!dur_st.ok()) {
+                    out_ack.result = dur_st.code;
+                    out_ack.safety_code = core::SafetyViolationCode::kBaseYawLimit;
+                    out_ack.state = core::CmdAckState::kRejected;
+                    return dur_st;
+                }
+
+                // 4) 闭环 0x0B 到位读回 + 进度感知轮询（适配 NexArm 0x33 ~10-15deg/s 实际爬坡）+ 失配重试
+                const int max_attempts = std::max(1, look_at_opts_.max_attempts);
+                constexpr int16_t kMinProgressPulses = 6;
+                constexpr int64_t kPollStepMs = 300;
+                const int64_t delta_pulses =
+                    std::abs(static_cast<int>(pulse) - static_cast<int>(current_id1_pulse_));
+                const int64_t extra_slew_budget_ms =
+                    std::clamp<int64_t>(delta_pulses * 14, 1500, 12000);
+                bool arrived = false;
+                int16_t attempt_start = current_id1_pulse_;
+                int16_t last_actual = current_id1_pulse_;
+                int16_t last_err = 0;
+                bool any_readback = false;
+
+                for (int attempt = 1; attempt <= max_attempts; ++attempt) {
+                    if (attempt > 1 && stats_ && stats_mu_) {
+                        std::lock_guard<std::mutex> sl(*stats_mu_);
+                        ++stats_->look_at_retries;
                     }
                     const auto drv_st = driver_->moveSingleServo(1, pulse, dur_ms);
                     if (!drv_st.ok()) {
@@ -88,6 +219,101 @@ public:
                         out_ack.state = core::CmdAckState::kRejected;
                         return drv_st;
                     }
+                    const int64_t wait_ms =
+                        (look_at_opts_.settle_ms > 0)
+                            ? (static_cast<int64_t>(dur_ms) + look_at_opts_.settle_ms)
+                            : 0;
+                    if (wait_ms > 0) {
+                        sleepInterruptibleMs(wait_ms);
+                    }
+
+                    core::ArmStateMsg rd{};
+                    if (readStateWithRetry(rd, 2)) {
+                        any_readback = true;
+                        pose_ = rd.gripper_pose;
+                        current_id1_pulse_ = rd.servo_pulses[0];
+                        last_actual = rd.servo_pulses[0];
+                        last_err = static_cast<int16_t>(std::abs(last_actual - pulse));
+                        if (last_err <= look_at_opts_.max_pulse_err) {
+                            arrived = true;
+                            std::cout << "[MOTIOND] kLookAtYaw OK deg=" << cmd.target_yaw_deg
+                                      << " target=" << pulse << " actual=" << last_actual
+                                      << " err=" << last_err << " attempt=" << attempt
+                                      << " [EXEC]\n"
+                                      << std::flush;
+                            break;
+                        }
+                        const int16_t initial_err =
+                            static_cast<int16_t>(std::abs(attempt_start - pulse));
+                        if (look_at_opts_.settle_ms > 0 &&
+                            last_err + kMinProgressPulses <= initial_err) {
+                            int16_t best_err = last_err;
+                            int stalled_polls = 0;
+                            const auto poll_deadline = core::steadyNowMs() + extra_slew_budget_ms;
+                            while ((running_flag_ == nullptr ||
+                                    running_flag_->load(std::memory_order_acquire)) &&
+                                   core::steadyNowMs() < poll_deadline) {
+                                sleepInterruptibleMs(kPollStepMs);
+                                core::ArmStateMsg prd{};
+                                if (!readStateWithRetry(prd, 2)) {
+                                    continue;
+                                }
+                                pose_ = prd.gripper_pose;
+                                current_id1_pulse_ = prd.servo_pulses[0];
+                                last_actual = prd.servo_pulses[0];
+                                last_err = static_cast<int16_t>(std::abs(last_actual - pulse));
+                                if (last_err <= look_at_opts_.max_pulse_err) {
+                                    arrived = true;
+                                    break;
+                                }
+                                if (last_err + kMinProgressPulses <= best_err) {
+                                    best_err = last_err;
+                                    stalled_polls = 0;
+                                } else {
+                                    ++stalled_polls;
+                                    if (stalled_polls >= 2) {
+                                        break;
+                                    }
+                                }
+                            }
+                            if (arrived) {
+                                std::cout << "[MOTIOND] kLookAtYaw OK deg=" << cmd.target_yaw_deg
+                                          << " target=" << pulse << " actual=" << last_actual
+                                          << " err=" << last_err << " attempt=" << attempt
+                                          << " [EXEC]\n"
+                                          << std::flush;
+                                break;
+                            }
+                        }
+                        attempt_start = last_actual;
+                        std::cerr << "[MOTIOND-WARN] kLookAtYaw readback mismatch attempt="
+                                  << attempt << "/" << max_attempts << " target=" << pulse
+                                  << " actual=" << last_actual << " err=" << last_err << "\n"
+                                  << std::flush;
+                    } else {
+                        std::cerr << "[MOTIOND-WARN] kLookAtYaw 0x0B readback failed attempt="
+                                  << attempt << "/" << max_attempts << "\n"
+                                  << std::flush;
+                    }
+                }
+
+                if (arrived) {
+                    if (stats_ && stats_mu_) {
+                        std::lock_guard<std::mutex> sl(*stats_mu_);
+                        ++stats_->look_at_readback_ok;
+                    }
+                } else {
+                    if (stats_ && stats_mu_) {
+                        std::lock_guard<std::mutex> sl(*stats_mu_);
+                        ++stats_->look_at_readback_fail;
+                    }
+                    out_ack.result = any_readback ? core::ErrorCode::kHardwareFault
+                                                  : core::ErrorCode::kTimeout;
+                    out_ack.state = core::CmdAckState::kRejected;
+                    return core::Status::Error(
+                        out_ack.result,
+                        any_readback ? "kLookAtYaw ID1 readback did not converge"
+                                     : "kLookAtYaw 0x0B readback timed out");
                 }
                 break;
             }
@@ -95,8 +321,11 @@ public:
                 tracking_active_ = false;
                 if (execute_ && driver_ != nullptr) {
                     (void)driver_->moveToPose(home_pose_, 1200);
+                    torque_enabled_ = true;
                 }
                 pose_ = home_pose_;
+                current_id1_pulse_ = algo::DoaYawMapper::yawDegToPulse(
+                    safety::SafetyGuard::computeBaseYawDeg(pose_.x_mm, pose_.y_mm));
                 break;
             case core::SkillAction::kStop:
             case core::SkillAction::kEmergencyTorqueOff:
@@ -153,8 +382,11 @@ public:
             if (!drv_st.ok()) {
                 return drv_st;
             }
+            torque_enabled_ = true;
         }
         pose_ = step.next_pose;
+        current_id1_pulse_ = algo::DoaYawMapper::yawDegToPulse(
+            safety::SafetyGuard::computeBaseYawDeg(pose_.x_mm, pose_.y_mm));
         return core::Status::Ok();
     }
 
@@ -169,14 +401,72 @@ public:
     }
 
 private:
+    bool readStateWithRetry(core::ArmStateMsg& out_state, int attempts) {
+        if (driver_ == nullptr) {
+            return false;
+        }
+        const int n = std::max(1, attempts);
+        for (int i = 0; i < n; ++i) {
+            if (driver_->getCurrentState(out_state, look_at_opts_.readback_timeout_ms).ok()) {
+                return true;
+            }
+            if (i + 1 < n && look_at_opts_.settle_ms > 0) {
+                sleepInterruptibleMs(std::min<int64_t>(look_at_opts_.settle_ms, 100));
+            }
+        }
+        return false;
+    }
+
+    void sleepInterruptibleMs(int64_t total_ms) const {
+        if (total_ms <= 0) {
+            return;
+        }
+        const core::SteadyMs end_ms = core::steadyNowMs() + total_ms;
+        while (core::steadyNowMs() < end_ms) {
+            if (running_flag_ != nullptr && !running_flag_->load(std::memory_order_acquire)) {
+                break;
+            }
+            const int64_t remain = end_ms - core::steadyNowMs();
+            const int64_t slice = std::min<int64_t>(remain, 25);
+            if (slice > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+            }
+        }
+    }
+
+    core::ArmPose buildLowTorqueFoldbackPose(const core::ArmPose& cur,
+                                             float cur_reach_mm) const noexcept {
+        core::ArmPose cand = cur;
+        const float target_r = std::min(220.0f, look_at_opts_.max_radius_mm - 20.0f);
+        if (cur_reach_mm > 1e-3f && target_r > 80.0f) {
+            const float scale = target_r / cur_reach_mm;
+            cand.x_mm = cur.x_mm * scale;
+            cand.y_mm = cur.y_mm * scale;
+        }
+        cand.z_mm = std::clamp(cur.z_mm, 150.0f, 260.0f);
+        cand.pitch_deg = std::clamp(cur.pitch_deg, -65.0f, -25.0f);
+        cand.roll_deg = 0.0f;
+        if (guard_.validatePose(cand, 1000).ok() &&
+            safety::SafetyGuard::computeHorizontalRadiusMm(cand.x_mm, cand.y_mm) <=
+                look_at_opts_.max_radius_mm) {
+            return cand;
+        }
+        return home_pose_;
+    }
+
     execution::NexArmDriver* driver_;
     hal::LcusRelayLight* relay_;
     safety::SafetyGuard guard_;
     algo::VisualServoController servo_;
     bool execute_;
+    LookAtGuardOptions look_at_opts_{};
+    const std::atomic<bool>* running_flag_ = nullptr;
+    std::shared_ptr<MotionDaemonStats> stats_;
+    std::mutex* stats_mu_ = nullptr;
     mutable std::mutex mu_;
     core::ArmPose home_pose_{93.0f, 0.0f, 149.0f, -28.4f, 0.0f, -30.0f};
     core::ArmPose pose_{93.0f, 0.0f, 149.0f, -28.4f, 0.0f, -30.0f};
+    int16_t current_id1_pulse_ = 2048;
     uint8_t light_percent_ = 0;
     bool tracking_active_ = false;
     bool torque_enabled_ = false;
@@ -252,16 +542,36 @@ core::Status MotionDaemon::start() {
     }
 
     if (!cfg_.mock_mode && !executor_) {
-        arm_serial_ = std::make_unique<hal::PosixSerialTransport>(cfg_.serial_port, cfg_.serial_baud);
-        if (cfg_.execute) {
-            const auto st = arm_serial_->open();
+        arm_transport_ = cfg_.arm_transport_override;
+        if (arm_transport_ == nullptr) {
+            arm_transport_ =
+                std::make_shared<hal::PosixSerialTransport>(cfg_.serial_port, cfg_.serial_baud);
+        }
+        if (cfg_.execute && !arm_transport_->isOpen()) {
+            const auto st = arm_transport_->open();
             if (!st.ok()) {
                 running_.store(false, std::memory_order_release);
                 return st;
             }
         }
         arm_driver_ = std::make_unique<execution::NexArmDriver>(
-            *arm_serial_, safety::SafetyGuard(cfg_.safety_limits));
+            *arm_transport_, safety::SafetyGuard(cfg_.safety_limits));
+        core::ArmPose init_pose{93.0f, 0.0f, 149.0f, -28.4f, 0.0f, -30.0f};
+        int16_t init_id1 = 2048;
+        if (cfg_.execute && arm_driver_->isConnected()) {
+            core::ArmStateMsg arm_st{};
+            for (int attempt = 0; attempt < 4; ++attempt) {
+                if (arm_driver_->getCurrentState(arm_st, cfg_.look_at_readback_timeout_ms).ok()) {
+                    init_pose = arm_st.gripper_pose;
+                    init_id1 = arm_st.servo_pulses[0];
+                    break;
+                }
+                if (attempt + 1 < 4 && cfg_.look_at_settle_ms > 0) {
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(std::min<int64_t>(cfg_.look_at_settle_ms, 250)));
+                }
+            }
+        }
         if (!cfg_.relay_port.empty()) {
             relay_serial_ =
                 std::make_shared<hal::PosixSerialTransport>(cfg_.relay_port, cfg_.relay_baud);
@@ -273,8 +583,15 @@ core::Status MotionDaemon::start() {
                 relay_ = std::make_unique<hal::LcusRelayLight>(relay_serial_);
             }
         }
+        LookAtGuardOptions look_opts{};
+        look_opts.max_radius_mm = cfg_.look_at_max_radius_mm;
+        look_opts.settle_ms = cfg_.look_at_settle_ms;
+        look_opts.max_pulse_err = cfg_.look_at_max_pulse_err;
+        look_opts.max_attempts = cfg_.look_at_max_attempts;
+        look_opts.readback_timeout_ms = cfg_.look_at_readback_timeout_ms;
         executor_ = std::make_shared<RealMotionArmExecutor>(
-            arm_driver_.get(), relay_.get(), cfg_.safety_limits, cfg_.servo_cfg, cfg_.execute);
+            arm_driver_.get(), relay_.get(), cfg_.safety_limits, cfg_.servo_cfg, cfg_.execute,
+            look_opts, &running_, motion_stats_, &motion_stats_mu_, init_pose, init_id1);
     }
 
     hub_.setOnPeerConnected([this](const core::UdsPeerInfo& peer) {
@@ -341,12 +658,17 @@ void MotionDaemon::stop() {
     subs_.clear();
     hub_.stop();
 
-    if (arm_serial_) {
-        arm_serial_->close();
+    if (arm_transport_) {
+        arm_transport_->close();
     }
     if (relay_serial_) {
         relay_serial_->close();
     }
+}
+
+MotionDaemonStats MotionDaemon::motionStats() const {
+    std::lock_guard<std::mutex> lock(motion_stats_mu_);
+    return motion_stats_ ? *motion_stats_ : MotionDaemonStats{};
 }
 
 void MotionDaemon::applyWatchdogAction(const WatchdogAction& action) {

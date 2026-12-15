@@ -33,6 +33,10 @@ int main(int argc, char** argv) {
             cfg.arm_state_interval_ms = std::atoll(argv[++i]);
         } else if (arg == "--mock") {
             cfg.mock_mode = true;
+            cfg.execute = false;
+        } else if (arg == "--dry-run") {
+            cfg.mock_mode = false;
+            cfg.execute = false;
         } else if (arg == "--execute") {
             cfg.mock_mode = false;
             cfg.execute = true;
@@ -61,10 +65,16 @@ int main(int argc, char** argv) {
     }
 
     const auto hs = daemon.hubStats();
+    const auto ms = daemon.motionStats();
     daemon.stop();
     std::cout << "[MOTIOND-SUMMARY] routed=" << hs.frames_routed
               << " peers_total=" << hs.peers_connected_total
-              << " slow_kicked=" << hs.slow_consumers_kicked << "\n"
+              << " slow_kicked=" << hs.slow_consumers_kicked
+              << " look_at=" << ms.look_at_cmds
+              << " foldbacks=" << ms.look_at_foldbacks
+              << " retries=" << ms.look_at_retries
+              << " readback_ok=" << ms.look_at_readback_ok
+              << " readback_fail=" << ms.look_at_readback_fail << "\n"
               << std::flush;
     return 0;
 }

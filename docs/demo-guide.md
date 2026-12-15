@@ -301,6 +301,33 @@ taskset -c 4-7 ./build/luma_brain_demo \
 
 - **演法**：① 桌前放一本摊开的书点亮伴读灯；② 合上或拿走书满 `5s` → 关灯交棒，机械臂自动抬头（`pitch=-15°`）左右三角度巡检寻人；③ 若你在全局眼镜头前拿起手机刷满 `6s` → 机械臂无声歪头（`roll=+18°`）凝视 `3s`（若期间放下手机则克制安静收拢；仍在刷才开口俏皮提醒并回位 `4A`）；若你直接离开座位则零语音安静回位（`4C`）。
 
+#### 进阶：聆构 R1 六麦 DOA 声源定位全栈转向（`config/doa_calibration.cfg` + 单/四进程）
+
+接入聆构 R1 六麦阵列（`/dev/luma_doa`）后，系统支持在**“声音出现 + 唤醒词 `你好露玛`”**触发时自动将机械臂底座转向声源方向，并严格遵守靠墙硬限位（`[-115°, +28°]`，靠墙临近钳位 `≤ +28°/2366` + `35°` 后向盲区拒止）与低力矩护栏（`R ≤ 250mm`）：
+
+```bash
+# 1) 多方位零偏与极性标定（自动持久化至 config/doa_calibration.cfg）
+./build/luma_doa_demo --mode calibrate --doa-serial /dev/luma_doa \
+  --doa-config config/doa_calibration.cfg
+
+# 2) 单进程全栈：先 --dry-run 预演，确认 DOA 映射与状态机切入 kOrienting 后再换为 --execute
+taskset -c 4-7 ./build/luma_brain_demo \
+  --model /root/luma-arm/assets/luma_yolov8n_3cls_rk3588.rknn \
+  --camera /dev/video81 --serial /dev/luma_nexarm --relay-serial /dev/luma_relay \
+  --audio-device plughw:CARD=Device,DEV=0 --no-i2c-fix \
+  --tts-model-dir /opt/luma/models/vits-melo-tts-zh_en --tts-gain 1.0 \
+  --doa-serial /dev/luma_doa --doa-config config/doa_calibration.cfg \
+  --mjpeg-port 8088 --execute
+
+# 3) 四进程故障域隔离全栈（luma-audiod -> luma-braind -> luma-motiond --execute）
+./build/luma-motiond --socket /tmp/luma_bus.sock --serial /dev/luma_nexarm --baud 1000000 --execute &
+./build/luma-braind  --socket /tmp/luma_bus.sock &
+./build/luma-audiod  --socket /tmp/luma_bus.sock --doa-serial /dev/luma_doa \
+  --doa-config config/doa_calibration.cfg
+```
+
+- **验收标志**：喊出 **`你好露玛`** 后，单进程终端输出 `[DOA] raw=... -> tgt=... status=kMove` → `[CMD] kLookAtYaw OK ... [EXEC]` → `[STATE] kIdle -> kOrienting`（`look_at_ok >= 1, look_at_fail = 0`）；四进程侧 `luma-audiod` 计数 `doa_rx >= 1, voice_sent >= 1`、`luma-braind` 下发 `motion_cmds >= 1`、`luma-motiond` 打印 `[MOTIOND] kLookAtYaw OK ... [EXEC]` 且 `readback_ok >= 1, readback_fail = 0`。
+
 ---
 
 ## 4. 关键状态与日志对照表

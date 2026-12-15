@@ -15,7 +15,7 @@
 | **[docs/demo-guide.md](./docs/demo-guide.md)** | **完整 Demo 手把手实操指南**（安全红线、5 步渐进式通关、真机参数与排错速查） | **第一次上手 / 跑通 Demo 必看** |
 | **[docs/adr/ADR-V3-001-pick-and-place.md](./docs/adr/ADR-V3-001-pick-and-place.md)** | **V3 桌面抓取与多物体整理（Pick & Place）架构设计**（单应性粗定位 + 腕眼 IBVS 精对准 + 13 态安全状态机） | 了解 V3 抓取架构与不变量 |
 | **[docs/coding-standards.md](./docs/coding-standards.md)** | 实时 C++17 并发与可靠性编码规范（`CS-001`~`CS-010`） | 代码审查 / 架构贡献者 |
-| **[docs/dev-issues.md](./docs/dev-issues.md)** | 真实硬件、驱动、声学、视觉与抓取排障台账（`ISS-001`~`ISS-016`） | 硬件移植 / 问题排查 |
+| **[docs/dev-issues.md](./docs/dev-issues.md)** | 真实硬件、驱动、声学、视觉与抓取排障台账（`ISS-001`~`ISS-018`） | 硬件移植 / 问题排查 |
 
 ---
 
@@ -124,26 +124,39 @@ sudo bash scripts/install_udev_rules.sh
 ./build/luma_doa_demo --mode set-keyword --doa-serial /dev/luma_doa \
   --wake-phrase "你好露玛" --keyword-threshold 700
 
-# 2) 零运动 --dry-run 闭环标定（背景音乐下：USB 喇叭离线 TTS -> R1 DOA 串口 -> 坐标/SafetyGuard 预演）
+# 2) 多方位圆周标定并持久化配置（默认自动写入/加载 config/doa_calibration.cfg，支持手动点集或实时采点）
+./build/luma_doa_demo --mode calibrate --doa-serial /dev/luma_doa \
+  --doa-config config/doa_calibration.cfg \
+  --doa-points "37,-11;44,-11;277,90;273,90"
+
+# 3) 零运动 --dry-run 闭环验校（自动加载 config/doa_calibration.cfg，先核对多方位映射与靠墙/盲区拦截）
 ./build/luma_doa_demo --mode self-test --dry-run \
   --doa-serial /dev/luma_doa --arm-serial /dev/luma_nexarm \
   --tts-device plughw:CARD=Device,DEV=0 \
   --tts-model-dir /opt/luma/models/vits-melo-tts-zh_en \
   --wake-phrase "你好露玛" --rounds 3 --query-version
 
-# 3) 确认零偏与极性后，首次小步幅真机微动闭环（执行完自动回位）
-./build/luma_doa_demo --mode self-test --execute --return-origin \
+# 4) 确认零偏与极性后，真机 --execute 闭环转向（含进度感知 0x0B 读回 + 自动归位）
+./build/luma_doa_demo --mode track --execute --return-origin \
   --doa-serial /dev/luma_doa --arm-serial /dev/luma_nexarm \
-  --tts-device plughw:CARD=Device,DEV=0 \
-  --tts-model-dir /opt/luma/models/vits-melo-tts-zh_en \
-  --wake-phrase "你好露玛" --doa-zero-offset 0 --doa-sign -1 \
-  --yaw-min -45 --yaw-max 20 --max-step-deg 15 --min-duration-ms 1000 --rounds 3
+  --doa-config config/doa_calibration.cfg --duration-sec 30
 
-# 4) 接入四进程守护进程 luma-audiod（实时发布带 DOA 偏航角的 kAudioVoiceEvent）
-./build/luma-audiod --socket /tmp/luma_bus.sock \
+# 5) 单进程全栈接入 luma_brain_demo（先 --dry-run 预演，确认后再换为 --execute）
+taskset -c 4-7 ./build/luma_brain_demo \
+  --model /root/luma-arm/assets/luma_yolov8n_3cls_rk3588.rknn \
+  --camera /dev/video81 --serial /dev/luma_nexarm --relay-serial /dev/luma_relay \
+  --audio-device plughw:CARD=Device,DEV=0 --no-i2c-fix \
+  --tts-model-dir /opt/luma/models/vits-melo-tts-zh_en --tts-gain 1.0 \
+  --doa-serial /dev/luma_doa --doa-config config/doa_calibration.cfg \
+  --mjpeg-port 8088 --dry-run
+
+# 6) 四进程守护进程全栈接入（luma-motiond 需显式 --execute 才驱动真机，内置 R<=250mm 缩臂护栏与 0x0B 读回重试）
+./build/luma-motiond --socket /tmp/luma_bus.sock --serial /dev/luma_nexarm --baud 1000000 --execute &
+./build/luma-braind  --socket /tmp/luma_bus.sock &
+./build/luma-audiod  --socket /tmp/luma_bus.sock \
   --alsa-device plughw:CARD=Device,DEV=0 --no-i2c-fix \
   --tts-model-dir /opt/luma/models/vits-melo-tts-zh_en \
-  --doa-serial /dev/luma_doa --doa-zero-offset 0 --doa-sign -1
+  --doa-serial /dev/luma_doa --doa-config config/doa_calibration.cfg
 ```
 
 ---

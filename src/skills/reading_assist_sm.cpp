@@ -336,16 +336,21 @@ ReadingStepOutput ReadingAssistSM::onVoiceCommand(const VoiceCommandEvent& voice
             break;
         }
         case VoiceCommandType::kWake: {
+            const auto& limits = safety_guard_.limits();
+            const bool valid_doa = voice.has_doa && std::isfinite(voice.doa_angle_deg) &&
+                                   voice.doa_angle_deg >= limits.id1_min_deg &&
+                                   voice.doa_angle_deg <= limits.id1_max_deg;
             if (state_ == ReadingState::kIdle) {
-                const auto& limits = safety_guard_.limits();
-                float target_yaw = prior_yaw_deg_;
-                if (voice.has_doa && std::isfinite(voice.doa_angle_deg) &&
-                    voice.doa_angle_deg >= limits.id1_min_deg &&
-                    voice.doa_angle_deg <= limits.id1_max_deg) {
-                    target_yaw = voice.doa_angle_deg;
-                }
+                const float target_yaw = valid_doa ? voice.doa_angle_deg : prior_yaw_deg_;
                 auto look = makeCmd(core::SkillAction::kLookAtYaw, now_ms);
                 look.target_yaw_deg = target_yaw;
+                pending_orient_cmd_seq_ = look.cmd_seq;
+                out.cmds.push_back(look);
+                transitionTo(ReadingState::kOrienting, now_ms);
+            } else if (state_ == ReadingState::kOrienting && valid_doa) {
+                // 寻人/转向期间收到新方位唤醒词，直接刷新目标偏航并续期寻人窗口
+                auto look = makeCmd(core::SkillAction::kLookAtYaw, now_ms);
+                look.target_yaw_deg = voice.doa_angle_deg;
                 pending_orient_cmd_seq_ = look.cmd_seq;
                 out.cmds.push_back(look);
                 transitionTo(ReadingState::kOrienting, now_ms);

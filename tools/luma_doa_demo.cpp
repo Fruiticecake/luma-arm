@@ -6,11 +6,13 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -41,7 +43,7 @@ void printUsage(const char* prog) {
     std::cerr
         << "Usage: " << prog << " [options]\n"
         << "Modes:\n"
-        << "  --mode <listen|track|self-test|set-keyword> (default: track)\n"
+        << "  --mode <listen|track|self-test|set-keyword|calibrate> (default: track)\n"
         << "Safety (default is ZERO-MOTION --dry-run):\n"
         << "  --dry-run                  Print mapped yaw/pulse & SafetyGuard verdict only (default)\n"
         << "  --execute                  Actually move NexArm base servo ID1 (with 0x0B readback)\n"
@@ -53,7 +55,10 @@ void printUsage(const char* prog) {
         << "  --doa-baud <baud>          DOA serial baud (default: 115200)\n"
         << "  --arm-serial <dev>         NexArm serial path (default: /dev/luma_nexarm)\n"
         << "  --arm-baud <baud>          NexArm serial baud (default: 1000000)\n"
-        << "DOA Mapping & Safety Limits:\n"
+        << "DOA Mapping, Calibration & Safety Limits:\n"
+        << "  --doa-config <path>        Load/save DOA calibration config (auto-tries config/doa_calibration.cfg)\n"
+        << "  --doa-points <spec>        Batch calibrate pairs: \"raw1,yaw1;raw2,yaw2;...\" (zero hardware)\n"
+        << "  --calibrate-single-yaw <d> Calibrate zero_offset from live/TTS wakeups at known base yaw <d>\n"
         << "  --doa-zero-offset <deg>    Raw DOA angle facing arm +X front (default: 0.0)\n"
         << "  --doa-sign <+1|-1>         Angle sign mapping R1->ID1 (default: -1.0)\n"
         << "  --mount-mode <fixed|rotating> Array mount mode (default: fixed)\n"
@@ -114,11 +119,18 @@ void printArmState(const char* tag, const luma::core::ArmStateMsg& st) {
 }
 
 bool executeSafeId1Turn(luma::execution::NexArmDriver& driver,
+                        int16_t start_pulse,
                         int16_t target_pulse,
                         uint16_t duration_ms,
                         int16_t& out_actual_pulse,
                         int16_t& out_pulse_err) {
     constexpr int16_t kMaxAcceptablePulseErr = 35;  // ~3.1 deg
+    constexpr int16_t kMinProgressPulses = 6;
+    constexpr int64_t kPollStepMs = 300;
+    const int64_t delta_pulses = std::abs(static_cast<int>(target_pulse) - static_cast<int>(start_pulse));
+    const int64_t extra_slew_budget_ms = std::clamp<int64_t>(delta_pulses * 14, 1500, 12000);
+
+    int16_t attempt_start = start_pulse;
     for (int attempt = 1; attempt <= 2; ++attempt) {
         const auto mv_st = driver.moveSingleServo(1, target_pulse, duration_ms);
         if (!mv_st.ok()) {
@@ -142,12 +154,111 @@ bool executeSafeId1Turn(luma::execution::NexArmDriver& driver,
         if (out_pulse_err <= kMaxAcceptablePulseErr) {
             return true;
         }
+
+        // Real NexArm ESP32 0x33 single-servo slew runs at ~10-15 deg/s regardless of short dur_ms.
+        // If ID1 is actively advancing toward target, keep polling 0x0B until arrival or stall.
+        const int16_t initial_err = static_cast<int16_t>(std::abs(attempt_start - target_pulse));
+        if (out_pulse_err + kMinProgressPulses <= initial_err) {
+            int16_t best_err = out_pulse_err;
+            int stalled_polls = 0;
+            const auto poll_deadline = luma::core::steadyNowMs() + extra_slew_budget_ms;
+            while (g_stop == 0 && luma::core::steadyNowMs() < poll_deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(kPollStepMs));
+                luma::core::ArmStateMsg prd{};
+                if (!readArmStateWithRetry(driver, prd, 2, 100).ok()) {
+                    continue;
+                }
+                out_actual_pulse = prd.servo_pulses[0];
+                out_pulse_err = static_cast<int16_t>(std::abs(out_actual_pulse - target_pulse));
+                if (out_pulse_err <= kMaxAcceptablePulseErr) {
+                    return true;
+                }
+                if (out_pulse_err + kMinProgressPulses <= best_err) {
+                    best_err = out_pulse_err;
+                    stalled_polls = 0;
+                } else {
+                    ++stalled_polls;
+                    if (stalled_polls >= 2) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        attempt_start = out_actual_pulse;
         std::cerr << "[WARN] ID1 readback mismatch attempt=" << attempt
                   << " target=" << target_pulse << " actual=" << out_actual_pulse
                   << " err=" << out_pulse_err << " pulses"
                   << (attempt == 1 ? " -> retrying once (ISS-016 guard)\n" : " -> giving up\n");
     }
     return false;
+}
+
+bool parseDoaPointsSpec(const std::string& spec,
+                        std::vector<luma::algo::DoaCalibrationSample>& out) {
+    out.clear();
+    std::istringstream ss(spec);
+    std::string token;
+    while (std::getline(ss, token, ';')) {
+        if (token.empty()) {
+            continue;
+        }
+        const std::size_t comma = token.find(',');
+        if (comma == std::string::npos) {
+            return false;
+        }
+        try {
+            luma::algo::DoaCalibrationSample s{};
+            s.raw_doa_deg = std::stof(token.substr(0, comma));
+            s.target_yaw_deg = std::stof(token.substr(comma + 1));
+            out.push_back(s);
+        } catch (...) {
+            return false;
+        }
+    }
+    return !out.empty();
+}
+
+void printMultiAnglePreview(const luma::algo::DoaYawMapper& mapper,
+                            const luma::safety::SafetyGuard& guard) {
+    const auto& cfg = mapper.config();
+    const float sign = (cfg.angle_sign >= 0.0f) ? 1.0f : -1.0f;
+    const std::vector<std::pair<const char*, float>> probes = {
+        {"front", 0.0f},    {"left-30", -30.0f},  {"left-60", -60.0f}, {"left-90", -90.0f},
+        {"wall+20", 20.0f}, {"wall+40", 40.0f},   {"rear+180", 180.0f},
+    };
+    std::cout << "[MULTI-ANGLE-PREVIEW] zero_offset=" << std::fixed << std::setprecision(1)
+              << cfg.zero_offset_deg << "deg sign=" << sign
+              << " bounds=[" << cfg.min_yaw_deg << ", " << cfg.max_yaw_deg
+              << "]deg rear_margin=" << cfg.reject_rear_margin_deg << "deg\n";
+    for (const auto& [label, phys_yaw] : probes) {
+        const float expected_raw =
+            luma::algo::DoaYawMapper::wrapAngle360(cfg.zero_offset_deg + sign * phys_yaw);
+        const auto plan = mapper.planTurn(expected_raw, 0.0f);
+        const auto gst = guard.validateSingleServo(1, plan.target_id1_pulse, plan.duration_ms);
+        std::cout << "  " << std::left << std::setw(9) << label
+                  << " phys_yaw=" << std::right << std::setw(6) << phys_yaw
+                  << "deg -> sim_raw=" << std::setw(5) << expected_raw
+                  << "deg -> tgt=" << std::setw(6) << plan.target_yaw_deg
+                  << "deg(ID1=" << plan.target_id1_pulse << ")"
+                  << " status=" << luma::algo::doaPlanStatusName(plan.status)
+                  << " clamped=" << (plan.clamped ? 1 : 0)
+                  << " guard=" << luma::core::errorCodeName(gst.code) << "\n";
+    }
+}
+
+std::string resolveAutoDoaConfigPath() {
+    const char* candidates[] = {
+        "config/doa_calibration.cfg",
+        "/root/luma-arm/config/doa_calibration.cfg",
+    };
+    for (const char* p : candidates) {
+        std::error_code ec;
+        if (std::filesystem::exists(p, ec) && std::filesystem::is_regular_file(p, ec)) {
+            return p;
+        }
+    }
+    return {};
 }
 
 }  // namespace
@@ -163,8 +274,22 @@ int main(int argc, char** argv) {
     uint32_t doa_baud = 115200U;
     std::string arm_serial = "/dev/luma_nexarm";
     uint32_t arm_baud = 1000000U;
+    std::string doa_config_path;
+    std::string doa_points_spec;
+    std::optional<float> calibrate_single_yaw;
 
-    luma::algo::DoaYawConfig map_cfg{};
+    luma::algo::DoaYawConfig cli_cfg{};
+    bool zero_offset_set = false;
+    bool sign_set = false;
+    bool mount_mode_set = false;
+    bool yaw_min_set = false;
+    bool yaw_max_set = false;
+    bool deadband_set = false;
+    bool max_step_set = false;
+    bool policy_set = false;
+    bool rear_margin_set = false;
+    bool max_speed_set = false;
+    bool min_dur_set = false;
     float min_score = 0.0f;
     int64_t cooldown_ms = 800;
 
@@ -203,34 +328,56 @@ int main(int argc, char** argv) {
         else if (arg == "--doa-baud") doa_baud = static_cast<uint32_t>(std::stoul(needVal("--doa-baud")));
         else if (arg == "--arm-serial") arm_serial = needVal("--arm-serial");
         else if (arg == "--arm-baud") arm_baud = static_cast<uint32_t>(std::stoul(needVal("--arm-baud")));
-        else if (arg == "--doa-zero-offset") map_cfg.zero_offset_deg = std::stof(needVal("--doa-zero-offset"));
-        else if (arg == "--doa-sign") map_cfg.angle_sign = std::stof(needVal("--doa-sign"));
-        else if (arg == "--mount-mode") {
+        else if (arg == "--doa-config") doa_config_path = needVal("--doa-config");
+        else if (arg == "--doa-points") doa_points_spec = needVal("--doa-points");
+        else if (arg == "--calibrate-single-yaw")
+            calibrate_single_yaw = std::stof(needVal("--calibrate-single-yaw"));
+        else if (arg == "--doa-zero-offset") {
+            cli_cfg.zero_offset_deg = std::stof(needVal("--doa-zero-offset"));
+            zero_offset_set = true;
+        } else if (arg == "--doa-sign") {
+            cli_cfg.angle_sign = std::stof(needVal("--doa-sign"));
+            sign_set = true;
+        } else if (arg == "--mount-mode") {
             const std::string m = needVal("--mount-mode");
-            if (m == "fixed") map_cfg.mount_mode = luma::algo::DoaMountMode::kFixedBase;
-            else if (m == "rotating") map_cfg.mount_mode = luma::algo::DoaMountMode::kRotatingArm;
+            if (m == "fixed") cli_cfg.mount_mode = luma::algo::DoaMountMode::kFixedBase;
+            else if (m == "rotating") cli_cfg.mount_mode = luma::algo::DoaMountMode::kRotatingArm;
             else {
                 std::cerr << "Invalid --mount-mode: " << m << "\n";
                 return 2;
             }
-        } else if (arg == "--yaw-min") map_cfg.min_yaw_deg = std::stof(needVal("--yaw-min"));
-        else if (arg == "--yaw-max") map_cfg.max_yaw_deg = std::stof(needVal("--yaw-max"));
-        else if (arg == "--deadband-deg") map_cfg.deadband_deg = std::stof(needVal("--deadband-deg"));
-        else if (arg == "--max-step-deg") map_cfg.max_step_deg = std::stof(needVal("--max-step-deg"));
-        else if (arg == "--out-of-range") {
+            mount_mode_set = true;
+        } else if (arg == "--yaw-min") {
+            cli_cfg.min_yaw_deg = std::stof(needVal("--yaw-min"));
+            yaw_min_set = true;
+        } else if (arg == "--yaw-max") {
+            cli_cfg.max_yaw_deg = std::stof(needVal("--yaw-max"));
+            yaw_max_set = true;
+        } else if (arg == "--deadband-deg") {
+            cli_cfg.deadband_deg = std::stof(needVal("--deadband-deg"));
+            deadband_set = true;
+        } else if (arg == "--max-step-deg") {
+            cli_cfg.max_step_deg = std::stof(needVal("--max-step-deg"));
+            max_step_set = true;
+        } else if (arg == "--out-of-range") {
             const std::string p = needVal("--out-of-range");
-            if (p == "clamp") map_cfg.out_of_range_policy = luma::algo::DoaOutOfRangePolicy::kClamp;
-            else if (p == "reject") map_cfg.out_of_range_policy = luma::algo::DoaOutOfRangePolicy::kReject;
+            if (p == "clamp") cli_cfg.out_of_range_policy = luma::algo::DoaOutOfRangePolicy::kClamp;
+            else if (p == "reject") cli_cfg.out_of_range_policy = luma::algo::DoaOutOfRangePolicy::kReject;
             else {
                 std::cerr << "Invalid --out-of-range: " << p << "\n";
                 return 2;
             }
-        } else if (arg == "--reject-rear-margin")
-            map_cfg.reject_rear_margin_deg = std::stof(needVal("--reject-rear-margin"));
-        else if (arg == "--max-speed-dps")
-            map_cfg.max_yaw_speed_deg_per_sec = std::stof(needVal("--max-speed-dps"));
-        else if (arg == "--min-duration-ms")
-            map_cfg.min_duration_ms = static_cast<uint16_t>(std::stoul(needVal("--min-duration-ms")));
+            policy_set = true;
+        } else if (arg == "--reject-rear-margin") {
+            cli_cfg.reject_rear_margin_deg = std::stof(needVal("--reject-rear-margin"));
+            rear_margin_set = true;
+        } else if (arg == "--max-speed-dps") {
+            cli_cfg.max_yaw_speed_deg_per_sec = std::stof(needVal("--max-speed-dps"));
+            max_speed_set = true;
+        } else if (arg == "--min-duration-ms") {
+            cli_cfg.min_duration_ms = static_cast<uint16_t>(std::stoul(needVal("--min-duration-ms")));
+            min_dur_set = true;
+        }
         else if (arg == "--min-score") min_score = std::stof(needVal("--min-score"));
         else if (arg == "--cooldown-ms") cooldown_ms = std::stoll(needVal("--cooldown-ms"));
         else if (arg == "--wake-phrase") wake_phrase = needVal("--wake-phrase");
@@ -259,6 +406,37 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
 
+    // 0. 加载 DOA 标定配置文件（显式 CLI 参数优先级高于配置文件）
+    luma::algo::DoaYawConfig map_cfg{};
+    const bool explicit_cfg = !doa_config_path.empty();
+    const std::string load_cfg_path =
+        explicit_cfg ? doa_config_path : resolveAutoDoaConfigPath();
+    if (!load_cfg_path.empty()) {
+        luma::algo::DoaYawConfig file_cfg{};
+        const auto lst = luma::algo::DoaYawMapper::loadConfigFromFile(load_cfg_path, file_cfg);
+        if (lst.ok()) {
+            map_cfg = file_cfg;
+            std::cout << "[DOA-CFG] Loaded " << load_cfg_path
+                      << " (zero_offset=" << map_cfg.zero_offset_deg
+                      << " sign=" << map_cfg.angle_sign << ")\n";
+        } else if (explicit_cfg && mode != "calibrate") {
+            std::cerr << "[FAIL] Failed to load --doa-config " << load_cfg_path << ": "
+                      << lst.message << "\n";
+            return 1;
+        }
+    }
+    if (zero_offset_set) map_cfg.zero_offset_deg = cli_cfg.zero_offset_deg;
+    if (sign_set) map_cfg.angle_sign = cli_cfg.angle_sign;
+    if (mount_mode_set) map_cfg.mount_mode = cli_cfg.mount_mode;
+    if (yaw_min_set) map_cfg.min_yaw_deg = cli_cfg.min_yaw_deg;
+    if (yaw_max_set) map_cfg.max_yaw_deg = cli_cfg.max_yaw_deg;
+    if (deadband_set) map_cfg.deadband_deg = cli_cfg.deadband_deg;
+    if (max_step_set) map_cfg.max_step_deg = cli_cfg.max_step_deg;
+    if (policy_set) map_cfg.out_of_range_policy = cli_cfg.out_of_range_policy;
+    if (rear_margin_set) map_cfg.reject_rear_margin_deg = cli_cfg.reject_rear_margin_deg;
+    if (max_speed_set) map_cfg.max_yaw_speed_deg_per_sec = cli_cfg.max_yaw_speed_deg_per_sec;
+    if (min_dur_set) map_cfg.min_duration_ms = cli_cfg.min_duration_ms;
+
     // 强制将软限位约束在硬件 SafetyGuard 硬红线 [-115°, +28°] 内
     const luma::safety::SafetyGuard guard{};
     const auto& lim = guard.limits();
@@ -269,6 +447,40 @@ int main(int argc, char** argv) {
         map_cfg.min_yaw_deg = std::max(map_cfg.min_yaw_deg, lim.id1_min_deg);
         map_cfg.max_yaw_deg = std::min(map_cfg.max_yaw_deg, lim.id1_max_deg);
     }
+
+    // Mode 0: 批量离线多方位标定拟合（无需打开串口，直接拟合保存 config/doa_calibration.cfg）
+    if (mode == "calibrate" && !doa_points_spec.empty()) {
+        std::vector<luma::algo::DoaCalibrationSample> samples;
+        if (!parseDoaPointsSpec(doa_points_spec, samples)) {
+            std::cerr << "[FAIL] Invalid --doa-points format, expected \"raw1,yaw1;raw2,yaw2;...\"\n";
+            return 2;
+        }
+        const float fixed_sign = sign_set ? cli_cfg.angle_sign : 0.0f;
+        luma::algo::DoaCalibrationStats cstats{};
+        const auto cst = luma::algo::DoaYawMapper::calibrateFromSamples(
+            samples, map_cfg.zero_offset_deg, map_cfg.angle_sign, &cstats, fixed_sign);
+        if (!cst.ok()) {
+            std::cerr << "[FAIL] calibrateFromSamples: " << cst.message << "\n";
+            return 1;
+        }
+        const std::string out_path =
+            explicit_cfg ? doa_config_path : std::string("config/doa_calibration.cfg");
+        if (const auto sst =
+                luma::algo::DoaYawMapper::saveConfigToFile(out_path, map_cfg, samples, &cstats);
+            !sst.ok()) {
+            std::cerr << "[FAIL] saveConfigToFile(" << out_path << "): " << sst.message << "\n";
+            return 1;
+        }
+        std::cout << "[CAL-OK] Fitted " << cstats.num_samples << " samples -> zero_offset="
+                  << std::fixed << std::setprecision(2) << cstats.zero_offset_deg
+                  << "deg sign=" << std::setprecision(1) << cstats.angle_sign
+                  << " rms=" << std::setprecision(2) << cstats.rms_error_deg
+                  << "deg max=" << cstats.max_error_deg << "deg\n"
+                  << "[CAL-OK] Saved DOA calibration config to " << out_path << "\n";
+        printMultiAnglePreview(luma::algo::DoaYawMapper(map_cfg), guard);
+        return 0;
+    }
+
     const luma::algo::DoaYawMapper mapper(map_cfg);
 
     // 1. 启动聆构 R1 DOA 串口源
@@ -330,6 +542,173 @@ int main(int argc, char** argv) {
                   << "[IMPORTANT] Please power-cycle the 6-mic array so \"" << wake_phrase
                   << "\" takes effect (retained across power-off).\n";
         return 0;
+    }
+
+    // Mode A2: 实机零运动声学标定（支持固定喇叭单角度 --calibrate-single-yaw 或交互多方位采集）
+    if (mode == "calibrate") {
+        std::vector<luma::algo::DoaCalibrationSample> samples;
+        if (calibrate_single_yaw.has_value()) {
+            const float target_yaw = *calibrate_single_yaw;
+            std::cout << "[CAL] Single-direction calibration at target_yaw=" << target_yaw
+                      << "deg (rounds=" << rounds << ")...\n";
+#if defined(LUMA_HAS_ALSA) && defined(LUMA_HAS_SHERPA_ONNX)
+            std::unique_ptr<luma::execution::AsyncTtsSpeaker> cal_speaker;
+            if (!tts_model_dir.empty()) {
+                auto tts_engine = std::make_shared<luma::execution::SherpaTtsEngine>();
+                luma::execution::SherpaTtsConfig scfg{};
+                scfg.model_dir = tts_model_dir;
+                scfg.num_threads = tts_threads;
+                scfg.speed = tts_speed;
+                if (const auto st = tts_engine->init(scfg); !st.ok()) {
+                    std::cerr << "[FAIL] SherpaTtsEngine::init: " << st.message << "\n";
+                    doa_src.stop();
+                    return 1;
+                }
+                auto play_dev = std::make_shared<luma::hal::AlsaAudioDevice>();
+                luma::execution::AsyncTtsConfig tcfg{};
+                tcfg.audio_cfg.device_name = tts_device;
+                tcfg.audio_cfg.enable_es8388_i2c_fix = false;
+                tcfg.gain = tts_gain;
+                tcfg.close_when_idle = true;
+                cal_speaker =
+                    std::make_unique<luma::execution::AsyncTtsSpeaker>(tts_engine, play_dev, tcfg);
+                if (const auto sp_st = cal_speaker->start(); !sp_st.ok()) {
+                    std::cerr << "[FAIL] AsyncTtsSpeaker::start: " << sp_st.message << "\n";
+                    doa_src.stop();
+                    return 1;
+                }
+            }
+#endif
+            for (int r = 1; r <= rounds && g_stop == 0; ++r) {
+                {
+                    std::lock_guard<std::mutex> lock(ev_mu);
+                    pending_events.clear();
+                }
+#if defined(LUMA_HAS_ALSA) && defined(LUMA_HAS_SHERPA_ONNX)
+                if (cal_speaker != nullptr) {
+                    (void)cal_speaker->enqueue(wake_phrase, false);
+                    std::cout << "[CAL " << r << "/" << rounds << "] Playing \"" << wake_phrase
+                              << "\"...\n"
+                              << std::flush;
+                } else
+#endif
+                {
+                    std::cout << "[CAL " << r << "/" << rounds << "] Say \"" << wake_phrase
+                              << "\" from yaw=" << target_yaw << "deg...\n"
+                              << std::flush;
+                }
+                std::optional<luma::perception::linggou::WakeupEvent> matched;
+                const auto deadline = luma::core::steadyNowMs() + wait_doa_ms;
+                while (g_stop == 0 && luma::core::steadyNowMs() < deadline) {
+                    std::unique_lock<std::mutex> lock(ev_mu);
+                    if (!pending_events.empty()) {
+                        matched = pending_events.front();
+                        pending_events.erase(pending_events.begin());
+                        break;
+                    }
+                    ev_cv.wait_for(lock, std::chrono::milliseconds(50));
+                }
+                if (matched.has_value()) {
+                    samples.push_back({matched->angle_deg, target_yaw});
+                    std::cout << "[CAL " << r << "/" << rounds << "] HIT raw_doa="
+                              << matched->angle_deg << "deg -> target_yaw=" << target_yaw
+                              << "deg\n";
+                } else {
+                    std::cout << "[CAL " << r << "/" << rounds << "] MISS\n";
+                }
+                if (r < rounds && g_stop == 0 && round_interval_ms > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(round_interval_ms));
+                }
+            }
+#if defined(LUMA_HAS_ALSA) && defined(LUMA_HAS_SHERPA_ONNX)
+            if (cal_speaker != nullptr) {
+                cal_speaker->stop();
+            }
+#endif
+        } else {
+            std::cout << "[CAL] Interactive multi-angle DOA calibration.\n"
+                      << "      Enter known arm base yaw in deg (e.g. 0, -30, -60, 20), then say \""
+                      << wake_phrase << "\". Type 'done' to fit & save, or 'q' to abort.\n";
+            while (g_stop == 0) {
+                std::cout << "[CAL] target_yaw_deg (or 'done'/'q'): " << std::flush;
+                std::string line;
+                if (!std::getline(std::cin, line) || line == "q") {
+                    doa_src.stop();
+                    return 1;
+                }
+                if (line == "done") {
+                    break;
+                }
+                float target_yaw = 0.0f;
+                try {
+                    target_yaw = std::stof(line);
+                } catch (...) {
+                    std::cerr << "[WARN] Invalid number: " << line << "\n";
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(ev_mu);
+                    pending_events.clear();
+                }
+                std::cout << "[CAL] Listening for \"" << wake_phrase << "\" (timeout "
+                          << wait_doa_ms << "ms)...\n"
+                          << std::flush;
+                std::optional<luma::perception::linggou::WakeupEvent> matched;
+                const auto deadline = luma::core::steadyNowMs() + wait_doa_ms;
+                while (g_stop == 0 && luma::core::steadyNowMs() < deadline) {
+                    std::unique_lock<std::mutex> lock(ev_mu);
+                    if (!pending_events.empty()) {
+                        matched = pending_events.front();
+                        pending_events.erase(pending_events.begin());
+                        break;
+                    }
+                    ev_cv.wait_for(lock, std::chrono::milliseconds(50));
+                }
+                if (!matched.has_value()) {
+                    std::cerr << "[WARN] No wakeup received, try again.\n";
+                    continue;
+                }
+                samples.push_back({matched->angle_deg, target_yaw});
+                std::cout << "[CAL] Recorded sample #" << samples.size()
+                          << ": raw_doa=" << matched->angle_deg
+                          << "deg -> target_yaw=" << target_yaw << "deg\n";
+            }
+        }
+
+        doa_src.stop();
+        if (samples.empty()) {
+            std::cerr << "[FAIL] No DOA calibration samples recorded.\n";
+            return 1;
+        }
+        const float fixed_sign =
+            (sign_set || calibrate_single_yaw.has_value()) ? map_cfg.angle_sign : 0.0f;
+        luma::algo::DoaCalibrationStats cstats{};
+        const auto cst = luma::algo::DoaYawMapper::calibrateFromSamples(
+            samples, map_cfg.zero_offset_deg, map_cfg.angle_sign, &cstats, fixed_sign);
+        if (!cst.ok()) {
+            std::cerr << "[FAIL] calibrateFromSamples: " << cst.message << "\n";
+            return 1;
+        }
+        const std::string out_path =
+            explicit_cfg ? doa_config_path : std::string("config/doa_calibration.cfg");
+        if (const auto sst =
+                luma::algo::DoaYawMapper::saveConfigToFile(out_path, map_cfg, samples, &cstats);
+            !sst.ok()) {
+            std::cerr << "[FAIL] saveConfigToFile(" << out_path << "): " << sst.message << "\n";
+            return 1;
+        }
+        std::cout << "[CAL-OK] Fitted " << cstats.num_samples << " samples -> zero_offset="
+                  << std::fixed << std::setprecision(2) << cstats.zero_offset_deg
+                  << "deg sign=" << std::setprecision(1) << cstats.angle_sign
+                  << " rms=" << std::setprecision(2) << cstats.rms_error_deg
+                  << "deg max=" << cstats.max_error_deg << "deg\n"
+                  << "[CAL-OK] Saved DOA calibration config to " << out_path << "\n";
+        printMultiAnglePreview(luma::algo::DoaYawMapper(map_cfg), guard);
+        return 0;
+    }
+
+    if (!execute) {
+        printMultiAnglePreview(mapper, guard);
     }
 
     // 2. 按需连接 NexArm（listen 或 --no-arm 不开机械臂串口）
@@ -430,14 +809,15 @@ int main(int argc, char** argv) {
             return;
         }
         if (execute && arm_driver != nullptr) {
-            int16_t actual_pulse = plan.target_id1_pulse;
+            int16_t actual_pulse = plan.current_id1_pulse;
             int16_t pulse_err = 0;
-            const bool ok = executeSafeId1Turn(*arm_driver, plan.target_id1_pulse,
-                                               plan.duration_ms, actual_pulse, pulse_err);
+            const bool ok = executeSafeId1Turn(*arm_driver, plan.current_id1_pulse,
+                                               plan.target_id1_pulse, plan.duration_ms,
+                                               actual_pulse, pulse_err);
             ++total_moves_executed;
+            current_yaw_deg = luma::algo::DoaYawMapper::pulseToYawDeg(actual_pulse);
             if (ok) {
                 ++total_readback_ok;
-                current_yaw_deg = luma::algo::DoaYawMapper::pulseToYawDeg(actual_pulse);
                 std::cout << "[EXEC-OK] ID1 actual=" << actual_pulse
                           << " (yaw=" << std::fixed << std::setprecision(1) << current_yaw_deg
                           << "deg, err=" << pulse_err << " pulses)\n"
@@ -614,10 +994,17 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(hold_ms));
         }
         std::cout << "[RETURN] Returning ID1 to origin pulse=" << origin_state.servo_pulses[0]
-                  << " (1200ms)...\n";
-        int16_t actual_p = 0;
+                  << " (1200ms)...\n"
+                  << std::flush;
+        const int16_t cur_p = luma::algo::DoaYawMapper::yawDegToPulse(current_yaw_deg);
+        int16_t actual_p = cur_p;
         int16_t err_p = 0;
-        (void)executeSafeId1Turn(*arm_driver, origin_state.servo_pulses[0], 1200, actual_p, err_p);
+        if (executeSafeId1Turn(*arm_driver, cur_p, origin_state.servo_pulses[0], 1200, actual_p,
+                               err_p)) {
+            std::cout << "[RETURN-OK] ID1 actual=" << actual_p << " (err=" << err_p
+                      << " pulses)\n"
+                      << std::flush;
+        }
     }
 
     const auto ds = doa_src.stats();
