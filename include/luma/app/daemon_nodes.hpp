@@ -48,6 +48,22 @@ struct MotionDaemonConfig {
     uint32_t relay_baud = 9600;
     safety::SafetyLimits safety_limits{};
     algo::VisualServoConfig servo_cfg{};
+
+    // kLookAtYaw 闭环读回与低力矩姿态护栏参数（ISS-015/016/017）
+    float look_at_max_radius_mm = execution::NexArmDriver::kLowTorqueFoldbackMaxRadiusMm;
+    int64_t look_at_settle_ms = 250;
+    int16_t look_at_max_pulse_err = 35;
+    int look_at_max_attempts = 2;
+    int look_at_readback_timeout_ms = 1000;
+    std::shared_ptr<hal::ITransport> arm_transport_override;
+};
+
+struct MotionDaemonStats {
+    uint64_t look_at_cmds = 0;
+    uint64_t look_at_foldbacks = 0;
+    uint64_t look_at_retries = 0;
+    uint64_t look_at_readback_ok = 0;
+    uint64_t look_at_readback_fail = 0;
 };
 
 class MotionDaemon final {
@@ -63,6 +79,7 @@ public:
     bool isRunning() const noexcept { return running_.load(std::memory_order_acquire); }
 
     core::UdsHubStats hubStats() const { return hub_.stats(); }
+    MotionDaemonStats motionStats() const;
     bool isBrainFaultLatched() const noexcept { return watchdog_.isBrainFaultLatched(); }
     bool isVisionDegraded() const noexcept { return watchdog_.isVisionDegraded(); }
     bool isAudioDegraded() const noexcept { return watchdog_.isAudioDegraded(); }
@@ -78,11 +95,13 @@ private:
     core::UdsHub hub_;
     MotionWatchdog watchdog_;
 
-    std::unique_ptr<hal::PosixSerialTransport> arm_serial_;
+    std::shared_ptr<hal::ITransport> arm_transport_;
     std::unique_ptr<execution::NexArmDriver> arm_driver_;
     std::shared_ptr<hal::PosixSerialTransport> relay_serial_;
     std::unique_ptr<hal::LcusRelayLight> relay_;
     std::shared_ptr<IArmExecutor> executor_;
+    std::shared_ptr<MotionDaemonStats> motion_stats_ = std::make_shared<MotionDaemonStats>();
+    mutable std::mutex motion_stats_mu_;
 
     std::mutex exec_mu_;
     std::atomic<bool> tracking_active_{false};

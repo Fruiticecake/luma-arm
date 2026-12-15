@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #include "luma/core/types.hpp"
 
@@ -79,6 +82,19 @@ struct DoaYawPlan {
     uint16_t duration_ms = 600;
 };
 
+struct DoaCalibrationSample {
+    float raw_doa_deg = 0.0f;     // R1 原始上报 DOA 角度 [0, 360)
+    float target_yaw_deg = 0.0f;  // 对应机械臂基座真实目标偏航角 (-180, +180]
+};
+
+struct DoaCalibrationStats {
+    std::size_t num_samples = 0;
+    float zero_offset_deg = 0.0f;
+    float angle_sign = -1.0f;
+    float rms_error_deg = 0.0f;
+    float max_error_deg = 0.0f;
+};
+
 // ============================================================================
 // DoaYawMapper：声源 DOA 方位角 -> NexArm 底座 ID1 安全偏航规划器（纯数学零 I/O）
 // 注意：规划产出的 target_id1_pulse 仍必须经 safety::SafetyGuard::validateSingleServo 终审！
@@ -102,6 +118,31 @@ public:
     static float pulseToYawDeg(int16_t pulse,
                                int16_t center_pulse = 2048,
                                float pulses_per_deg = 11.3667f) noexcept;
+
+    // 作用：根据多组 (raw_doa_deg, target_yaw_deg) 标定样本求解零偏与极性。
+    // fixed_sign == 0 时自动在 {-1, +1} 中选 RMS 误差最小者（单点标定默认保留 -1.0）。
+    static core::Status calibrateFromSamples(const std::vector<DoaCalibrationSample>& samples,
+                                             float& out_zero_offset_deg,
+                                             float& out_angle_sign,
+                                             DoaCalibrationStats* out_stats = nullptr,
+                                             float fixed_sign = 0.0f);
+
+    // 作用：序列化/反序列化 DOA 标定配置（格式仿照 config/desk_homography.cfg）。
+    static std::string serializeConfig(const DoaYawConfig& cfg,
+                                       const std::vector<DoaCalibrationSample>& samples = {},
+                                       const DoaCalibrationStats* stats = nullptr);
+    static core::Status loadConfigFromText(
+        const std::string& text,
+        DoaYawConfig& out_cfg,
+        std::vector<DoaCalibrationSample>* out_samples = nullptr);
+    static core::Status saveConfigToFile(const std::string& path,
+                                         const DoaYawConfig& cfg,
+                                         const std::vector<DoaCalibrationSample>& samples = {},
+                                         const DoaCalibrationStats* stats = nullptr);
+    static core::Status loadConfigFromFile(
+        const std::string& path,
+        DoaYawConfig& out_cfg,
+        std::vector<DoaCalibrationSample>* out_samples = nullptr);
 
     // 作用：根据原始 DOA 角度与当前机械臂底座偏航角，规划安全转向脉冲与时长。
     DoaYawPlan planTurn(float raw_doa_deg, float current_yaw_deg) const noexcept;

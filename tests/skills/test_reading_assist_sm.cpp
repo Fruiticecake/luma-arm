@@ -447,4 +447,40 @@ LUMA_TEST(R09_BookPriorityHoldsLampWithoutPersonAndExitsAfter18s) {
     LUMA_EXPECT_EQ(strict_sm.onTick(14000).curr_state, ReadingState::kRetreating);
 }
 
+// ----------------------------------------------------------------------------
+// R10: kOrienting 期间再次收到合法 DOA 唤醒可平滑改向，越界角度保持拦截
+// ----------------------------------------------------------------------------
+LUMA_TEST(R10_ReorientDuringOrientingOnFreshValidDoaWake) {
+    SafetyGuard guard;
+    ReadingAssistSM sm(guard);
+
+    auto out1 = sm.onVoiceCommand({1000, VoiceCommandType::kWake, true, -30.0f});
+    LUMA_EXPECT_EQ(out1.curr_state, ReadingState::kOrienting);
+    const auto* look1 = findAction(out1.cmds, SkillAction::kLookAtYaw);
+    LUMA_EXPECT_TRUE(look1 != nullptr);
+    if (look1 != nullptr) {
+        LUMA_EXPECT_TRUE(std::fabs(look1->target_yaw_deg - (-30.0f)) < 1e-3f);
+    }
+
+    // 寻人途中在另一方向再次唤醒 -> 下发新目标偏航 -65° 并刷新超时起点
+    auto out2 = sm.onVoiceCommand({8000, VoiceCommandType::kWake, true, -65.0f});
+    LUMA_EXPECT_EQ(out2.curr_state, ReadingState::kOrienting);
+    const auto* look2 = findAction(out2.cmds, SkillAction::kLookAtYaw);
+    LUMA_EXPECT_TRUE(look2 != nullptr);
+    if (look2 != nullptr) {
+        LUMA_EXPECT_TRUE(std::fabs(look2->target_yaw_deg - (-65.0f)) < 1e-3f);
+    }
+
+    // 越界 +45° 不得在 kOrienting 再次发令
+    auto out3 = sm.onVoiceCommand({9000, VoiceCommandType::kWake, true, 45.0f});
+    LUMA_EXPECT_EQ(out3.curr_state, ReadingState::kOrienting);
+    LUMA_EXPECT_TRUE(out3.cmds.empty());
+
+    // 超时起点已刷新到 8000ms，因此 t=19999ms 仍在 kOrienting，t=20000ms 才归位
+    LUMA_EXPECT_EQ(sm.onTick(19999).curr_state, ReadingState::kOrienting);
+    auto out4 = sm.onTick(20000);
+    LUMA_EXPECT_EQ(out4.curr_state, ReadingState::kIdle);
+    LUMA_EXPECT_TRUE(hasAction(out4.cmds, SkillAction::kHome));
+}
+
 LUMA_TEST_MAIN()

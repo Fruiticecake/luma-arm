@@ -1,3 +1,4 @@
+#include "luma/algo/doa_yaw_mapper.hpp"
 #include "luma/algo/global_hand_eye.hpp"
 #include "luma/algo/visual_servo.hpp"
 #include "luma/app/inproc_app.hpp"
@@ -13,6 +14,7 @@
 #endif
 #include "luma/hal/posix_serial_transport.hpp"
 #include "luma/perception/kws_engine.hpp"
+#include "luma/perception/linggou_doa_source.hpp"
 #include "luma/perception/mjpeg_stream_server.hpp"
 #include "luma/perception/rknn_yolov5_detector.hpp"
 #include "luma/perception/vision_types.hpp"
@@ -169,7 +171,8 @@ public:
                    ServoPolicyConfig policy_cfg,
                    bool execute,
                    bool keep_target_on_approach,
-                   luma::core::ArmPose initial_pose)
+                   luma::core::ArmPose initial_pose,
+                   int16_t initial_id1_pulse = 2048)
         : driver_(driver),
           relay_(relay),
           speaker_(speaker),
@@ -179,7 +182,8 @@ public:
           execute_(execute),
           keep_target_on_approach_(keep_target_on_approach),
           comfort_park_pose_(initial_pose),
-          pose_(initial_pose) {}
+          pose_(initial_pose),
+          current_id1_pulse_(initial_id1_pulse) {}
 
     void setBookInView(bool visible) noexcept {
         book_in_view_.store(visible, std::memory_order_release);
@@ -187,6 +191,36 @@ public:
 
     void setWristPersonInView(bool visible) noexcept {
         wrist_person_in_view_.store(visible, std::memory_order_release);
+    }
+
+    void markDoaWakeOrient(luma::core::SteadyMs now_ms, float target_yaw_deg) noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        last_doa_wake_ms_ = now_ms;
+        last_doa_target_yaw_deg_ = target_yaw_deg;
+    }
+
+    bool recentDoaOrient(luma::core::SteadyMs now_ms,
+                         int64_t window_ms,
+                         float& out_yaw_deg) const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (last_doa_wake_ms_ <= 0 || (now_ms - last_doa_wake_ms_) > window_ms) {
+            return false;
+        }
+        out_yaw_deg = last_doa_target_yaw_deg_;
+        return true;
+    }
+
+    float currentYawDeg() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return luma::algo::DoaYawMapper::pulseToYawDeg(current_id1_pulse_);
+    }
+
+    uint64_t lookAtOkCount() const noexcept {
+        return look_at_ok_.load(std::memory_order_acquire);
+    }
+
+    uint64_t lookAtFailCount() const noexcept {
+        return look_at_fail_.load(std::memory_order_acquire);
     }
 
     void setCuriosityActiveProbe(std::function<bool()> fn) {
@@ -254,8 +288,11 @@ public:
                         out_ack.state = luma::core::CmdAckState::kRejected;
                         return drv_st;
                     }
+                    torque_enabled_ = true;
                 }
                 pose_ = target;
+                current_id1_pulse_ = luma::algo::DoaYawMapper::yawDegToPulse(
+                    luma::safety::SafetyGuard::computeBaseYawDeg(pose_.x_mm, pose_.y_mm));
                 std::cout << "[CMD] kMovePose X=" << pose_.x_mm << " Y=" << pose_.y_mm
                           << " Z=" << pose_.z_mm << " Pitch=" << pose_.pitch_deg
                           << " Roll=" << pose_.roll_deg
@@ -263,8 +300,12 @@ public:
                 break;
             }
             case luma::core::SkillAction::kLookAtYaw: {
-                // 仅在非好奇探索态才因视野有书短路，确保合书交棒后能真实左右巡检寻人
-                if (!in_curiosity && book_in_view_.load(std::memory_order_acquire)) {
+                const luma::core::SteadyMs now_look_ms = luma::core::steadyNowMs();
+                const bool fresh_doa_wake =
+                    (last_doa_wake_ms_ > 0 && (now_look_ms - last_doa_wake_ms_) <= 2500);
+                // 仅在非好奇探索态且非显式 DOA 语音唤醒时，才因视野已有书短路保持
+                if (!in_curiosity && !fresh_doa_wake &&
+                    book_in_view_.load(std::memory_order_acquire)) {
                     std::cout << "[CMD] kLookAtYaw (book already in view, holding pose)\n";
                     break;
                 }
@@ -274,9 +315,15 @@ public:
                         bool lift_ok = true;
                         if (execute_ && driver_ != nullptr) {
                             lift_ok = driver_->moveToPose(lift_pose, 900).ok();
+                            if (lift_ok) {
+                                torque_enabled_ = true;
+                            }
                         }
                         if (lift_ok) {
                             pose_ = lift_pose;
+                            current_id1_pulse_ = luma::algo::DoaYawMapper::yawDegToPulse(
+                                luma::safety::SafetyGuard::computeBaseYawDeg(pose_.x_mm,
+                                                                             pose_.y_mm));
                             curiosity_lifted_ = true;
                             std::cout << "[CMD] kLookAtYaw curiosity pitch-lift -> X="
                                       << pose_.x_mm << " Y=" << pose_.y_mm
@@ -288,25 +335,201 @@ public:
                         }
                     }
                 }
-                const int raw_pulse =
-                    2048 + static_cast<int>(std::lround(cmd.target_yaw_deg * 11.3667f));
-                const int16_t pulse = static_cast<int16_t>(raw_pulse);
-                const auto st = guard_.validateSingleServo(1, pulse, 800);
+                if (!std::isfinite(cmd.target_yaw_deg)) {
+                    out_ack.result = luma::core::ErrorCode::kSafetyViolation;
+                    out_ack.safety_code = luma::core::SafetyViolationCode::kBaseYawLimit;
+                    out_ack.state = luma::core::CmdAckState::kRejected;
+                    return luma::core::Status::Error(luma::core::ErrorCode::kSafetyViolation,
+                                                     "Non-finite target_yaw_deg");
+                }
+                const int16_t pulse = luma::algo::DoaYawMapper::yawDegToPulse(cmd.target_yaw_deg);
+                const uint16_t base_dur_ms = (cmd.duration_ms >= 200U) ? cmd.duration_ms : 800U;
+                const auto st = guard_.validateSingleServo(1, pulse, base_dur_ms);
                 if (!st.ok()) {
                     out_ack.result = st.code;
+                    out_ack.safety_code = luma::core::SafetyViolationCode::kBaseYawLimit;
                     out_ack.state = luma::core::CmdAckState::kRejected;
                     return st;
                 }
-                if (execute_ && driver_ != nullptr) {
-                    const auto drv_st = driver_->moveSingleServo(1, pulse, 800);
+                if (!execute_ || driver_ == nullptr) {
+                    current_id1_pulse_ = pulse;
+                    std::cout << "[CMD] kLookAtYaw deg=" << std::fixed << std::setprecision(1)
+                              << cmd.target_yaw_deg << " pulse=" << pulse
+                              << " dur=" << base_dur_ms << "ms [DRY]\n"
+                              << std::flush;
+                    break;
+                }
+
+                // 避让 USB 喇叭播报窗（防 ISS-016 同 Hub 串口丢包）
+                if (speaker_ != nullptr && speaker_->isSpeaking()) {
+                    const auto wait_end = luma::core::steadyNowMs() + 1500;
+                    while (speaker_->isSpeaking() && luma::core::steadyNowMs() < wait_end &&
+                           g_stop == 0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    }
+                }
+
+                // 1) 读回 0x0B 同步真实位姿 + 低力矩姿态护栏（ISS-015：R <= 250mm）
+                luma::core::ArmStateMsg cur_state{};
+                if (readArmStateRetry(cur_state, 2)) {
+                    pose_ = cur_state.gripper_pose;
+                    current_id1_pulse_ = cur_state.servo_pulses[0];
+                }
+                const float reach_mm =
+                    luma::safety::SafetyGuard::computeHorizontalRadiusMm(pose_.x_mm, pose_.y_mm);
+                if (reach_mm > luma::execution::NexArmDriver::kLowTorqueFoldbackMaxRadiusMm) {
+                    luma::core::ArmPose fold = pose_;
+                    const float scale = 220.0f / std::max(reach_mm, 1e-3f);
+                    fold.x_mm = pose_.x_mm * scale;
+                    fold.y_mm = pose_.y_mm * scale;
+                    fold.z_mm = std::clamp(pose_.z_mm, 150.0f, 260.0f);
+                    fold.pitch_deg = std::clamp(pose_.pitch_deg, -65.0f, -25.0f);
+                    fold.roll_deg = 0.0f;
+                    if (!guard_.validatePose(fold, 1000).ok()) {
+                        fold = comfort_park_pose_;
+                        if (!guard_.validatePose(fold, 1000).ok()) {
+                            fold = luma::core::ArmPose{130.0f, 0.0f, 180.0f, -35.0f, 0.0f, -30.0f};
+                        }
+                    }
+                    std::cout << "[CMD] kLookAtYaw reach=" << reach_mm
+                              << "mm > 250mm -> foldback (" << fold.x_mm << "," << fold.y_mm << ","
+                              << fold.z_mm << ")\n"
+                              << std::flush;
+                    const auto fst = driver_->foldbackToSafePose(fold, 1000);
+                    if (!fst.ok()) {
+                        out_ack.result = fst.code;
+                        out_ack.state = luma::core::CmdAckState::kRejected;
+                        return fst;
+                    }
+                    torque_enabled_ = true;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+                    luma::core::ArmStateMsg folded{};
+                    if (readArmStateRetry(folded, 2)) {
+                        pose_ = folded.gripper_pose;
+                        current_id1_pulse_ = folded.servo_pulses[0];
+                    } else {
+                        pose_ = fold;
+                    }
+                }
+
+                // 2) ISS-017：单舵机 0x33 需前置 0x3D 力矩使能
+                if (!torque_enabled_) {
+                    const auto tq_st = driver_->setTorque(true);
+                    if (!tq_st.ok()) {
+                        out_ack.result = tq_st.code;
+                        out_ack.state = luma::core::CmdAckState::kRejected;
+                        return tq_st;
+                    }
+                    torque_enabled_ = true;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                }
+
+                // 3) 按 <= 45 deg/s 平滑限速计算时长，并执行闭环 0x0B 读回 + 失配一次重试
+                const float delta_deg = std::fabs(
+                    luma::algo::DoaYawMapper::pulseToYawDeg(pulse) -
+                    luma::algo::DoaYawMapper::pulseToYawDeg(current_id1_pulse_));
+                const uint16_t speed_dur_ms = static_cast<uint16_t>(std::clamp<long>(
+                    std::lround(static_cast<double>(delta_deg) / 45.0 * 1000.0), 600L, 3000L));
+                const uint16_t dur_ms = std::max(base_dur_ms, speed_dur_ms);
+
+                constexpr int16_t kMaxPulseErr = 35;
+                constexpr int16_t kMinProgressPulses = 6;
+                constexpr int64_t kPollStepMs = 300;
+                const int64_t delta_pulses =
+                    std::abs(static_cast<int>(pulse) - static_cast<int>(current_id1_pulse_));
+                const int64_t extra_slew_budget_ms =
+                    std::clamp<int64_t>(delta_pulses * 14, 1500, 12000);
+                bool arrived = false;
+                int16_t attempt_start = current_id1_pulse_;
+                int16_t actual_pulse = current_id1_pulse_;
+                int16_t pulse_err = 0;
+
+                for (int attempt = 1; attempt <= 2; ++attempt) {
+                    const auto drv_st = driver_->moveSingleServo(1, pulse, dur_ms);
                     if (!drv_st.ok()) {
                         out_ack.result = drv_st.code;
                         out_ack.state = luma::core::CmdAckState::kRejected;
+                        look_at_fail_.fetch_add(1, std::memory_order_relaxed);
                         return drv_st;
                     }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(dur_ms + 250U));
+                    luma::core::ArmStateMsg rd{};
+                    if (readArmStateRetry(rd, 3)) {
+                        pose_ = rd.gripper_pose;
+                        actual_pulse = rd.servo_pulses[0];
+                        current_id1_pulse_ = actual_pulse;
+                        pulse_err = static_cast<int16_t>(std::abs(actual_pulse - pulse));
+                        if (pulse_err <= kMaxPulseErr) {
+                            arrived = true;
+                            std::cout << "[CMD] kLookAtYaw OK deg=" << std::fixed
+                                      << std::setprecision(1) << cmd.target_yaw_deg
+                                      << " target=" << pulse << " actual=" << actual_pulse
+                                      << " err=" << pulse_err << " attempt=" << attempt
+                                      << " [EXEC]\n"
+                                      << std::flush;
+                            break;
+                        }
+                        const int16_t initial_err =
+                            static_cast<int16_t>(std::abs(attempt_start - pulse));
+                        if (pulse_err + kMinProgressPulses <= initial_err) {
+                            int16_t best_err = pulse_err;
+                            int stalled_polls = 0;
+                            const auto poll_deadline =
+                                luma::core::steadyNowMs() + extra_slew_budget_ms;
+                            while (g_stop == 0 && luma::core::steadyNowMs() < poll_deadline) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(kPollStepMs));
+                                luma::core::ArmStateMsg prd{};
+                                if (!readArmStateRetry(prd, 2)) {
+                                    continue;
+                                }
+                                pose_ = prd.gripper_pose;
+                                actual_pulse = prd.servo_pulses[0];
+                                current_id1_pulse_ = actual_pulse;
+                                pulse_err = static_cast<int16_t>(std::abs(actual_pulse - pulse));
+                                if (pulse_err <= kMaxPulseErr) {
+                                    arrived = true;
+                                    break;
+                                }
+                                if (pulse_err + kMinProgressPulses <= best_err) {
+                                    best_err = pulse_err;
+                                    stalled_polls = 0;
+                                } else {
+                                    ++stalled_polls;
+                                    if (stalled_polls >= 2) {
+                                        break;
+                                    }
+                                }
+                            }
+                            if (arrived) {
+                                std::cout << "[CMD] kLookAtYaw OK deg=" << std::fixed
+                                          << std::setprecision(1) << cmd.target_yaw_deg
+                                          << " target=" << pulse << " actual=" << actual_pulse
+                                          << " err=" << pulse_err << " attempt=" << attempt
+                                          << " [EXEC]\n"
+                                          << std::flush;
+                                break;
+                            }
+                        }
+                        attempt_start = actual_pulse;
+                        std::cerr << "[WARN] kLookAtYaw readback mismatch attempt=" << attempt
+                                  << " target=" << pulse << " actual=" << actual_pulse
+                                  << " err=" << pulse_err << "\n"
+                                  << std::flush;
+                    } else {
+                        std::cerr << "[WARN] kLookAtYaw 0x0B readback failed attempt=" << attempt
+                                  << "\n"
+                                  << std::flush;
+                    }
                 }
-                std::cout << "[CMD] kLookAtYaw deg=" << cmd.target_yaw_deg << " pulse=" << pulse
-                          << (execute_ ? " [EXEC]" : " [DRY]") << "\n";
+                if (arrived) {
+                    look_at_ok_.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    look_at_fail_.fetch_add(1, std::memory_order_relaxed);
+                    out_ack.result = luma::core::ErrorCode::kHardwareFault;
+                    out_ack.state = luma::core::CmdAckState::kRejected;
+                    return luma::core::Status::Error(luma::core::ErrorCode::kHardwareFault,
+                                                     "kLookAtYaw readback did not converge");
+                }
                 break;
             }
             case luma::core::SkillAction::kHome: {
@@ -318,8 +541,11 @@ public:
                 }
                 if (execute_ && driver_ != nullptr) {
                     (void)driver_->moveToPose(park, 1200);
+                    torque_enabled_ = true;
                 }
                 pose_ = park;
+                current_id1_pulse_ = luma::algo::DoaYawMapper::yawDegToPulse(
+                    luma::safety::SafetyGuard::computeBaseYawDeg(pose_.x_mm, pose_.y_mm));
                 std::cout << "[CMD] kHome -> X=" << pose_.x_mm << " Y=" << pose_.y_mm
                           << " Z=" << pose_.z_mm << (execute_ ? " [EXEC]" : " [DRY]") << "\n";
                 break;
@@ -334,6 +560,7 @@ public:
                 if (execute_ && driver_ != nullptr &&
                     cmd.action == luma::core::SkillAction::kEmergencyTorqueOff) {
                     (void)driver_->setTorque(false);
+                    torque_enabled_ = false;
                 }
                 std::cout << "[CMD] STOP/ESTOP\n";
                 break;
@@ -567,6 +794,21 @@ private:
                   << " Pitch=" << pose_.pitch_deg << " (quiet locked reading hold)\n";
     }
 
+    bool readArmStateRetry(luma::core::ArmStateMsg& out_state, int max_attempts) const {
+        if (driver_ == nullptr) {
+            return false;
+        }
+        for (int i = 0; i < max_attempts; ++i) {
+            if (driver_->getCurrentState(out_state, 1000).ok()) {
+                return true;
+            }
+            if (i + 1 < max_attempts) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            }
+        }
+        return false;
+    }
+
     bool isCuriosityActive() const {
         std::function<bool()> fn;
         {
@@ -586,11 +828,17 @@ private:
     bool keep_target_on_approach_;
     std::atomic<bool> book_in_view_{false};
     std::atomic<bool> wrist_person_in_view_{false};
+    std::atomic<uint64_t> look_at_ok_{0};
+    std::atomic<uint64_t> look_at_fail_{0};
     mutable std::mutex probe_mu_;
     std::function<bool()> curiosity_probe_;
     mutable std::mutex mu_;
     luma::core::ArmPose comfort_park_pose_;
     luma::core::ArmPose pose_;
+    int16_t current_id1_pulse_ = 2048;
+    bool torque_enabled_ = false;
+    luma::core::SteadyMs last_doa_wake_ms_ = 0;
+    float last_doa_target_yaw_deg_ = 0.0f;
     uint8_t light_percent_ = 0;
     bool tracking_active_ = false;
     bool servo_locked_ = false;
@@ -681,6 +929,18 @@ void printUsage(const char* prog) {
               << "  --kws-input-gain <f>  (default 2.5)\n"
               << "  --kws-threads <N>     (default 2)\n"
               << "  --no-half-duplex-gate (disable anti-self-excitation gate during TTS)\n"
+              << "  --no-i2c-fix          (disable ES8388 i2c-7 fix, auto-off for non-ES8388 USB speakers)\n"
+              << "  --doa-serial <dev>    (optional Linggou R1 6-mic DOA UART, e.g. /dev/luma_doa)\n"
+              << "  --doa-baud <rate>     (default 115200)\n"
+              << "  --doa-config <path>   (optional DOA calibration cfg; auto-loads config/doa_calibration.cfg)\n"
+              << "  --doa-zero-offset <d> (override calibrated zero_offset_deg)\n"
+              << "  --doa-sign <+1|-1>    (override calibrated angle_sign)\n"
+              << "  --doa-yaw-min <deg>   (override soft min yaw inside [-115, +28])\n"
+              << "  --doa-yaw-max <deg>   (override soft max yaw inside [-115, +28])\n"
+              << "  --doa-rear-margin <d> (override rear blind zone reject margin, default 35.0)\n"
+              << "  --doa-min-score <f>   (override min wakeup score, 0=off)\n"
+              << "  --doa-cooldown-ms <m> (DOA wakeup cooldown ms, default 800)\n"
+              << "  --no-doa-gate         (disable half-duplex mute gate on DOA source)\n"
               << "  --global-camera <dev> (optional global eye camera, e.g. /dev/video62)\n"
               << "  --global-model <path> (optional RKNN model for global eye; defaults to --model)\n"
               << "  --global-width <W>    (default 1280)\n"
@@ -738,6 +998,19 @@ int main(int argc, char** argv) {
     float kws_input_gain = 2.5f;
     int32_t kws_threads = 2;
     bool half_duplex_gate = true;
+    bool no_i2c_fix = false;
+    std::string doa_serial;
+    uint32_t doa_baud = 115200U;
+    std::string doa_config_path;
+    luma::algo::DoaYawConfig cli_doa_cfg{};
+    bool doa_zero_set = false;
+    bool doa_sign_set = false;
+    bool doa_yaw_min_set = false;
+    bool doa_yaw_max_set = false;
+    bool doa_rear_margin_set = false;
+    float doa_min_score = 0.0f;
+    int64_t doa_cooldown_ms = 800;
+    bool doa_gate_enabled = true;
     int width = 640;
     int height = 480;
     int rotate_deg = 0;
@@ -799,6 +1072,30 @@ int main(int argc, char** argv) {
         else if (arg == "--kws-input-gain") kws_input_gain = std::stof(needVal("--kws-input-gain"));
         else if (arg == "--kws-threads") kws_threads = std::stoi(needVal("--kws-threads"));
         else if (arg == "--no-half-duplex-gate") half_duplex_gate = false;
+        else if (arg == "--no-i2c-fix") no_i2c_fix = true;
+        else if (arg == "--doa-serial") doa_serial = needVal("--doa-serial");
+        else if (arg == "--doa-baud")
+            doa_baud = static_cast<uint32_t>(std::stoul(needVal("--doa-baud")));
+        else if (arg == "--doa-config") doa_config_path = needVal("--doa-config");
+        else if (arg == "--doa-zero-offset") {
+            cli_doa_cfg.zero_offset_deg = std::stof(needVal("--doa-zero-offset"));
+            doa_zero_set = true;
+        } else if (arg == "--doa-sign") {
+            cli_doa_cfg.angle_sign = std::stof(needVal("--doa-sign"));
+            doa_sign_set = true;
+        } else if (arg == "--doa-yaw-min") {
+            cli_doa_cfg.min_yaw_deg = std::stof(needVal("--doa-yaw-min"));
+            doa_yaw_min_set = true;
+        } else if (arg == "--doa-yaw-max") {
+            cli_doa_cfg.max_yaw_deg = std::stof(needVal("--doa-yaw-max"));
+            doa_yaw_max_set = true;
+        } else if (arg == "--doa-rear-margin") {
+            cli_doa_cfg.reject_rear_margin_deg = std::stof(needVal("--doa-rear-margin"));
+            doa_rear_margin_set = true;
+        } else if (arg == "--doa-min-score") doa_min_score = std::stof(needVal("--doa-min-score"));
+        else if (arg == "--doa-cooldown-ms")
+            doa_cooldown_ms = std::stoll(needVal("--doa-cooldown-ms"));
+        else if (arg == "--no-doa-gate") doa_gate_enabled = false;
         else if (arg == "--global-camera") global_camera_dev = needVal("--global-camera");
         else if (arg == "--global-model") global_model_path = needVal("--global-model");
         else if (arg == "--global-width") global_width = std::stoi(needVal("--global-width"));
@@ -932,6 +1229,7 @@ int main(int argc, char** argv) {
     }
 
     luma::core::ArmPose initial_pose{140.0f, 0.0f, 165.0f, -35.0f, 0.0f, -30.0f};
+    int16_t initial_id1_pulse = 2048;
     std::unique_ptr<luma::hal::PosixSerialTransport> serial;
     std::unique_ptr<luma::execution::NexArmDriver> driver;
     if (!no_arm) {
@@ -942,9 +1240,11 @@ int main(int argc, char** argv) {
             for (int attempt = 0; attempt < 4; ++attempt) {
                 if (driver->getCurrentState(arm_state, 1000).ok()) {
                     initial_pose = arm_state.gripper_pose;
+                    initial_id1_pulse = arm_state.servo_pulses[0];
                     std::cout << "[INIT] Arm ready X=" << initial_pose.x_mm
                               << " Y=" << initial_pose.y_mm << " Z=" << initial_pose.z_mm
                               << " Pitch=" << initial_pose.pitch_deg
+                              << " ID1=" << initial_id1_pulse
                               << " V=" << arm_state.supply_mv << "mV\n";
                     break;
                 }
@@ -1006,6 +1306,9 @@ int main(int argc, char** argv) {
         auto audio_dev = std::make_shared<luma::hal::AlsaAudioDevice>();
         luma::execution::AsyncTtsConfig tcfg{};
         tcfg.audio_cfg.device_name = audio_device;
+        tcfg.audio_cfg.enable_es8388_i2c_fix =
+            !no_i2c_fix && (audio_device.find("es8388") != std::string::npos ||
+                            audio_device.find("ES8388") != std::string::npos);
         tcfg.gain = tts_gain;
         tcfg.speaking_tail_hold_ms = tts_tail_hold_ms;
         speaker = std::make_unique<luma::execution::AsyncTtsSpeaker>(tts_engine, audio_dev, tcfg);
@@ -1035,7 +1338,7 @@ int main(int argc, char** argv) {
 
     auto executor = std::make_shared<NexArmExecutor>(driver.get(), relay.get(), speaker.get(),
                                                      limits, servo_cfg, servo_policy, execute,
-                                                     true, initial_pose);
+                                                     true, initial_pose, initial_id1_pulse);
     if (!goto_spec.empty()) {
         luma::core::ArmPose gp{};
         char comma = 0;
@@ -1204,7 +1507,133 @@ int main(int argc, char** argv) {
     (void)kws_input_gain;
     (void)kws_threads;
     (void)half_duplex_gate;
+    (void)no_i2c_fix;
 #endif
+
+    // Optional Linggou R1 6-Mic DOA Serial Source (enabled when --doa-serial is set)
+    std::unique_ptr<luma::perception::LinggouDoaSource> doa_source;
+    std::atomic<uint64_t> doa_rx_count{0};
+    std::atomic<uint64_t> doa_rear_rej_count{0};
+    luma::algo::DoaYawConfig doa_map_cfg{};
+    if (!doa_serial.empty()) {
+        std::string resolved_cfg = doa_config_path;
+        if (resolved_cfg.empty()) {
+            const char* auto_paths[] = {
+                "config/doa_calibration.cfg",
+                "/root/luma-arm/config/doa_calibration.cfg",
+            };
+            for (const char* p : auto_paths) {
+                std::error_code ec;
+                if (std::filesystem::exists(p, ec) && std::filesystem::is_regular_file(p, ec)) {
+                    resolved_cfg = p;
+                    break;
+                }
+            }
+        }
+        if (!resolved_cfg.empty()) {
+            luma::algo::DoaYawConfig file_cfg{};
+            const auto lst = luma::algo::DoaYawMapper::loadConfigFromFile(resolved_cfg, file_cfg);
+            if (lst.ok()) {
+                doa_map_cfg = file_cfg;
+                std::cout << "[INIT] Loaded DOA calibration config " << resolved_cfg << "\n";
+            } else if (!doa_config_path.empty()) {
+                std::cerr << "[FAIL] Failed to load --doa-config " << resolved_cfg << ": "
+                          << lst.message << "\n";
+                app.stop();
+                mjpeg_server.stop();
+                return 1;
+            }
+        }
+        if (doa_zero_set) doa_map_cfg.zero_offset_deg = cli_doa_cfg.zero_offset_deg;
+        if (doa_sign_set) doa_map_cfg.angle_sign = cli_doa_cfg.angle_sign;
+        if (doa_yaw_min_set) doa_map_cfg.min_yaw_deg = cli_doa_cfg.min_yaw_deg;
+        if (doa_yaw_max_set) doa_map_cfg.max_yaw_deg = cli_doa_cfg.max_yaw_deg;
+        if (doa_rear_margin_set) {
+            doa_map_cfg.reject_rear_margin_deg = cli_doa_cfg.reject_rear_margin_deg;
+        }
+        doa_map_cfg.min_yaw_deg = std::max(doa_map_cfg.min_yaw_deg, limits.id1_min_deg);
+        doa_map_cfg.max_yaw_deg = std::min(doa_map_cfg.max_yaw_deg, limits.id1_max_deg);
+
+        const luma::algo::DoaYawMapper doa_mapper(doa_map_cfg);
+        auto doa_transport =
+            std::make_shared<luma::hal::PosixSerialTransport>(doa_serial, doa_baud);
+        luma::perception::LinggouDoaSourceConfig dcfg{};
+        dcfg.min_score = doa_min_score;
+        dcfg.cooldown_ms = doa_cooldown_ms;
+        dcfg.auto_handshake_ack = true;
+        doa_source =
+            std::make_unique<luma::perception::LinggouDoaSource>(std::move(doa_transport), dcfg);
+
+        if (doa_gate_enabled && half_duplex_gate && speaker != nullptr) {
+            (void)doa_source->setMuteGate(
+                [sp = speaker.get(), &self_wake_bypass_gate](luma::core::SteadyMs now_ms) {
+                    if (self_wake_bypass_gate.load(std::memory_order_acquire)) {
+                        return false;
+                    }
+                    return sp->isSpeakingOrCooling(now_ms);
+                });
+        }
+
+        const auto dst = doa_source->start(
+            [doa_mapper, &app, &executor, &speaker, &self_wake_bypass_gate, &doa_rx_count,
+             &doa_rear_rej_count](const luma::perception::linggou::WakeupEvent& ev) {
+                doa_rx_count.fetch_add(1, std::memory_order_relaxed);
+                const float cur_yaw = executor->currentYawDeg();
+                const auto plan = doa_mapper.planTurn(ev.angle_deg, cur_yaw);
+                const bool doa_usable = (plan.status == luma::algo::DoaPlanStatus::kMove ||
+                                         plan.status == luma::algo::DoaPlanStatus::kInDeadband);
+                if (!doa_usable) {
+                    doa_rear_rej_count.fetch_add(1, std::memory_order_relaxed);
+                }
+
+                std::cout << "[DOA] raw=" << std::fixed << std::setprecision(1) << ev.angle_deg
+                          << "deg rel=" << plan.relative_deg << "deg cur=" << cur_yaw
+                          << "deg -> tgt=" << plan.target_yaw_deg << "deg(ID1="
+                          << plan.target_id1_pulse << ") status="
+                          << luma::algo::doaPlanStatusName(plan.status)
+                          << " clamped=" << (plan.clamped ? 1 : 0) << " kw=\"" << ev.keyword
+                          << "\"\n"
+                          << std::flush;
+
+                luma::skills::VoiceCommandEvent vcmd{};
+                vcmd.timestamp_ms = ev.timestamp_ms;
+                vcmd.has_doa = doa_usable;
+                vcmd.doa_angle_deg = doa_usable ? plan.target_yaw_deg : 0.0f;
+
+                const auto cmd_kind = luma::perception::classifyAudioKeyword(ev.keyword);
+                if (cmd_kind == luma::perception::AudioCommandKind::kStop) {
+                    if (speaker != nullptr) {
+                        speaker->cancelCurrent();
+                    }
+                    vcmd.type = luma::skills::VoiceCommandType::kStop;
+                    app.pushVoiceCommand(vcmd);
+                } else if (cmd_kind == luma::perception::AudioCommandKind::kResume) {
+                    vcmd.type = luma::skills::VoiceCommandType::kResume;
+                    app.pushVoiceCommand(vcmd);
+                } else {
+                    self_wake_bypass_gate.store(false, std::memory_order_release);
+                    if (doa_usable) {
+                        executor->markDoaWakeOrient(ev.timestamp_ms, plan.target_yaw_deg);
+                    }
+                    vcmd.type = luma::skills::VoiceCommandType::kWake;
+                    app.pushVoiceCommand(vcmd);
+                }
+            });
+        if (dst.ok()) {
+            std::cout << "[INIT] LinggouDoaSource ready on " << doa_serial
+                      << " (zero_offset=" << doa_map_cfg.zero_offset_deg
+                      << ", sign=" << doa_map_cfg.angle_sign
+                      << ", bounds=[" << doa_map_cfg.min_yaw_deg << "," << doa_map_cfg.max_yaw_deg
+                      << "], rear_margin=" << doa_map_cfg.reject_rear_margin_deg
+                      << ", gate=" << ((doa_gate_enabled && half_duplex_gate) ? 1 : 0) << ")\n";
+        } else {
+            std::cerr << "[FAIL] LinggouDoaSource::start(" << doa_serial << "): " << dst.message
+                      << "\n";
+            app.stop();
+            mjpeg_server.stop();
+            return 1;
+        }
+    }
 
     luma::app::LatestFrameSlot<CapturedFrame> frame_slot;
     std::atomic<bool> cap_running{true};
@@ -1568,8 +1997,14 @@ int main(int argc, char** argv) {
 
         // Global-to-Wrist Cooperative Search: when wrist does NOT see book during kOrienting
         // (after wake) or --auto-search in kIdle (and Curiosity is NOT running), search desktop.
+        // Note: right after a DOA voice orient turn, hold the DOA heading for 4s before sweeping
+        // so hardcoded search_waypoints[0] (Y=-20mm) does not immediately pull the arm away.
+        float doa_orient_yaw = 0.0f;
+        const bool in_doa_hold =
+            (pre_state == luma::skills::ReadingState::kOrienting) &&
+            executor->recentDoaOrient(now_ms, 4000, doa_orient_yaw);
         const bool should_search =
-            !curiosity_running && !saw_book &&
+            !curiosity_running && !saw_book && !in_doa_hold &&
             (pre_state == luma::skills::ReadingState::kOrienting ||
              (auto_search && pre_state == luma::skills::ReadingState::kIdle));
         if (should_search && (now_ms - last_search_ms) >= 1500) {
@@ -1590,6 +2025,21 @@ int main(int argc, char** argv) {
             if (global_sweep_idx < global_guided_sweep.size()) {
                 const auto& wp = global_guided_sweep[global_sweep_idx++];
                 (void)executor->moveSafePose(wp, 1000, "GLOBAL-GUIDE");
+            } else if (pre_state == luma::skills::ReadingState::kOrienting &&
+                       executor->recentDoaOrient(now_ms, 12000, doa_orient_yaw)) {
+                // DOA 转向后先沿目标偏航方向做一次低力矩俯拍探查（R=215mm <= 250mm）
+                const float yaw_rad = doa_orient_yaw * 0.0174532925f;
+                const luma::core::ArmPose doa_wp{
+                    215.0f * std::cos(yaw_rad),
+                    -215.0f * std::sin(yaw_rad),
+                    270.0f,
+                    -45.0f,
+                    0.0f,
+                    -50.0f,
+                };
+                if (demo_safety_guard.validatePose(doa_wp, 1000).ok()) {
+                    (void)executor->moveSafePose(doa_wp, 1000, "DOA-SEARCH");
+                }
             } else {
                 const auto& wp = search_waypoints[search_idx % search_waypoints.size()];
                 ++search_idx;
@@ -1737,6 +2187,9 @@ int main(int argc, char** argv) {
         std::cout << "[SNAP] Saved to " << snap_prefix << "_init.jpg and _latest.jpg\n";
     }
 
+    if (doa_source != nullptr) {
+        doa_source->stop();
+    }
     if (audio_frontend != nullptr) {
         audio_frontend->stop();
     }
@@ -1774,6 +2227,14 @@ int main(int argc, char** argv) {
         std::cout << " kws_triggers=" << kws_s.kws_triggers
                   << " kws_gated=" << kws_s.frames_gated_half_duplex
                   << " kws_xruns=" << kws_s.xrun_recoveries;
+    }
+    if (doa_source != nullptr) {
+        const auto ds = doa_source->stats();
+        std::cout << " doa_rx=" << doa_rx_count.load(std::memory_order_relaxed)
+                  << " doa_rear_rej=" << doa_rear_rej_count.load(std::memory_order_relaxed)
+                  << " doa_gated=" << ds.wakeup_filtered_gate
+                  << " look_at_ok=" << executor->lookAtOkCount()
+                  << " look_at_fail=" << executor->lookAtFailCount();
     }
     if (speaker != nullptr) {
         const auto tts_s = speaker->stats();
