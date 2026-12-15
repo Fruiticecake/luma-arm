@@ -93,6 +93,14 @@ if(LUMA_BUILD_TOOLS)
     add_executable(luma_move_demo tools/luma_move_demo.cpp)
     target_link_libraries(luma_move_demo PRIVATE luma::execution luma_compile_options)
 
+    add_executable(luma_doa_demo tools/luma_doa_demo.cpp)
+    target_link_libraries(luma_doa_demo PRIVATE
+        luma::perception
+        luma::algo
+        luma::execution
+        luma_compile_options
+    )
+
     if(LUMA_ENABLE_ALSA)
         add_executable(luma_tts_probe tools/luma_tts_probe.cpp)
         target_link_libraries(luma_tts_probe PRIVATE luma::execution luma_compile_options)

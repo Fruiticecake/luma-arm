@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "luma/algo/debouncer.hpp"
+#include "luma/algo/doa_yaw_mapper.hpp"
 #include "luma/algo/visual_servo.hpp"
 #include "luma/app/inproc_app.hpp"
 #include "luma/app/motion_watchdog.hpp"
@@ -23,6 +24,7 @@
 #include "luma/execution/tts_engine.hpp"
 #include "luma/hal/lcus_relay_light.hpp"
 #include "luma/hal/posix_serial_transport.hpp"
+#include "luma/perception/linggou_doa_source.hpp"
 #include "luma/safety/safety_guard.hpp"
 #include "luma/skills/post_reading_curiosity_skill.hpp"
 #include "luma/skills/reading_assist_skill.hpp"
@@ -250,6 +252,19 @@ struct AudioDaemonConfig {
     int64_t inject_stop_ms = -1;
     int64_t inject_resume_ms = -1;
     std::string alsa_device = "hw:CARD=rockchipes8388,DEV=0";
+    bool enable_es8388_i2c_fix = true;
+    std::string tts_model_dir;
+    float tts_gain = 1.0f;
+    int32_t tts_threads = 4;
+
+    // 聆构 R1 六麦 DOA 串口接入（doa_serial_port 非空或注入 doa_transport_override 时启用）
+    std::string doa_serial_port;
+    uint32_t doa_serial_baud = 115200;
+    algo::DoaYawConfig doa_yaw_cfg{};
+    float doa_min_score = 0.0f;
+    int64_t doa_cooldown_ms = 800;
+    bool doa_enable_half_duplex_gate = true;
+    std::shared_ptr<hal::ITransport> doa_transport_override;
 };
 
 struct AudioDaemonStats {
@@ -257,6 +272,8 @@ struct AudioDaemonStats {
     uint64_t tts_cancelled = 0;
     uint64_t voice_events_sent = 0;
     uint64_t tts_spoken = 0;
+    uint64_t doa_events_received = 0;
+    uint64_t doa_events_rejected_rear = 0;
 };
 
 class AudioDaemon final {
@@ -274,12 +291,15 @@ public:
 
 private:
     void workerLoop();
+    void handleDoaWakeup(const perception::linggou::WakeupEvent& ev);
 
     AudioDaemonConfig cfg_;
     core::UdsClientBus bus_;
     std::shared_ptr<hal::IAudioDevice> audio_dev_;
     std::shared_ptr<execution::ITtsEngine> tts_engine_;
     std::unique_ptr<execution::AsyncTtsSpeaker> speaker_;
+    std::unique_ptr<perception::LinggouDoaSource> doa_source_;
+    algo::DoaYawMapper doa_mapper_;
     std::vector<core::BusSubscription> subs_;
 
     std::atomic<bool> running_{false};

@@ -1,6 +1,8 @@
 add_library(luma_perception STATIC
     scene_builder.cpp
     kws_engine.cpp
+    linggou_doa_protocol.cpp
+    linggou_doa_source.cpp
 )
 
 if(LUMA_ENABLE_SHERPA_ONNX)

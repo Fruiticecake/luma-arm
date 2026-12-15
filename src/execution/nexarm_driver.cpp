@@ -22,6 +22,11 @@ core::Status NexArmDriver::sendAndWaitReply(uint8_t cmd, const std::vector<uint8
         return core::Status::Error(core::ErrorCode::kNotConnected, "Transport not open");
     }
 
+    // 清空串口内核接收缓冲中积压的异步旧遥测帧（如 0x3D/0x33 触发的运动前 0x0B 广播），
+    // 确保接下来的同步查询只读取本次请求的最新回包。
+    transport_.flushInput();
+    parser_.reset();
+
     const auto tx = proto::encodeFrame(proto::kSystemId, cmd, payload);
     if (tx.empty()) {
         return core::Status::Error(core::ErrorCode::kProtocolError,
