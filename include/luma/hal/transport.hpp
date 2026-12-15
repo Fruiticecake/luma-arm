@@ -35,6 +35,10 @@ public:
     // 作用：在 timeout_ms 内阻塞等待并读取最多 max_len 字节至 buf，实际读到的字节数写入 out_read。
     virtual core::Status readSome(uint8_t* buf, std::size_t max_len, int timeout_ms,
                                   std::size_t& out_read) = 0;
+
+    // 作用：丢弃底层物理接收缓冲中积压的陈旧未读字节（同步请求-应答前调用，防止读到旧异步遥测帧）。
+    // Mock 传输默认空实现，避免清掉单测预置回包。
+    virtual void flushInput() {}
 };
 
 }  // namespace luma::hal

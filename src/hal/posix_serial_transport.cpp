@@ -160,4 +160,10 @@ core::Status PosixSerialTransport::readSome(uint8_t* buf, std::size_t max_len, i
     return core::Status::Ok();
 }
 
+void PosixSerialTransport::flushInput() {
+    if (fd_ >= 0) {
+        ::tcflush(fd_, TCIFLUSH);
+    }
+}
+
 }  // namespace luma::hal

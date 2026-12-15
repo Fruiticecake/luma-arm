@@ -1,5 +1,6 @@
 add_library(luma_algo STATIC
     debouncer.cpp
+    doa_yaw_mapper.cpp
     global_hand_eye.cpp
     homography_mapper.cpp
     visual_servo.cpp

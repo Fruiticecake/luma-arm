@@ -22,6 +22,7 @@ public:
     core::Status writeAll(const uint8_t* data, std::size_t len) override;
     core::Status readSome(uint8_t* buf, std::size_t max_len, int timeout_ms,
                           std::size_t& out_read) override;
+    void flushInput() override;
 
 private:
     std::string device_path_;

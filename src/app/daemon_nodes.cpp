@@ -11,6 +11,11 @@
 #include <unistd.h>
 
 #include "luma/hal/audio_device.hpp"
+#include "luma/perception/kws_engine.hpp"
+
+#ifdef LUMA_HAS_SHERPA_ONNX
+#include "luma/execution/sherpa_tts_engine.hpp"
+#endif
 
 namespace luma::app {
 
@@ -63,9 +68,9 @@ public:
                 break;
             }
             case core::SkillAction::kLookAtYaw: {
-                const int16_t pulse = static_cast<int16_t>(
-                    2048 + static_cast<int>(std::lround(cmd.target_yaw_deg * 11.3667f)));
-                const auto st = guard_.validateSingleServo(1, pulse, 800);
+                const uint16_t dur_ms = (cmd.duration_ms >= 200U) ? cmd.duration_ms : 800U;
+                const int16_t pulse = algo::DoaYawMapper::yawDegToPulse(cmd.target_yaw_deg);
+                const auto st = guard_.validateSingleServo(1, pulse, dur_ms);
                 if (!st.ok()) {
                     out_ack.result = st.code;
                     out_ack.safety_code = core::SafetyViolationCode::kBaseYawLimit;
@@ -73,7 +78,11 @@ public:
                     return st;
                 }
                 if (execute_ && driver_ != nullptr) {
-                    const auto drv_st = driver_->moveSingleServo(1, pulse, 800);
+                    if (!torque_enabled_) {
+                        (void)driver_->setTorque(true);
+                        torque_enabled_ = true;
+                    }
+                    const auto drv_st = driver_->moveSingleServo(1, pulse, dur_ms);
                     if (!drv_st.ok()) {
                         out_ack.result = drv_st.code;
                         out_ack.state = core::CmdAckState::kRejected;
@@ -95,6 +104,7 @@ public:
                 if (execute_ && driver_ != nullptr &&
                     cmd.action == core::SkillAction::kEmergencyTorqueOff) {
                     (void)driver_->setTorque(false);
+                    torque_enabled_ = false;
                 }
                 break;
             case core::SkillAction::kTrackBookStart:
@@ -169,6 +179,7 @@ private:
     core::ArmPose pose_{93.0f, 0.0f, 149.0f, -28.4f, 0.0f, -30.0f};
     uint8_t light_percent_ = 0;
     bool tracking_active_ = false;
+    bool torque_enabled_ = false;
 };
 
 core::UdsHubConfig makeHubConfig(const MotionDaemonConfig& cfg) {
@@ -1107,7 +1118,8 @@ void VisionDaemon::captureLoop() {
 // ============================================================================
 AudioDaemon::AudioDaemon(AudioDaemonConfig cfg)
     : cfg_(std::move(cfg)),
-      bus_(makeClientConfig(cfg_.socket_path, core::ProcessId::kAudiod)) {}
+      bus_(makeClientConfig(cfg_.socket_path, core::ProcessId::kAudiod)),
+      doa_mapper_(cfg_.doa_yaw_cfg) {}
 
 AudioDaemon::~AudioDaemon() {
     stop();
@@ -1122,6 +1134,8 @@ core::Status AudioDaemon::start() {
     execution::AsyncTtsConfig tts_cfg{};
     tts_cfg.audio_cfg.device_name = cfg_.alsa_device;
     tts_cfg.audio_cfg.direction = hal::AudioDirection::kPlayback;
+    tts_cfg.audio_cfg.enable_es8388_i2c_fix = cfg_.enable_es8388_i2c_fix;
+    tts_cfg.gain = cfg_.tts_gain;
 
 #ifdef LUMA_HAS_ALSA
     if (!cfg_.mock_mode) {
@@ -1132,7 +1146,26 @@ core::Status AudioDaemon::start() {
 #else
     audio_dev_ = std::make_shared<hal::MockAudioDevice>(2);
 #endif
-    tts_engine_ = std::make_shared<execution::ToneFallbackTtsEngine>(16000);
+
+    if (!cfg_.tts_model_dir.empty()) {
+#ifdef LUMA_HAS_SHERPA_ONNX
+        auto sherpa = std::make_shared<execution::SherpaTtsEngine>();
+        execution::SherpaTtsConfig scfg{};
+        scfg.model_dir = cfg_.tts_model_dir;
+        scfg.num_threads = cfg_.tts_threads;
+        const auto init_st = sherpa->init(scfg);
+        if (!init_st.ok()) {
+            running_.store(false, std::memory_order_release);
+            return init_st;
+        }
+        tts_engine_ = std::move(sherpa);
+#else
+        tts_engine_ = std::make_shared<execution::ToneFallbackTtsEngine>(16000);
+#endif
+    } else {
+        tts_engine_ = std::make_shared<execution::ToneFallbackTtsEngine>(16000);
+    }
+
     speaker_ = std::make_unique<execution::AsyncTtsSpeaker>(tts_engine_, audio_dev_, tts_cfg);
 
     const core::Status sp_st = speaker_->start();
@@ -1168,14 +1201,47 @@ core::Status AudioDaemon::start() {
         return bst;
     }
 
+    // 聆构 R1 六麦 DOA 串口接入（可选：配置了串口路径或测试注入了 transport 时启用）
+    std::shared_ptr<hal::ITransport> doa_transport = cfg_.doa_transport_override;
+    if (doa_transport == nullptr && !cfg_.doa_serial_port.empty()) {
+        doa_transport =
+            std::make_shared<hal::PosixSerialTransport>(cfg_.doa_serial_port, cfg_.doa_serial_baud);
+    }
+    if (doa_transport != nullptr) {
+        perception::LinggouDoaSourceConfig dcfg{};
+        dcfg.min_score = cfg_.doa_min_score;
+        dcfg.cooldown_ms = cfg_.doa_cooldown_ms;
+        dcfg.auto_handshake_ack = true;
+        doa_source_ = std::make_unique<perception::LinggouDoaSource>(std::move(doa_transport), dcfg);
+        if (cfg_.doa_enable_half_duplex_gate && speaker_ != nullptr) {
+            (void)doa_source_->setMuteGate([this](core::SteadyMs now_ms) {
+                return speaker_ != nullptr && speaker_->isSpeakingOrCooling(now_ms);
+            });
+        }
+        const core::Status dst = doa_source_->start(
+            [this](const perception::linggou::WakeupEvent& ev) { handleDoaWakeup(ev); });
+        if (!dst.ok()) {
+            doa_source_.reset();
+            subs_.clear();
+            bus_.stop();
+            speaker_->stop();
+            running_.store(false, std::memory_order_release);
+            return dst;
+        }
+    }
+
     worker_thread_ = std::thread(&AudioDaemon::workerLoop, this);
     return core::Status::Ok();
 }
 
 void AudioDaemon::stop() {
     const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
-    if (!was_running && !worker_thread_.joinable()) {
+    if (!was_running && !worker_thread_.joinable() && !doa_source_) {
         return;
+    }
+    if (doa_source_) {
+        doa_source_->stop();
+        doa_source_.reset();
     }
     if (worker_thread_.joinable()) {
         worker_thread_.join();
@@ -1184,6 +1250,47 @@ void AudioDaemon::stop() {
     bus_.stop();
     if (speaker_) {
         speaker_->stop();
+    }
+}
+
+void AudioDaemon::handleDoaWakeup(const perception::linggou::WakeupEvent& ev) {
+    // 固定摆放模式下，以 0° 基准规划安全偏航角；若声源在后向盲区被拒止则置 has_doa=0
+    // （仍触发语音唤醒，避免盲目向墙边硬顶）。
+    const auto plan = doa_mapper_.planTurn(ev.angle_deg, 0.0f);
+    const bool doa_usable = (plan.status == algo::DoaPlanStatus::kMove ||
+                             plan.status == algo::DoaPlanStatus::kInDeadband);
+
+    {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        ++stats_.doa_events_received;
+        if (!doa_usable) {
+            ++stats_.doa_events_rejected_rear;
+        }
+    }
+
+    if (!bus_.isConnected()) {
+        return;
+    }
+
+    core::AudioVoiceEventMsg av{};
+    av.timestamp_ms = ev.timestamp_ms;
+    const auto cmd_kind = perception::classifyAudioKeyword(ev.keyword);
+    if (cmd_kind == perception::AudioCommandKind::kStop) {
+        av.kind = core::AudioVoiceKind::kStop;
+    } else if (cmd_kind == perception::AudioCommandKind::kResume) {
+        av.kind = core::AudioVoiceKind::kResume;
+    } else {
+        av.kind = core::AudioVoiceKind::kWake;
+    }
+    av.has_doa = doa_usable ? 1U : 0U;
+    av.doa_angle_deg = doa_usable ? plan.target_yaw_deg : 0.0f;
+    av.confidence = ev.has_score ? ev.score : 0.95f;
+    std::snprintf(av.keyword, sizeof(av.keyword), "%s",
+                  ev.keyword.empty() ? "你好露玛" : ev.keyword.c_str());
+
+    if (bus_.publishTyped(core::TopicId::kAudioVoiceEvent, av).ok()) {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        ++stats_.voice_events_sent;
     }
 }
 

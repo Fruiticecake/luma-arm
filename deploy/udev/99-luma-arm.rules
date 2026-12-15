@@ -1,0 +1,15 @@
+# Luma-Arm RK3588 persistent USB serial symlinks (bound by physical USB hub port topology)
+#
+# Physical USB topology on RK3588 (fc880000.usb -> Hub 5-1.4):
+#   5-1.4.1   -> 1a86:7523 CH340 -> NexArm 6-DOF robot arm (1000000 8N1)  -> /dev/luma_nexarm
+#   5-1.4.3   -> 1a86:7523 CH340 -> LCUS-1 USB relay lamp  (9600 8N1)     -> /dev/luma_relay
+#   5-1.4.4.3 -> 1a86:7523 CH340 -> Linggou R1 DOA UART    (115200 8N1)   -> /dev/luma_doa
+#   5-1.4.4.2 -> 2208:0001 UAC   -> Linggou R1 CDC-ACM     (isolates from camera /dev/ttyACM0) -> /dev/luma_mic_acm
+#
+# Note: USB speaker (5-1.4.4.1, 0d8c:0012) is addressed by ALSA card name:
+#   plughw:CARD=Device,DEV=0 (immune to ALSA card index shifts).
+
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", ATTRS{devpath}=="1.4.1", SYMLINK+="luma_nexarm", MODE="0666"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", ATTRS{devpath}=="1.4.3", SYMLINK+="luma_relay", MODE="0666"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", ATTRS{devpath}=="1.4.4.3", SYMLINK+="luma_doa", MODE="0666"
+SUBSYSTEM=="tty", KERNEL=="ttyACM*", ATTRS{idVendor}=="2208", ATTRS{idProduct}=="0001", ATTRS{devpath}=="1.4.4.2", SYMLINK+="luma_mic_acm", MODE="0666"

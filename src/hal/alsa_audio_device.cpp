@@ -139,6 +139,30 @@ bool applyFastPlaybackLock(const std::string& i2c_dev, uint8_t i2c_addr,
     return ok;
 }
 
+bool cardNameContainsIgnoreCase(const char* haystack, const char* needle) noexcept {
+    if (haystack == nullptr || needle == nullptr || *needle == '\0') {
+        return false;
+    }
+    const std::size_t nlen = std::strlen(needle);
+    for (const char* p = haystack; *p != '\0'; ++p) {
+        std::size_t i = 0;
+        while (i < nlen && p[i] != '\0') {
+            unsigned char a = static_cast<unsigned char>(p[i]);
+            unsigned char b = static_cast<unsigned char>(needle[i]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+            if (a != b) {
+                break;
+            }
+            ++i;
+        }
+        if (i == nlen) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 struct AlsaAudioDevice::Impl {
@@ -154,9 +178,9 @@ AlsaAudioDevice::~AlsaAudioDevice() {
 }
 
 core::Status AlsaAudioDevice::applyEs8388I2cFix() noexcept {
-    // 1. Re-assert ALSA mixer switches using exact low-level snd_ctl names.
-    //    On cold boot, RK3588 ES8388 defaults to 'Headphone Switch'=1, 'Speaker Switch'=0,
-    //    and DAPM flips 'spk switch' off after drain()/close().
+    // 1. Re-assert ALSA mixer switches using exact low-level snd_ctl names ONLY for ES8388 cards.
+    //    USB speakers/mics (e.g. C-Media 'Device', Linggou 'L6Microphone') must not have their
+    //    mixer controls altered by ES8388 board workarounds.
     if (impl_ != nullptr && impl_->pcm != nullptr) {
         snd_pcm_info_t* pcm_info = nullptr;
         snd_pcm_info_alloca(&pcm_info);
@@ -167,23 +191,37 @@ core::Status AlsaAudioDevice::applyEs8388I2cFix() noexcept {
                 std::snprintf(ctl_name, sizeof(ctl_name), "hw:%d", card);
                 snd_ctl_t* ctl = nullptr;
                 if (snd_ctl_open(&ctl, ctl_name, 0) >= 0 && ctl != nullptr) {
-                    if (cfg_.direction == AudioDirection::kPlayback) {
-                        setMixerBool(ctl, "Headphone Switch", 0);
-                        setMixerBool(ctl, "Speaker Switch", 1);
-                        setMixerBool(ctl, "spk switch", 1);
-                        // Disable ES8388 3D phase-shift filter (enum item 0 = 'No 3D  ').
-                        setMixerEnum(ctl, "3D Mode", 0);
+                    snd_ctl_card_info_t* card_info = nullptr;
+                    snd_ctl_card_info_alloca(&card_info);
+                    bool is_es8388 = false;
+                    if (snd_ctl_card_info(ctl, card_info) >= 0) {
+                        is_es8388 =
+                            cardNameContainsIgnoreCase(snd_ctl_card_info_get_id(card_info),
+                                                       "es8388") ||
+                            cardNameContainsIgnoreCase(snd_ctl_card_info_get_name(card_info),
+                                                       "es8388") ||
+                            cardNameContainsIgnoreCase(snd_ctl_card_info_get_longname(card_info),
+                                                       "es8388");
                     }
-                    if (cfg_.capture_mic_source == CaptureMicSource::kHeadsetMicRight) {
-                        setMixerBool(ctl, "Main Mic Switch", 0);
-                        setMixerBool(ctl, "Headset Mic Switch", 1);
-                        setMixerBool(ctl, "Capture Mute", 0);
-                        setMixerInt(ctl, "Right Channel Capture Volume", 6);
-                    } else {
-                        setMixerBool(ctl, "Headset Mic Switch", 0);
-                        setMixerBool(ctl, "Main Mic Switch", 1);
-                        setMixerBool(ctl, "Capture Mute", 0);
-                        setMixerInt(ctl, "Left Channel Capture Volume", 6);
+                    if (is_es8388) {
+                        if (cfg_.direction == AudioDirection::kPlayback) {
+                            setMixerBool(ctl, "Headphone Switch", 0);
+                            setMixerBool(ctl, "Speaker Switch", 1);
+                            setMixerBool(ctl, "spk switch", 1);
+                            // Disable ES8388 3D phase-shift filter (enum item 0 = 'No 3D  ').
+                            setMixerEnum(ctl, "3D Mode", 0);
+                        }
+                        if (cfg_.capture_mic_source == CaptureMicSource::kHeadsetMicRight) {
+                            setMixerBool(ctl, "Main Mic Switch", 0);
+                            setMixerBool(ctl, "Headset Mic Switch", 1);
+                            setMixerBool(ctl, "Capture Mute", 0);
+                            setMixerInt(ctl, "Right Channel Capture Volume", 6);
+                        } else {
+                            setMixerBool(ctl, "Headset Mic Switch", 0);
+                            setMixerBool(ctl, "Main Mic Switch", 1);
+                            setMixerBool(ctl, "Capture Mute", 0);
+                            setMixerInt(ctl, "Left Channel Capture Volume", 6);
+                        }
                     }
                     snd_ctl_close(ctl);
                 }
