@@ -1,5 +1,6 @@
 #include "luma/algo/doa_yaw_mapper.hpp"
 #include "luma/algo/global_hand_eye.hpp"
+#include "luma/algo/homography_mapper.hpp"
 #include "luma/algo/visual_servo.hpp"
 #include "luma/app/inproc_app.hpp"
 #include "luma/app/latest_frame_slot.hpp"
@@ -22,6 +23,7 @@
 #include "luma/perception/sherpa_kws_engine.hpp"
 #endif
 #include "luma/safety/safety_guard.hpp"
+#include "luma/skills/pick_place_skill.hpp"
 #include "luma/skills/post_reading_curiosity_skill.hpp"
 #include "luma/skills/reading_assist_sm.hpp"
 
@@ -961,6 +963,13 @@ void printUsage(const char* prog) {
               << "  --curiosity-phone-ms <ms> (default 60000, continuous person+phone before VLM)\n"
               << "  --curiosity-gaze-ms <ms>  (default 3000, silent playful gaze duration)\n"
               << "  --curiosity-scan-dwell-ms <ms> (default 2000, dwell time per search yaw)\n"
+              << "  --enable-pick-place   (mount V3 PickPlaceSkill triggered by voice '整理桌面')\n"
+              << "  --homography <path>   (load desk_homography.cfg and enable PickPlaceSkill)\n"
+              << "  --pick-targets <csv>  (comma-separated target labels, default bottle,cup,mouse,remote)\n"
+              << "  --pick-max-objects <N> (max objects per tidy session, default 6)\n"
+              << "  --pick-drop-slots <s> (semicolon-separated x,y,z[,label] drop slots)\n"
+              << "  --pick-detect-preoccupied (auto-mark preoccupied drop slots during global scan)\n"
+              << "  --simulate-tidy-ms <ms> (optional simulated kTidyDesk injection after ms; 0=off)\n"
               << "  --warmup-frames <N>   (AE warmup drop frames, -1=auto: 0 for V4L2, 25 for MIPI/GStreamer)\n"
               << "  --execute             (drive physical arm)\n"
               << "  --no-arm              (skip serial connect)\n";
@@ -980,6 +989,7 @@ int main(int argc, char** argv) {
     float global_roi_ymin = 0.30f;
     luma::algo::GlobalHandEyeConfig global_he_cfg{};
     int64_t simulate_wake_ms = 0;
+    int64_t simulate_tidy_ms = 0;
     int64_t simulate_stop_after_lit_sec = 0;
     std::string e2e_self_wake_phrase;
     std::string serial_dev = "/dev/ttyUSB0";
@@ -1025,6 +1035,9 @@ int main(int argc, char** argv) {
     bool curiosity_phone_ms_set = false;
     int64_t curiosity_gaze_ms = 3000;
     int64_t curiosity_scan_dwell_ms = 2000;
+    bool enable_pick_place = false;
+    std::string homography_path;
+    luma::skills::PickPlaceConfig pick_cfg{};
     float lux_override = -1.0f;
     float x_sign = -1.0f;
     float y_sign = -1.0f;
@@ -1110,6 +1123,8 @@ int main(int argc, char** argv) {
         else if (arg == "--global-swap-xy") global_he_cfg.swap_xy = true;
         else if (arg == "--simulate-wake-ms")
             simulate_wake_ms = std::stoll(needVal("--simulate-wake-ms"));
+        else if (arg == "--simulate-tidy-ms")
+            simulate_tidy_ms = std::stoll(needVal("--simulate-tidy-ms"));
         else if (arg == "--simulate-stop-after-lit-sec")
             simulate_stop_after_lit_sec = std::stoll(needVal("--simulate-stop-after-lit-sec"));
         else if (arg == "--e2e-self-wake") e2e_self_wake_phrase = needVal("--e2e-self-wake");
@@ -1134,6 +1149,26 @@ int main(int argc, char** argv) {
             curiosity_gaze_ms = std::stoll(needVal("--curiosity-gaze-ms"));
         } else if (arg == "--curiosity-scan-dwell-ms") {
             curiosity_scan_dwell_ms = std::stoll(needVal("--curiosity-scan-dwell-ms"));
+        } else if (arg == "--enable-pick-place") {
+            enable_pick_place = true;
+        } else if (arg == "--homography") {
+            homography_path = needVal("--homography");
+            enable_pick_place = true;
+        } else if (arg == "--pick-targets") {
+            pick_cfg.target_labels = luma::skills::parseTargetLabelsCsv(needVal("--pick-targets"));
+        } else if (arg == "--pick-max-objects") {
+            pick_cfg.max_objects_per_session = std::stoi(needVal("--pick-max-objects"));
+        } else if (arg == "--pick-drop-slots") {
+            std::vector<luma::skills::DropZoneSlot> slots;
+            const auto slot_st =
+                luma::skills::parseDropSlotsSpec(needVal("--pick-drop-slots"), slots);
+            if (!slot_st.ok()) {
+                std::cerr << "[FAIL] Invalid --pick-drop-slots: " << slot_st.message << "\n";
+                return 2;
+            }
+            pick_cfg.drop_slots = std::move(slots);
+        } else if (arg == "--pick-detect-preoccupied") {
+            pick_cfg.detect_preoccupied_drop_slots = true;
         }
         else if (arg == "--lux") lux_override = std::stof(needVal("--lux"));
         else if (arg == "--x-sign") x_sign = std::stof(needVal("--x-sign"));
@@ -1420,6 +1455,31 @@ int main(int argc, char** argv) {
                   << ", phone_ms=" << curiosity_phone_ms
                   << ", gaze_ms=" << curiosity_gaze_ms << ")\n";
     }
+    if (enable_pick_place) {
+        luma::algo::HomographyMapper homography{};
+        if (!homography_path.empty()) {
+            const auto hst = homography.loadFromFile(homography_path);
+            if (!hst.ok()) {
+                std::cerr << "[FAIL] Failed to load --homography " << homography_path << ": "
+                          << hst.message << "\n";
+                mjpeg_server.stop();
+                return 1;
+            }
+        }
+        const auto reg_st = app.registerSkill(std::make_unique<luma::skills::PickPlaceSkill>(
+            demo_safety_guard, std::move(homography), pick_cfg));
+        if (!reg_st.ok()) {
+            std::cerr << "[FAIL] registerSkill(PickPlaceSkill): " << reg_st.message << "\n";
+            mjpeg_server.stop();
+            return 1;
+        }
+        std::cout << "[INIT] PickPlaceSkill mounted (homography="
+                  << (homography_path.empty() ? "uncalibrated" : homography_path)
+                  << ", slots=" << pick_cfg.drop_slots.size()
+                  << ", max_objects=" << pick_cfg.max_objects_per_session
+                  << ", detect_preoccupied="
+                  << (pick_cfg.detect_preoccupied_drop_slots ? 1 : 0) << ")\n";
+    }
     executor->setCuriosityActiveProbe(
         [&app]() { return app.activeSkillName() == "post_reading_curiosity"; });
     if (const auto st = app.start(); !st.ok()) {
@@ -1477,6 +1537,11 @@ int main(int argc, char** argv) {
                         break;
                     case luma::perception::AudioCommandKind::kResume:
                         vcmd.type = luma::skills::VoiceCommandType::kResume;
+                        app.pushVoiceCommand(vcmd);
+                        break;
+                    case luma::perception::AudioCommandKind::kTidyDesk:
+                        self_wake_bypass_gate.store(false, std::memory_order_release);
+                        vcmd.type = luma::skills::VoiceCommandType::kTidyDesk;
                         app.pushVoiceCommand(vcmd);
                         break;
                     case luma::perception::AudioCommandKind::kWake:
@@ -1607,6 +1672,10 @@ int main(int argc, char** argv) {
                     }
                     vcmd.type = luma::skills::VoiceCommandType::kStop;
                     app.pushVoiceCommand(vcmd);
+                } else if (cmd_kind == luma::perception::AudioCommandKind::kTidyDesk) {
+                    self_wake_bypass_gate.store(false, std::memory_order_release);
+                    vcmd.type = luma::skills::VoiceCommandType::kTidyDesk;
+                    app.pushVoiceCommand(vcmd);
                 } else if (cmd_kind == luma::perception::AudioCommandKind::kResume) {
                     vcmd.type = luma::skills::VoiceCommandType::kResume;
                     app.pushVoiceCommand(vcmd);
@@ -1660,6 +1729,7 @@ int main(int argc, char** argv) {
         global_thread = std::thread([&]() {
             luma::core::SteadyMs last_infer_ms = 0;
             luma::core::SteadyMs last_gdet_log_ms = 0;
+            uint32_t g_desk_seq = 0;
             bool prev_g_phone = false;
             while (global_running.load(std::memory_order_acquire) && g_stop == 0) {
                 cv::Mat gbgr;
@@ -1775,6 +1845,13 @@ int main(int argc, char** argv) {
                 cv::putText(ghud, gtop.str(), cv::Point(8, 19), cv::FONT_HERSHEY_SIMPLEX, 0.50,
                             cv::Scalar(240, 240, 240), 1);
 
+                if (enable_pick_place) {
+                    const auto desk_msg = luma::perception::SceneBuilder::buildDeskObjects(
+                        gdet.detections, gdet.image_width, gdet.image_height, now_g, ++g_desk_seq,
+                        0, 0.92f);
+                    app.pushDeskObjects(desk_msg);
+                }
+
                 std::lock_guard<std::mutex> lock(global_obs_mu);
                 global_obs.valid = true;
                 global_obs.has_person = g_person;
@@ -1813,6 +1890,7 @@ int main(int argc, char** argv) {
     bool saved_init_snap = false;
     bool saved_global_before = false;
     bool sim_wake_fired = false;
+    bool sim_tidy_fired = false;
     bool self_wake_fired = false;
     luma::core::SteadyMs self_wake_sent_ms = 0;
     bool sim_stop_fired = false;
@@ -1851,6 +1929,15 @@ int main(int argc, char** argv) {
             vcmd.type = luma::skills::VoiceCommandType::kWake;
             app.pushVoiceCommand(vcmd);
             std::cout << "[SIM-WAKE] Injected simulated voice wake (kWake) at t="
+                      << (now_ms - start_ms) << "ms\n";
+        }
+        if (simulate_tidy_ms > 0 && !sim_tidy_fired && (now_ms - start_ms) >= simulate_tidy_ms) {
+            sim_tidy_fired = true;
+            luma::skills::VoiceCommandEvent vcmd{};
+            vcmd.timestamp_ms = now_ms;
+            vcmd.type = luma::skills::VoiceCommandType::kTidyDesk;
+            app.pushVoiceCommand(vcmd);
+            std::cout << "[SIM-TIDY] Injected simulated voice tidy (kTidyDesk) at t="
                       << (now_ms - start_ms) << "ms\n";
         }
 
@@ -1967,7 +2054,9 @@ int main(int argc, char** argv) {
 
         // Fuse person & cell phone presence from Global Eye (or --assume-person fallback)
         const auto pre_state = app.currentState();
-        const bool curiosity_running = (app.activeSkillName() == "post_reading_curiosity");
+        const std::string pre_active_skill = app.activeSkillName();
+        const bool curiosity_running = (pre_active_skill == "post_reading_curiosity");
+        const bool pick_place_running = (pre_active_skill == "pick_place");
         curiosity_active_atomic.store(curiosity_running, std::memory_order_relaxed);
         auto dets_for_app = det_frame.detections;
         const bool any_phone_visible = saw_phone || (gobs_copy.valid && gobs_copy.has_phone);
@@ -2004,7 +2093,7 @@ int main(int argc, char** argv) {
             (pre_state == luma::skills::ReadingState::kOrienting) &&
             executor->recentDoaOrient(now_ms, 4000, doa_orient_yaw);
         const bool should_search =
-            !curiosity_running && !saw_book && !in_doa_hold &&
+            !curiosity_running && !pick_place_running && !saw_book && !in_doa_hold &&
             (pre_state == luma::skills::ReadingState::kOrienting ||
              (auto_search && pre_state == luma::skills::ReadingState::kIdle));
         if (should_search && (now_ms - last_search_ms) >= 1500) {
@@ -2048,6 +2137,12 @@ int main(int argc, char** argv) {
         }
 
         app.pushRawDetections(std::move(dets_for_app), cf.timestamp_ms, 1);
+        if (enable_pick_place && pick_place_running) {
+            const auto wrist_target = luma::perception::SceneBuilder::buildMultiLabelTargetOffset(
+                det_frame.detections, det_frame.image_width, det_frame.image_height,
+                cf.timestamp_ms, seq, 1, pick_cfg.target_labels);
+            app.pushWristTargetOffset(wrist_target);
+        }
 
         const auto offset = luma::perception::SceneBuilder::buildTargetOffset(
             det_frame.detections, det_frame.image_width, det_frame.image_height,

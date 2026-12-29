@@ -1,9 +1,12 @@
 #include "luma/skills/pick_place_skill.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <sstream>
 #include <utility>
 
 namespace luma::skills {
@@ -38,6 +41,89 @@ const char* pickPlaceStateName(PickPlaceState state) noexcept {
             return "kReturningHome";
     }
     return "kUnknown";
+}
+
+namespace {
+
+std::string trimAscii(const std::string& s) {
+    std::size_t b = 0;
+    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b])) != 0) {
+        ++b;
+    }
+    std::size_t e = s.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1])) != 0) {
+        --e;
+    }
+    return s.substr(b, e - b);
+}
+
+bool parseFloatStrict(const std::string& s, float& out_val) noexcept {
+    const std::string trimmed = trimAscii(s);
+    if (trimmed.empty()) {
+        return false;
+    }
+    char* end = nullptr;
+    const float v = std::strtof(trimmed.c_str(), &end);
+    if (end == nullptr || *end != '\0' || !std::isfinite(v)) {
+        return false;
+    }
+    out_val = v;
+    return true;
+}
+
+}  // namespace
+
+std::vector<std::string> parseTargetLabelsCsv(const std::string& csv) {
+    std::vector<std::string> labels;
+    std::stringstream ss(csv);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        std::string t = trimAscii(tok);
+        if (!t.empty()) {
+            labels.push_back(std::move(t));
+        }
+    }
+    return labels;
+}
+
+core::Status parseDropSlotsSpec(const std::string& spec, std::vector<DropZoneSlot>& out_slots) {
+    std::vector<DropZoneSlot> parsed;
+    std::stringstream ss(spec);
+    std::string item;
+    std::size_t idx = 0;
+    while (std::getline(ss, item, ';')) {
+        const std::string trimmed = trimAscii(item);
+        if (trimmed.empty()) {
+            continue;
+        }
+        std::vector<std::string> parts;
+        std::stringstream ps(trimmed);
+        std::string p;
+        while (std::getline(ps, p, ',')) {
+            parts.push_back(trimAscii(p));
+        }
+        if (parts.size() < 3 || parts.size() > 4) {
+            return core::Status::Error(core::ErrorCode::kInvalidArg,
+                                       "drop slot must be x,y,z[,label]: " + trimmed);
+        }
+        DropZoneSlot slot{};
+        slot.name = "slot_" + std::to_string(idx++);
+        if (!parseFloatStrict(parts[0], slot.x_mm) ||
+            !parseFloatStrict(parts[1], slot.y_mm) ||
+            !parseFloatStrict(parts[2], slot.place_z_mm)) {
+            return core::Status::Error(core::ErrorCode::kInvalidArg,
+                                       "non-numeric drop slot coordinates: " + trimmed);
+        }
+        if (parts.size() == 4) {
+            slot.preferred_label = parts[3];
+        }
+        parsed.push_back(std::move(slot));
+    }
+    if (parsed.empty()) {
+        return core::Status::Error(core::ErrorCode::kInvalidArg, "empty drop slots specification");
+    }
+    out_slots = std::move(parsed);
+    return core::Status::Ok();
 }
 
 PickPlaceSkill::PickPlaceSkill(const safety::SafetyGuard& safety_guard,
@@ -580,6 +666,53 @@ SkillStepOutput PickPlaceSkill::onWristTargetOffset(const core::BookOffsetMsg& o
     return out;
 }
 
+bool PickPlaceSkill::wantsActivateOnVoice(const VoiceCommandEvent& voice) const noexcept {
+    return state_ == PickPlaceState::kIdle && voice.type == VoiceCommandType::kTidyDesk;
+}
+
+bool PickPlaceSkill::isExplicitVoiceTrigger(VoiceCommandType voice_type) const noexcept {
+    return voice_type == VoiceCommandType::kTidyDesk;
+}
+
+bool PickPlaceSkill::canBePreemptedByVoice(VoiceCommandType voice_type) const noexcept {
+    // 持物期间绝对禁止软抢占（仅允许 kUserStop / kSafetyFault）；
+    // 空爪期间允许显式 kWake 语音打断进入伴读/定向。
+    return !holding_object_ && voice_type == VoiceCommandType::kWake;
+}
+
+void PickPlaceSkill::syncArmPose(const core::ArmPose& pose) noexcept {
+    if (state_ == PickPlaceState::kIdle) {
+        current_pose_ = pose;
+    }
+}
+
+SkillStepOutput PickPlaceSkill::onDeskObjects(const core::DeskObjectsMsg& objects) {
+    if (state_ != PickPlaceState::kScanningGlobal) {
+        return {};
+    }
+    const std::size_t n =
+        std::min<std::size_t>(static_cast<std::size_t>(objects.count), core::kMaxDeskObjects);
+    std::vector<GlobalTargetDet> dets;
+    dets.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& item = objects.items[i];
+        std::size_t len = 0;
+        while (len < sizeof(item.label) && item.label[len] != '\0') {
+            ++len;
+        }
+        if (len == 0) {
+            continue;
+        }
+        GlobalTargetDet d{};
+        d.label.assign(item.label, len);
+        d.u_norm = item.u_norm;
+        d.v_norm = item.v_norm;
+        d.confidence = item.confidence;
+        dets.push_back(std::move(d));
+    }
+    return onGlobalDetections(dets, objects.timestamp_ms);
+}
+
 SkillStepOutput PickPlaceSkill::onSceneState(const core::SceneStateMsg& scene) {
     // 兼容 ISkill 接口：若未接入专用 onGlobalDetections，仅驱动心跳超时逻辑
     return onTick(scene.timestamp_ms);
@@ -589,6 +722,9 @@ SkillStepOutput PickPlaceSkill::onVoiceCommand(const VoiceCommandEvent& voice) {
     SkillStepOutput out{};
     if (voice.type == VoiceCommandType::kStop) {
         return onPreempted(PreemptReason::kUserStop, voice.timestamp_ms);
+    }
+    if (voice.type == VoiceCommandType::kTidyDesk && state_ == PickPlaceState::kIdle) {
+        return startSession(voice.timestamp_ms);
     }
     return out;
 }

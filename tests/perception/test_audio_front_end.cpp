@@ -289,6 +289,11 @@ LUMA_TEST(K02_ClassifyAudioKeywordPriority) {
     LUMA_EXPECT_EQ(classifyAudioKeyword("露玛停下来"), AudioCommandKind::kStop);
     LUMA_EXPECT_EQ(classifyAudioKeyword("STOP"), AudioCommandKind::kStop);
     LUMA_EXPECT_EQ(classifyAudioKeyword("继续伴读"), AudioCommandKind::kResume);
+    LUMA_EXPECT_EQ(classifyAudioKeyword("整理桌面"), AudioCommandKind::kTidyDesk);
+    LUMA_EXPECT_EQ(classifyAudioKeyword("露玛整理桌面"), AudioCommandKind::kTidyDesk);
+    LUMA_EXPECT_EQ(classifyAudioKeyword("帮我收拾一下"), AudioCommandKind::kTidyDesk);
+    LUMA_EXPECT_EQ(classifyAudioKeyword("tidy desk"), AudioCommandKind::kTidyDesk);
+    LUMA_EXPECT_EQ(classifyAudioKeyword("停下来整理"), AudioCommandKind::kStop);
     LUMA_EXPECT_EQ(classifyAudioKeyword("其他无关词"), AudioCommandKind::kUnknown);
 }
 

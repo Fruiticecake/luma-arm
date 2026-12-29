@@ -47,11 +47,41 @@ int main(int argc, char** argv) {
             cfg.lux_override = static_cast<float>(std::atof(argv[++i]));
         } else if (arg == "--no-curiosity") {
             cfg.enable_curiosity = false;
+        } else if (arg == "--enable-pick-place") {
+            cfg.enable_pick_place = true;
+        } else if (arg == "--homography" && i + 1 < argc) {
+            cfg.homography_path = argv[++i];
+            cfg.enable_pick_place = true;
+        } else if (arg == "--pick-targets" && i + 1 < argc) {
+            cfg.pick_place_cfg.target_labels = luma::skills::parseTargetLabelsCsv(argv[++i]);
+        } else if (arg == "--pick-max-objects" && i + 1 < argc) {
+            cfg.pick_place_cfg.max_objects_per_session = std::atoi(argv[++i]);
+        } else if (arg == "--pick-drop-slots" && i + 1 < argc) {
+            std::vector<luma::skills::DropZoneSlot> slots;
+            const auto slot_st = luma::skills::parseDropSlotsSpec(argv[++i], slots);
+            if (!slot_st.ok()) {
+                std::cerr << "[BRAIND] Invalid --pick-drop-slots: " << slot_st.message << "\n";
+                return 1;
+            }
+            cfg.pick_place_cfg.drop_slots = std::move(slots);
+        } else if (arg == "--pick-detect-preoccupied") {
+            cfg.pick_place_cfg.detect_preoccupied_drop_slots = true;
         } else if (arg == "--no-clear-latch") {
             cfg.clear_latch_on_start = false;
         } else if (arg == "--mock") {
             // BrainDaemon is hardware-agnostic by design; accept --mock for uniform CLI.
         }
+    }
+
+    if (!cfg.homography_path.empty()) {
+        luma::algo::HomographyMapper probe;
+        const auto hst = probe.loadFromFile(cfg.homography_path);
+        if (!hst.ok()) {
+            std::cerr << "[BRAIND] Failed to load --homography " << cfg.homography_path << ": "
+                      << hst.message << "\n";
+            return 1;
+        }
+        cfg.homography_override = std::move(probe);
     }
 
     luma::app::BrainDaemon daemon(cfg);
@@ -64,7 +94,8 @@ int main(int argc, char** argv) {
     std::cout << "[BRAIND] Started socket=" << cfg.socket_path
               << " global_shm=" << cfg.global_shm_name
               << " wrist_shm=" << cfg.wrist_shm_name
-              << " hb_ms=" << cfg.heartbeat_interval_ms << "\n"
+              << " hb_ms=" << cfg.heartbeat_interval_ms
+              << " pick_place=" << (cfg.enable_pick_place ? "on" : "off") << "\n"
               << std::flush;
 
     while (g_stop == 0) {
@@ -74,6 +105,9 @@ int main(int argc, char** argv) {
     const auto s = daemon.stats();
     daemon.stop();
     std::cout << "[BRAIND-SUMMARY] scenes=" << s.scenes_processed
+              << " desk_objs=" << s.desk_objects_processed
+              << " wrist_tgt=" << s.wrist_targets_processed
+              << " tidied=" << s.pick_place_objects_tidied
               << " motion_cmds=" << s.motion_cmds_sent
               << " tts_cmds=" << s.tts_cmds_sent
               << " shm_reads=" << s.shm_frames_read

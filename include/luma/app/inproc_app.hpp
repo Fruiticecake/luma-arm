@@ -87,6 +87,8 @@ struct InProcAppConfig {
 
 struct AppStats {
     uint64_t scenes_processed = 0;
+    uint64_t desk_objects_processed = 0;
+    uint64_t wrist_targets_processed = 0;
     uint64_t cmds_dispatched = 0;
     uint64_t vlm_requests = 0;
     uint64_t vlm_results = 0;
@@ -118,6 +120,8 @@ public:
                            core::SteadyMs now_ms,
                            uint8_t camera_id = 0);
     void pushSceneState(core::SceneStateMsg scene);
+    void pushDeskObjects(const core::DeskObjectsMsg& objects);
+    void pushWristTargetOffset(const core::BookOffsetMsg& offset);
     void pushBookOffset(const core::BookOffsetMsg& offset);
     void pushVoiceCommand(const skills::VoiceCommandEvent& voice);
     void pushSafetyEvent(const core::SafetyEventMsg& safety_ev);
@@ -156,9 +160,14 @@ private:
     struct SafetyClearedEvent {
         core::SteadyMs now_ms = 0;
     };
+    struct WristTargetEvent {
+        core::BookOffsetMsg offset{};
+    };
 
     using BrainEvent = std::variant<RawDetectionsEvent,
                                     core::SceneStateMsg,
+                                    core::DeskObjectsMsg,
+                                    WristTargetEvent,
                                     skills::VoiceCommandEvent,
                                     VlmResultEvent,
                                     core::SafetyEventMsg,

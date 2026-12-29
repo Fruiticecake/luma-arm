@@ -50,6 +50,12 @@ struct DropZoneSlot {
     float exclusion_radius_mm = 55.0f; // 落在此半径内的物体视为已归位，扫描时自动忽略
 };
 
+// 解析逗号分隔的目标白名单（例如 "bottle,cup,mouse"）
+std::vector<std::string> parseTargetLabelsCsv(const std::string& csv);
+
+// 解析分号分隔的收纳槽规格（例如 "190,130,110;255,130,110,cup"）
+core::Status parseDropSlotsSpec(const std::string& spec, std::vector<DropZoneSlot>& out_slots);
+
 struct GlobalTargetDet {
     std::string label;
     float u_norm = 0.5f;  // 归一化像素中心 X in [0, 1]
@@ -157,8 +163,15 @@ public:
     int priority() const noexcept override { return priority_; }
     bool isActive() const noexcept override { return state_ != PickPlaceState::kIdle; }
     const char* stateName() const noexcept override { return pickPlaceStateName(state_); }
+    bool wantsActivateOnVoice(const VoiceCommandEvent& voice) const noexcept override;
+    bool isExplicitVoiceTrigger(VoiceCommandType voice_type) const noexcept override;
+    bool canBePreemptedByScene() const noexcept override { return false; }
+    bool canBePreemptedByVoice(VoiceCommandType voice_type) const noexcept override;
 
     SkillStepOutput onSceneState(const core::SceneStateMsg& scene) override;
+    SkillStepOutput onDeskObjects(const core::DeskObjectsMsg& objects) override;
+    SkillStepOutput onWristTargetOffset(const core::BookOffsetMsg& offset) override;
+    void syncArmPose(const core::ArmPose& pose) noexcept override;
     SkillStepOutput onVoiceCommand(const VoiceCommandEvent& voice) override;
     SkillStepOutput onVlmResult(const VlmConfirmResult& result, core::SteadyMs now_ms) override;
     SkillStepOutput onCmdAck(const core::SkillCmdAckMsg& ack) override;
@@ -183,9 +196,6 @@ public:
     // 喂入全局相机目标检测列表（在 kScanningGlobal 态起效）
     SkillStepOutput onGlobalDetections(const std::vector<GlobalTargetDet>& dets,
                                        core::SteadyMs now_ms);
-
-    // 喂入腕部相机目标偏移量（在 kAligningWrist 态执行 IBVS 精对准）
-    SkillStepOutput onWristTargetOffset(const core::BookOffsetMsg& offset);
 
 private:
     struct ActiveTarget {

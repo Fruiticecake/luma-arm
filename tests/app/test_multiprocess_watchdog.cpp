@@ -1,3 +1,4 @@
+#include "luma/algo/homography_mapper.hpp"
 #include "luma/core/shm_frame_pool.hpp"
 #include "luma/core/types.hpp"
 #include "luma/core/uds_message_bus.hpp"
@@ -584,6 +585,93 @@ LUMA_TEST(MP06_ShortSoakMultiRestartRssAndRecovery) {
     LUMA_EXPECT_TRUE(motion_rss_end_kb <= motion_rss_start_kb + uint64_t{65536});
     std::cout << "  [METRIC] MP06 luma-motiond VmRSS start=" << motion_rss_start_kb
               << "KB end=" << motion_rss_end_kb << "KB\n";
+}
+
+LUMA_TEST(MP07_FourDaemonsVoiceTidyDeskFullClosedLoop) {
+    MpCluster cluster("mp07");
+    const std::string homo_path =
+        "/tmp/luma_mp07_homography_" + std::to_string(::getpid()) + ".cfg";
+
+    luma::algo::HomographyMapper homography;
+    LUMA_EXPECT_TRUE(homography.fit({
+        {0.0f, 0.0f, 160.0f, -40.0f},
+        {1.0f, 0.0f, 320.0f, -40.0f},
+        {1.0f, 1.0f, 320.0f, 120.0f},
+        {0.0f, 1.0f, 160.0f, 120.0f},
+    }).ok());
+    LUMA_EXPECT_TRUE(homography.saveToFile(homo_path).ok());
+
+    LUMA_EXPECT_TRUE(cluster.motiond.spawn(
+        LUMA_MOTIOND_BIN,
+        {"--socket", cluster.sock, "--watchdog-ms", "600", "--arm-state-ms", "40", "--mock"}));
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return fileExists(cluster.sock); }, 3000));
+
+    UdsClientConfig ocfg{};
+    ocfg.socket_path = cluster.sock;
+    ocfg.process_id = ProcessId::kUnknown;
+    ocfg.reconnect_interval_ms = 20;
+    ocfg.epoll_wait_ms = 20;
+    cluster.observer = std::make_unique<UdsClientBus>(ocfg);
+
+    cluster.obs_subs.push_back(cluster.observer->subscribeTyped<AudioTtsCmdMsg>(
+        TopicId::kAudioTtsCmd, [&](const AudioTtsCmdMsg& msg) {
+            std::lock_guard<std::mutex> lock(cluster.obs_mu);
+            cluster.tts_cmds.push_back(msg);
+        }));
+    cluster.obs_subs.push_back(cluster.observer->subscribeTyped<SkillCmdMsg>(
+        TopicId::kMotionSkillCmd, [&](const SkillCmdMsg& msg) {
+            std::lock_guard<std::mutex> lock(cluster.obs_mu);
+            cluster.motion_cmds.push_back(msg);
+        }));
+
+    LUMA_EXPECT_TRUE(cluster.observer->start().ok());
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return cluster.observer->isConnected(); }, 3000));
+
+    LUMA_EXPECT_TRUE(cluster.visiond.spawn(
+        LUMA_VISIOND_BIN,
+        {"--socket", cluster.sock, "--global-shm", cluster.gshm, "--wrist-shm", cluster.wshm,
+         "--fps", "40", "--hb-ms", "60", "--scenario", "tidy", "--mock"}));
+    LUMA_EXPECT_TRUE(cluster.braind.spawn(
+        LUMA_BRAIND_BIN,
+        {"--socket", cluster.sock, "--global-shm", cluster.gshm, "--wrist-shm", cluster.wshm,
+         "--hb-ms", "60", "--tick-ms", "20", "--homography", homo_path,
+         "--pick-max-objects", "3", "--pick-detect-preoccupied", "--mock"},
+        cluster.brain_log));
+    LUMA_EXPECT_TRUE(cluster.audiod.spawn(
+        LUMA_AUDIOD_BIN,
+        {"--socket", cluster.sock, "--hb-ms", "60", "--inject-tidy-ms", "150", "--mock"}));
+
+    // 等待四进程闭环自动整理完 3 件物体并触发归位完成播报 + kHome
+    const bool finished = waitUntil([&]() {
+        std::lock_guard<std::mutex> lock(cluster.obs_mu);
+        bool saw_done_tts = false;
+        for (const auto& t : cluster.tts_cmds) {
+            if (std::strstr(t.text, "桌面整理完成") != nullptr ||
+                std::strstr(t.text, "整理完毕") != nullptr) {
+                saw_done_tts = true;
+                break;
+            }
+        }
+        bool saw_home = false;
+        for (const auto& m : cluster.motion_cmds) {
+            if (m.action == SkillAction::kHome) {
+                saw_home = true;
+                break;
+            }
+        }
+        return saw_done_tts && saw_home;
+    }, 8000);
+    LUMA_EXPECT_TRUE(finished);
+
+    // 优雅停止 braind 核对 SUMMARY 统计（必须完整整理 3 件）
+    LUMA_EXPECT_TRUE(cluster.braind.killSignal(SIGTERM));
+    LUMA_EXPECT_TRUE(cluster.braind.waitReaped(3000));
+    std::ifstream ifs(cluster.brain_log);
+    const std::string log_text((std::istreambuf_iterator<char>(ifs)),
+                               std::istreambuf_iterator<char>());
+    LUMA_EXPECT_TRUE(log_text.find("tidied=3") != std::string::npos);
+
+    ::unlink(homo_path.c_str());
 }
 
 LUMA_TEST_MAIN()

@@ -13,6 +13,7 @@
 
 #include "luma/algo/debouncer.hpp"
 #include "luma/algo/doa_yaw_mapper.hpp"
+#include "luma/algo/homography_mapper.hpp"
 #include "luma/algo/visual_servo.hpp"
 #include "luma/app/inproc_app.hpp"
 #include "luma/app/motion_watchdog.hpp"
@@ -26,6 +27,7 @@
 #include "luma/hal/posix_serial_transport.hpp"
 #include "luma/perception/linggou_doa_source.hpp"
 #include "luma/safety/safety_guard.hpp"
+#include "luma/skills/pick_place_skill.hpp"
 #include "luma/skills/post_reading_curiosity_skill.hpp"
 #include "luma/skills/reading_assist_skill.hpp"
 #include "luma/skills/skill_registry.hpp"
@@ -129,10 +131,14 @@ struct BrainDaemonConfig {
     int64_t heartbeat_interval_ms = 100;
     int64_t tick_interval_ms = 50;
     bool enable_curiosity = true;
+    bool enable_pick_place = false;
+    std::string homography_path;
+    algo::HomographyMapper homography_override{};
     bool clear_latch_on_start = true;
     float lux_override = -1.0f;
     skills::ReadingAssistConfig reading_cfg{};
     skills::PostReadingCuriosityConfig curiosity_cfg{};
+    skills::PickPlaceConfig pick_place_cfg{};
     algo::DebounceConfig reading_debounce_cfg{3000, 1500};
     cognition::HarnessConfig harness_cfg{};
     cognition::RuleFallbackConfig fallback_cfg{};
@@ -141,12 +147,17 @@ struct BrainDaemonConfig {
 
 struct BrainDaemonStats {
     uint64_t scenes_processed = 0;
+    uint64_t desk_objects_processed = 0;
+    uint64_t wrist_targets_processed = 0;
+    uint64_t pick_place_objects_tidied = 0;
     uint64_t motion_cmds_sent = 0;
     uint64_t tts_cmds_sent = 0;
     uint64_t shm_frames_read = 0;
     uint64_t shm_reattaches = 0;
     uint32_t wrist_writer_pid = 0;
     uint32_t global_writer_pid = 0;
+    std::string active_skill;
+    std::string active_skill_state = "kIdle";
 };
 
 class BrainDaemon final {
@@ -173,8 +184,14 @@ private:
     struct VisionRestartEvent {
         uint32_t hb_seq = 0;
     };
+    struct WristTargetEvent {
+        core::BookOffsetMsg offset{};
+    };
 
     using BrainEvent = std::variant<core::SceneStateMsg,
+                                    core::DeskObjectsMsg,
+                                    WristTargetEvent,
+                                    core::ArmStateMsg,
                                     skills::VoiceCommandEvent,
                                     VlmResultEvent,
                                     core::SkillCmdAckMsg,
@@ -187,6 +204,7 @@ private:
     void heartbeatLoop();
     void handleSceneOnBrainThread(core::SceneStateMsg scene);
     void dispatchOutputs(skills::SkillStepOutput initial_out, core::SteadyMs now_ms);
+    void syncBrainStatsSnapshot();
     void ensureShmAttached(uint8_t camera_id, bool force_recheck);
     void verifyShmKeyframe(const core::SceneStateMsg& scene);
     void publishClearLatchHandshake(core::SteadyMs now_ms);
@@ -197,6 +215,7 @@ private:
     core::UdsClientBus bus_;
     skills::SkillRegistry registry_;
     skills::ReadingAssistSkill* reading_skill_ = nullptr;
+    skills::PickPlaceSkill* pick_place_skill_ = nullptr;
     algo::TimeDebouncer reading_debouncer_;
 
     std::unique_ptr<core::ShmFramePool> global_shm_;
@@ -229,7 +248,7 @@ struct VisionDaemonConfig {
     int fps = 10;
     int64_t heartbeat_interval_ms = 100;
     bool mock_mode = true;
-    std::string mock_scenario = "reading";  // reading | idle | phone
+    std::string mock_scenario = "reading";  // reading | idle | phone | tidy
     uint32_t slot_count = 4;
     uint32_t slot_capacity = 64U * 1024U;
 };
@@ -247,6 +266,15 @@ public:
     bool isRunning() const noexcept { return running_.load(std::memory_order_acquire); }
 
 private:
+    struct MockTidyObject {
+        std::string label;
+        float u_norm = 0.5f;
+        float v_norm = 0.5f;
+        float desk_x_mm = 220.0f;
+        float desk_y_mm = 0.0f;
+        bool picked = false;
+    };
+
     void captureLoop();
     void heartbeatLoop();
 
@@ -254,6 +282,11 @@ private:
     std::unique_ptr<core::ShmFramePool> global_shm_;
     std::unique_ptr<core::ShmFramePool> wrist_shm_;
     core::UdsClientBus bus_;
+    std::vector<core::BusSubscription> subs_;
+
+    std::mutex tidy_mu_;
+    core::ArmPose latest_arm_pose_{93.0f, 0.0f, 149.0f, -28.4f, 0.0f, -30.0f};
+    std::vector<MockTidyObject> mock_tidy_objects_;
 
     std::atomic<bool> running_{false};
     std::thread cap_thread_;
@@ -270,6 +303,7 @@ struct AudioDaemonConfig {
     int64_t inject_wake_ms = -1;
     int64_t inject_stop_ms = -1;
     int64_t inject_resume_ms = -1;
+    int64_t inject_tidy_ms = -1;
     std::string alsa_device = "hw:CARD=rockchipes8388,DEV=0";
     bool enable_es8388_i2c_fix = true;
     std::string tts_model_dir;

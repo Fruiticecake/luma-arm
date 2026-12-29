@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 
 namespace luma::perception {
 
@@ -82,6 +83,125 @@ core::BookOffsetMsg SceneBuilder::buildTargetOffset(const std::vector<Detection>
     msg.area_ratio = std::clamp(box_area / img_area, 0.0f, 1.0f);
     msg.confidence = std::clamp(best->confidence, 0.0f, 1.0f);
     msg.valid = 1;
+    return msg;
+}
+
+core::BookOffsetMsg SceneBuilder::buildMultiLabelTargetOffset(
+    const std::vector<Detection>& dets,
+    int img_w,
+    int img_h,
+    core::SteadyMs now_ms,
+    uint32_t seq,
+    uint8_t camera_id,
+    const std::vector<std::string>& allowed_labels) noexcept {
+    core::BookOffsetMsg msg{};
+    msg.timestamp_ms = now_ms;
+    msg.seq = seq;
+    msg.camera_id = camera_id;
+    msg.valid = 0;
+
+    if (img_w <= 0 || img_h <= 0) {
+        return msg;
+    }
+
+    const Detection* best = nullptr;
+    for (const auto& det : dets) {
+        if (!isValidBox(det)) {
+            continue;
+        }
+        const bool match = allowed_labels.empty() ||
+                           std::find(allowed_labels.begin(), allowed_labels.end(), det.label) !=
+                               allowed_labels.end();
+        if (!match) {
+            continue;
+        }
+        if (best == nullptr || det.confidence > best->confidence) {
+            best = &det;
+        }
+    }
+
+    if (best == nullptr) {
+        return msg;
+    }
+
+    const float w_f = static_cast<float>(img_w);
+    const float h_f = static_cast<float>(img_h);
+    const float cx = 0.5f * (best->x1 + best->x2);
+    const float cy = 0.5f * (best->y1 + best->y2);
+    const float box_area = (best->x2 - best->x1) * (best->y2 - best->y1);
+    const float img_area = w_f * h_f;
+
+    msg.dx_norm = std::clamp((cx / w_f - 0.5f) * 2.0f, -1.0f, 1.0f);
+    msg.dy_norm = std::clamp((cy / h_f - 0.5f) * 2.0f, -1.0f, 1.0f);
+    msg.area_ratio = std::clamp(box_area / img_area, 0.0f, 1.0f);
+    msg.confidence = std::clamp(best->confidence, 0.0f, 1.0f);
+    msg.valid = 1;
+    return msg;
+}
+
+core::DeskObjectsMsg SceneBuilder::buildDeskObjects(const std::vector<Detection>& dets,
+                                                    int img_w,
+                                                    int img_h,
+                                                    core::SteadyMs now_ms,
+                                                    uint32_t seq,
+                                                    uint8_t camera_id,
+                                                    float anchor_y_ratio) noexcept {
+    core::DeskObjectsMsg msg{};
+    msg.timestamp_ms = now_ms;
+    msg.seq = seq;
+    msg.camera_id = camera_id;
+    msg.count = 0;
+
+    if (img_w <= 0 || img_h <= 0 || dets.empty()) {
+        return msg;
+    }
+
+    const float clamped_anchor =
+        std::isfinite(anchor_y_ratio) ? std::clamp(anchor_y_ratio, 0.0f, 1.0f) : 0.92f;
+    const float w_f = static_cast<float>(img_w);
+    const float h_f = static_cast<float>(img_h);
+
+    std::array<const Detection*, core::kMaxDeskObjects> top{};
+    std::size_t top_n = 0;
+
+    for (const auto& det : dets) {
+        if (!isValidBox(det) || det.label.empty()) {
+            continue;
+        }
+        if (top_n < core::kMaxDeskObjects) {
+            top[top_n++] = &det;
+        } else {
+            // 替换当前最低置信度条目，保持零堆分配（noexcept）
+            std::size_t min_idx = 0;
+            for (std::size_t i = 1; i < top_n; ++i) {
+                if (top[i]->confidence < top[min_idx]->confidence) {
+                    min_idx = i;
+                }
+            }
+            if (det.confidence > top[min_idx]->confidence) {
+                top[min_idx] = &det;
+            }
+        }
+    }
+
+    std::sort(top.begin(), top.begin() + static_cast<std::ptrdiff_t>(top_n),
+              [](const Detection* a, const Detection* b) {
+                  return a->confidence > b->confidence;
+              });
+
+    for (std::size_t i = 0; i < top_n; ++i) {
+        const Detection& d = *top[i];
+        core::DeskObjectEntry& entry = msg.items[i];
+        const float cx = 0.5f * (d.x1 + d.x2);
+        const float ay = d.y1 + clamped_anchor * (d.y2 - d.y1);
+        entry.u_norm = std::clamp(cx / w_f, 0.0f, 1.0f);
+        entry.v_norm = std::clamp(ay / h_f, 0.0f, 1.0f);
+        entry.confidence = std::clamp(d.confidence, 0.0f, 1.0f);
+        const std::size_t n = std::min(d.label.size(), sizeof(entry.label) - 1);
+        std::memcpy(entry.label, d.label.data(), n);
+        entry.label[n] = '\0';
+    }
+    msg.count = static_cast<uint8_t>(top_n);
     return msg;
 }
 

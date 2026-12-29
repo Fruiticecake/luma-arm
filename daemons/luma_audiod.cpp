@@ -62,6 +62,8 @@ int main(int argc, char** argv) {
             cfg.inject_stop_ms = std::atoll(argv[++i]);
         } else if (arg == "--inject-resume-ms" && i + 1 < argc) {
             cfg.inject_resume_ms = std::atoll(argv[++i]);
+        } else if (arg == "--inject-tidy-ms" && i + 1 < argc) {
+            cfg.inject_tidy_ms = std::atoll(argv[++i]);
         } else if (arg == "--alsa-device" && i + 1 < argc) {
             cfg.alsa_device = argv[++i];
             cfg.mock_mode = false;

@@ -81,9 +81,22 @@ SkillStepOutput ReadingAssistSkill::onTick(core::SteadyMs now_ms) {
 SkillStepOutput ReadingAssistSkill::onPreempted(PreemptReason reason, core::SteadyMs now_ms) {
     natural_retreat_pending_ = false;
     switch (reason) {
-        case PreemptReason::kPreemptedByHigherSkill:
+        case PreemptReason::kPreemptedByHigherSkill: {
+            const bool was_lit = (sm_.state() == ReadingState::kIlluminatingTrack);
             session_illuminated_ = false;
-            return convertOutput(sm_.forceSoftPreempt(now_ms), now_ms, false);
+            auto out = convertOutput(sm_.forceSoftPreempt(now_ms), now_ms, false);
+            if (was_lit) {
+                core::SkillCmdMsg light_off{};
+                light_off.issued_ms = now_ms;
+                light_off.ttl_ms = sm_.config().default_cmd_ttl_ms;
+                light_off.action = core::SkillAction::kSetLightPwm;
+                light_off.tcp_type = core::TcpType::kLamp;
+                light_off.light_percent = 0;
+                light_off.light_fade_ms = 300;
+                out.cmds.push_back(light_off);
+            }
+            return out;
+        }
         case PreemptReason::kUserStop:
             return convertOutput(
                 sm_.onVoiceCommand(VoiceCommandEvent{now_ms, VoiceCommandType::kStop, false, 0.0f}),

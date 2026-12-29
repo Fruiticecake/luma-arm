@@ -100,6 +100,20 @@ public:
         return false;
     }
 
+    // 显式指向型语音触发判定（如 kTidyDesk「整理桌面」允许作为用户显式意图软交接当前普通技能）
+    virtual bool isExplicitVoiceTrigger(VoiceCommandType voice_type) const noexcept {
+        (void)voice_type;
+        return false;
+    }
+
+    // 抢占防线钩子（保护持物态或显式用户任务不被被动视觉/无关唤醒中途劫持；
+    // 物理安全熔断 kSafetyFault 与急停 kUserStop 永远不可阻挡）
+    virtual bool canBePreemptedByScene() const noexcept { return true; }
+    virtual bool canBePreemptedByVoice(VoiceCommandType voice_type) const noexcept {
+        (void)voice_type;
+        return true;
+    }
+
     // 单线程事件处理入口
     virtual SkillStepOutput onSceneState(const core::SceneStateMsg& scene) = 0;
     virtual SkillStepOutput onVoiceCommand(const VoiceCommandEvent& voice) = 0;
@@ -107,6 +121,15 @@ public:
         (void)ev;
         return {};
     }
+    virtual SkillStepOutput onDeskObjects(const core::DeskObjectsMsg& objects) {
+        (void)objects;
+        return {};
+    }
+    virtual SkillStepOutput onWristTargetOffset(const core::BookOffsetMsg& offset) {
+        (void)offset;
+        return {};
+    }
+    virtual void syncArmPose(const core::ArmPose& pose) noexcept { (void)pose; }
     virtual SkillStepOutput onVlmResult(const VlmConfirmResult& result, core::SteadyMs now_ms) = 0;
     virtual SkillStepOutput onCmdAck(const core::SkillCmdAckMsg& ack) = 0;
     virtual SkillStepOutput onTick(core::SteadyMs now_ms) = 0;

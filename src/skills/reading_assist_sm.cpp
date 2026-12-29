@@ -364,6 +364,8 @@ ReadingStepOutput ReadingAssistSM::onVoiceCommand(const VoiceCommandEvent& voice
             }
             break;
         }
+        case VoiceCommandType::kTidyDesk:
+            break;
     }
 
     out.curr_state = state_;

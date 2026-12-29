@@ -2,6 +2,8 @@
 #include "test_framework.hpp"
 
 #include <cmath>
+#include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -84,6 +86,36 @@ LUMA_TEST(EvaluateLightChangeDetectsLampIllumination) {
     LUMA_EXPECT_TRUE(m_on.confirmed_on);
     LUMA_EXPECT_TRUE(m_on.delta_p95 >= 150.0f);
     LUMA_EXPECT_TRUE(m_on.delta_mean >= 15.0f);
+}
+
+LUMA_TEST(SceneBuilderDeskObjectsAndMultiLabelOffset) {
+    const std::vector<luma::perception::Detection> dets = {
+        {73, "book", 0.95f, 100.0f, 100.0f, 300.0f, 300.0f},
+        {39, "bottle", 0.72f, 400.0f, 200.0f, 600.0f, 600.0f},
+        {41, "cup", 0.86f, 100.0f, 400.0f, 300.0f, 600.0f},
+    };
+
+    const auto desk = luma::perception::SceneBuilder::buildDeskObjects(
+        dets, 1000, 1000, 4200, 7, 0, 0.92f);
+    LUMA_EXPECT_EQ(desk.count, static_cast<uint8_t>(3));
+    LUMA_EXPECT_EQ(desk.seq, static_cast<uint32_t>(7));
+    // Sorted descending by confidence: book (0.95) -> cup (0.86) -> bottle (0.72)
+    LUMA_EXPECT_EQ(std::strcmp(desk.items[0].label, "book"), 0);
+    LUMA_EXPECT_EQ(std::strcmp(desk.items[1].label, "cup"), 0);
+    LUMA_EXPECT_EQ(std::strcmp(desk.items[2].label, "bottle"), 0);
+    // bottle x=[400..600] -> u=0.50; y=[200..600] with anchor 0.92 -> (200 + 0.92*400)/1000 = 0.568
+    LUMA_EXPECT_TRUE(nearEq(desk.items[2].u_norm, 0.50f));
+    LUMA_EXPECT_TRUE(nearEq(desk.items[2].v_norm, 0.568f));
+
+    // Multi-label offset matches {"bottle", "cup"}, ignores higher-confidence "book"
+    const std::vector<std::string> allowed = {"bottle", "cup"};
+    const auto off = luma::perception::SceneBuilder::buildMultiLabelTargetOffset(
+        dets, 1000, 1000, 4300, 8, 1, allowed);
+    LUMA_EXPECT_EQ(off.valid, static_cast<uint8_t>(1));
+    LUMA_EXPECT_TRUE(nearEq(off.confidence, 0.86f));
+    // cup center (200, 500) -> dx = (0.2 - 0.5)*2 = -0.6, dy = (0.5 - 0.5)*2 = 0.0
+    LUMA_EXPECT_TRUE(nearEq(off.dx_norm, -0.60f));
+    LUMA_EXPECT_TRUE(nearEq(off.dy_norm, 0.0f));
 }
 
 LUMA_TEST_MAIN()

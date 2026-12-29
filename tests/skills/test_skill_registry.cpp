@@ -1,8 +1,10 @@
+#include "luma/skills/pick_place_skill.hpp"
 #include "luma/skills/reading_assist_skill.hpp"
 #include "luma/skills/skill_registry.hpp"
 #include "test_framework.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <vector>
@@ -584,6 +586,108 @@ LUMA_TEST(SR08_DebouncedTriggerPreventsSingleFrameBookPreemption) {
     // 真正看书防抖满 3s (reading_debounced=1) -> 伴读软抢占接管
     reg.onSceneState(makeReadingScene(5000, 15.0f, 1, 1, 0, 1));
     LUMA_EXPECT_EQ(reg.activeSkillName(), std::string("reading_assist"));
+}
+
+// ----------------------------------------------------------------------------
+// SR09: 显式语音「整理桌面」软抢占伴读 + 整理期防被动视觉打断 + 持物期禁 kWake 抢占 + 空爪允许 kWake
+// ----------------------------------------------------------------------------
+LUMA_TEST(SR09_TidyVoicePreemptsReadingAndHoldingBlocksSoftPreempt) {
+    SafetyGuard guard;
+    SkillRegistry reg;
+
+    luma::algo::HomographyMapper homography;
+    LUMA_EXPECT_TRUE(homography.fit({
+        {0.0f, 0.0f, 160.0f, -40.0f},
+        {1.0f, 0.0f, 320.0f, -40.0f},
+        {1.0f, 1.0f, 320.0f, 120.0f},
+        {0.0f, 1.0f, 160.0f, 120.0f},
+    }).ok());
+
+    luma::skills::PickPlaceConfig pcfg{};
+    pcfg.align_stable_frames = 1;
+    auto pick = std::make_unique<luma::skills::PickPlaceSkill>(guard, homography, pcfg);
+    auto* pick_ptr = pick.get();
+
+    LUMA_EXPECT_TRUE(reg.registerSkill(std::make_unique<ReadingAssistSkill>(guard)).ok());
+    LUMA_EXPECT_TRUE(reg.registerSkill(std::move(pick)).ok());
+
+    // 1. 伴读进入亮灯追踪态（优先级 60）
+    reg.onSceneState(makeReadingScene(1000, 15.0f, 1, 1, 0, 0));
+    reg.onSceneState(makeReadingScene(1200, 15.0f, 1, 1, 0, 0));
+    auto vlm = reg.onSceneState(makeReadingScene(4200, 15.0f, 1, 1, 0, 1));
+    LUMA_EXPECT_TRUE(vlm.vlm_request.has_value());
+    auto app = reg.onVlmResult({vlm.vlm_request->request_epoch, VlmIntent::kConfirmReading, false, ""}, 4400);
+    const auto* rmove = findAction(app.cmds, SkillAction::kMovePose);
+    LUMA_EXPECT_TRUE(rmove != nullptr);
+    reg.onCmdAck({rmove->cmd_seq, 5800, ErrorCode::kOk, SafetyViolationCode::kNone,
+                  CmdAckState::kCompleted, 0});
+    LUMA_EXPECT_EQ(reg.activeSkillName(), std::string("reading_assist"));
+
+    // 2. 用户显式语音「整理桌面」-> 软交接打断伴读（严禁残余 kHome），激活 pick_place
+    auto tidy_out = reg.onVoiceCommand({6000, VoiceCommandType::kTidyDesk, false, 0.0f});
+    LUMA_EXPECT_EQ(reg.activeSkillName(), std::string("pick_place"));
+    LUMA_EXPECT_FALSE(hasAction(tidy_out.cmds, SkillAction::kHome));
+    const auto* scan_move = findAction(tidy_out.cmds, SkillAction::kMovePose);
+    LUMA_EXPECT_TRUE(scan_move != nullptr);
+
+    // 3. 空爪整理期遇到被动人+书场景 -> 严禁被 ReadingAssist(60) 视觉劫持
+    auto blocked_scene = reg.onSceneState(makeReadingScene(6200, 15.0f, 1, 1, 0, 1));
+    (void)blocked_scene;
+    LUMA_EXPECT_EQ(reg.activeSkillName(), std::string("pick_place"));
+
+    // 4. 推进到持物态（kClosingClaw 完成 -> kLifting）
+    reg.onCmdAck({scan_move->cmd_seq, 6500, ErrorCode::kOk, SafetyViolationCode::kNone,
+                  CmdAckState::kCompleted, 0});
+    luma::core::DeskObjectsMsg desk{};
+    desk.timestamp_ms = 6600;
+    desk.count = 1;
+    desk.items[0].u_norm = 0.25f;
+    desk.items[0].v_norm = 0.25f;
+    desk.items[0].confidence = 0.92f;
+    std::snprintf(desk.items[0].label, sizeof(desk.items[0].label), "bottle");
+    auto approach_out = reg.onDeskObjects(desk);
+    const auto* approach_cmd = findAction(approach_out.cmds, SkillAction::kMovePose);
+    LUMA_EXPECT_TRUE(approach_cmd != nullptr);
+    reg.onCmdAck({approach_cmd->cmd_seq, 7200, ErrorCode::kOk, SafetyViolationCode::kNone,
+                  CmdAckState::kCompleted, 0});
+
+    luma::core::BookOffsetMsg centered{};
+    centered.timestamp_ms = 7300;
+    centered.valid = 1;
+    centered.confidence = 0.90f;
+    auto pre_out = reg.onWristTargetOffset(centered);
+    const auto* pre_cmd = findAction(pre_out.cmds, SkillAction::kMovePose);
+    LUMA_EXPECT_TRUE(pre_cmd != nullptr);
+    auto desc_out = reg.onCmdAck({pre_cmd->cmd_seq, 7800, ErrorCode::kOk, SafetyViolationCode::kNone,
+                                  CmdAckState::kCompleted, 0});
+    auto close_out = reg.onCmdAck({desc_out.cmds[0].cmd_seq, 8400, ErrorCode::kOk,
+                                   SafetyViolationCode::kNone, CmdAckState::kCompleted, 0});
+    auto lift_out = reg.onCmdAck({close_out.cmds[0].cmd_seq, 9000, ErrorCode::kOk,
+                                  SafetyViolationCode::kNone, CmdAckState::kCompleted, 0});
+    (void)lift_out;
+    LUMA_EXPECT_TRUE(pick_ptr->isHoldingObject());
+
+    // 5. 持物期间：即使显式 kWake 唤醒也严禁软抢占（防止持物乱甩！）
+    auto wake_blocked = reg.onVoiceCommand({9100, VoiceCommandType::kWake, false, 0.0f});
+    (void)wake_blocked;
+    LUMA_EXPECT_EQ(reg.activeSkillName(), std::string("pick_place"));
+    LUMA_EXPECT_TRUE(pick_ptr->isHoldingObject());
+
+    // 6. 持物期间：用户喊停 kStop 必须原地 kStop 悬停，严禁发 kHome
+    auto stop_holding = reg.onVoiceCommand({9200, VoiceCommandType::kStop, false, 0.0f});
+    LUMA_EXPECT_TRUE(hasAction(stop_holding.cmds, SkillAction::kStop));
+    LUMA_EXPECT_FALSE(hasAction(stop_holding.cmds, SkillAction::kHome));
+    LUMA_EXPECT_FALSE(reg.hasActiveSkill());
+
+    // 7. 再次发起整理，空爪扫描阶段显式 kWake 允许软抢占切回伴读
+    auto tidy_again = reg.onVoiceCommand({9500, VoiceCommandType::kTidyDesk, false, 0.0f});
+    LUMA_EXPECT_EQ(reg.activeSkillName(), std::string("pick_place"));
+    LUMA_EXPECT_FALSE(pick_ptr->isHoldingObject());
+    (void)tidy_again;
+
+    auto wake_preempt = reg.onVoiceCommand({9600, VoiceCommandType::kWake, false, 0.0f});
+    LUMA_EXPECT_EQ(reg.activeSkillName(), std::string("reading_assist"));
+    LUMA_EXPECT_FALSE(hasAction(wake_preempt.cmds, SkillAction::kHome));
 }
 
 LUMA_TEST_MAIN()

@@ -61,6 +61,9 @@ public:
 
     // 全部为单线程事件泵入口（零内部锁，纯值返回）
     SkillStepOutput onSceneState(const core::SceneStateMsg& scene);
+    SkillStepOutput onDeskObjects(const core::DeskObjectsMsg& objects);
+    SkillStepOutput onWristTargetOffset(const core::BookOffsetMsg& offset);
+    void syncArmPose(const core::ArmPose& pose) noexcept;
     SkillStepOutput onVoiceCommand(const VoiceCommandEvent& voice);
     SkillStepOutput onVlmResult(const VlmConfirmResult& result, core::SteadyMs now_ms);
     SkillStepOutput onCmdAck(const core::SkillCmdAckMsg& ack);

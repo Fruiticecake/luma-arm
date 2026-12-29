@@ -1,4 +1,6 @@
+#include "luma/algo/homography_mapper.hpp"
 #include "luma/app/inproc_app.hpp"
+#include "luma/skills/pick_place_skill.hpp"
 #include "luma/skills/post_reading_curiosity_skill.hpp"
 #include "luma/app/latest_frame_slot.hpp"
 #include "luma/cognition/cloud_vlm_provider.hpp"
@@ -599,6 +601,98 @@ LUMA_TEST(A08_OfflineReadingToPostReadingCuriosity4AFullChain) {
     app.pushTick(3800);
     LUMA_EXPECT_TRUE(waitUntil([&]() { return app.activeSkillName().empty(); }));
 
+    app.stop();
+}
+
+// ----------------------------------------------------------------------------
+// A09: 单进程全栈桌面整理闭环（伴读开灯 -> 语音 kTidyDesk 软抢占 -> 2 物体依次整理归位 -> 回零）
+// ----------------------------------------------------------------------------
+LUMA_TEST(A09_VoiceTidyDeskFullLoopAndPreemption) {
+    std::atomic<SteadyMs> fake_now{1000};
+    SafetyLimits limits{};
+    const SafetyGuard guard(limits);
+    auto executor = std::make_shared<MockArmExecutor>(limits);
+
+    luma::algo::HomographyMapper homography;
+    LUMA_EXPECT_TRUE(homography.fit({
+        {0.0f, 0.0f, 160.0f, -40.0f},
+        {1.0f, 0.0f, 320.0f, -40.0f},
+        {1.0f, 1.0f, 320.0f, 120.0f},
+        {0.0f, 1.0f, 160.0f, 120.0f},
+    }).ok());
+
+    luma::skills::PickPlaceConfig pcfg{};
+    pcfg.align_stable_frames = 1;
+    pcfg.max_objects_per_session = 2;
+
+    InProcAppConfig cfg{};
+    cfg.lux_override = -1.0f;
+    cfg.reading_debounce_cfg = {100, 100};
+    cfg.enable_auto_tick = false;
+
+    InProcApp app(limits, executor, nullptr, cfg, [&]() { return fake_now.load(); });
+    auto pick = std::make_unique<luma::skills::PickPlaceSkill>(guard, homography, pcfg);
+    auto* pick_ptr = pick.get();
+    LUMA_EXPECT_TRUE(app.registerSkill(std::move(pick)).ok());
+    LUMA_EXPECT_TRUE(app.start().ok());
+
+    // 1. 先进入伴读亮灯状态
+    app.pushRawDetections(makeReadingDetections(), 1000, 1);
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return app.currentState() == ReadingState::kObserving; }));
+    fake_now.store(1200);
+    app.pushRawDetections(makeReadingDetections(), 1200, 1);
+    LUMA_EXPECT_TRUE(
+        waitUntil([&]() { return app.currentState() == ReadingState::kIlluminatingTrack; }));
+    LUMA_EXPECT_TRUE(executor->currentLightPercent() > 0);
+
+    // 2. 语音触发「整理桌面」-> 软交接关灯并激活 pick_place（MockArmExecutor 同步完成扫描停泊）
+    fake_now.store(2000);
+    app.pushVoiceCommand({2000, VoiceCommandType::kTidyDesk, false, 0.0f});
+    LUMA_EXPECT_TRUE(
+        waitUntil([&]() { return app.activeSkillName() == std::string("pick_place"); }));
+    LUMA_EXPECT_EQ(executor->currentLightPercent(), static_cast<uint8_t>(0));
+    LUMA_EXPECT_EQ(app.activeSkillStateName(), std::string("kScanningGlobal"));
+
+    // 3. 喂入全局双目标 -> MockArmExecutor 同步完成粗趋近进入 kAligningWrist
+    luma::core::DeskObjectsMsg desk1{};
+    desk1.timestamp_ms = 2200;
+    desk1.seq = 1;
+    desk1.count = 2;
+    desk1.items[0] = {0.25f, 0.25f, 0.92f, "bottle"};
+    desk1.items[1] = {0.50f, 0.50f, 0.88f, "cup"};
+    app.pushDeskObjects(desk1);
+    LUMA_EXPECT_TRUE(
+        waitUntil([&]() { return app.activeSkillStateName() == std::string("kAligningWrist"); }));
+
+    // 4. 腕眼居中命中 -> 连续自动走完抓取/搬运/放回 slot_0 并回到 kScanningGlobal
+    BookOffsetMsg centered{};
+    centered.timestamp_ms = 2400;
+    centered.seq = 1;
+    centered.valid = 1;
+    centered.confidence = 0.90f;
+    app.pushWristTargetOffset(centered);
+    LUMA_EXPECT_TRUE(
+        waitUntil([&]() { return app.activeSkillStateName() == std::string("kScanningGlobal"); }));
+    LUMA_EXPECT_EQ(pick_ptr->stats().objects_tidied, uint32_t{1});
+
+    // 5. 第二件物体（仅剩 cup）-> 抓取归位 slot_1 后达 max_objects=2 自动回零退回空闲
+    luma::core::DeskObjectsMsg desk2{};
+    desk2.timestamp_ms = 2800;
+    desk2.seq = 2;
+    desk2.count = 1;
+    desk2.items[0] = {0.50f, 0.50f, 0.88f, "cup"};
+    app.pushDeskObjects(desk2);
+    LUMA_EXPECT_TRUE(
+        waitUntil([&]() { return app.activeSkillStateName() == std::string("kAligningWrist"); }));
+
+    centered.timestamp_ms = 3000;
+    centered.seq = 2;
+    app.pushWristTargetOffset(centered);
+    LUMA_EXPECT_TRUE(waitUntil([&]() { return app.activeSkillName().empty(); }));
+
+    LUMA_EXPECT_EQ(pick_ptr->stats().objects_tidied, uint32_t{2});
+    LUMA_EXPECT_EQ(app.stats().desk_objects_processed, uint64_t{2});
+    LUMA_EXPECT_EQ(app.stats().wrist_targets_processed, uint64_t{2});
     app.stop();
 }
 

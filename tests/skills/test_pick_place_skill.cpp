@@ -481,4 +481,25 @@ LUMA_TEST(PP08_PreoccupiedSlotDetectionAvoidsCollisionAndReturnsHomeWhenFull) {
     LUMA_EXPECT_EQ(skill.stats().objects_tidied, uint32_t{1});
 }
 
+LUMA_TEST(PP09_CliConfigParsersAndPodDeskObjectsEntry) {
+    const auto labels = luma::skills::parseTargetLabelsCsv(" bottle , cup,, mouse ");
+    LUMA_EXPECT_EQ(labels.size(), std::size_t{3});
+    LUMA_EXPECT_EQ(labels[0], std::string("bottle"));
+    LUMA_EXPECT_EQ(labels[1], std::string("cup"));
+    LUMA_EXPECT_EQ(labels[2], std::string("mouse"));
+
+    std::vector<luma::skills::DropZoneSlot> slots;
+    LUMA_EXPECT_TRUE(
+        luma::skills::parseDropSlotsSpec("190,130,110; 260,130,115,cup", slots).ok());
+    LUMA_EXPECT_EQ(slots.size(), std::size_t{2});
+    LUMA_EXPECT_TRUE(std::fabs(slots[0].x_mm - 190.0f) < 1e-4f);
+    LUMA_EXPECT_EQ(slots[0].preferred_label, std::string(""));
+    LUMA_EXPECT_TRUE(std::fabs(slots[1].place_z_mm - 115.0f) < 1e-4f);
+    LUMA_EXPECT_EQ(slots[1].preferred_label, std::string("cup"));
+
+    std::vector<luma::skills::DropZoneSlot> bad_slots;
+    LUMA_EXPECT_FALSE(luma::skills::parseDropSlotsSpec("190,bad,110", bad_slots).ok());
+    LUMA_EXPECT_FALSE(luma::skills::parseDropSlotsSpec("   ", bad_slots).ok());
+}
+
 LUMA_TEST_MAIN()
