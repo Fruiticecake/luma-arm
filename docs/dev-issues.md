@@ -191,4 +191,11 @@
     - **Stage 3（还原初始快照）**：`tidied=2, retries=0, skipped=0`，Verify PASS（橙瓶 `10.5mm`、蓝瓶 `17.3mm`）；
     - **Stage 4A（整理为默认模样）**：`tidied=2, retries=0, skipped=0`（期间 Wi-Fi 瞬断经 `COM8` 自动自愈不中断动作），Verify PASS（橙瓶 `7.8mm`、蓝瓶 `9.5mm`）；
     - **Stage 4B/4C（互换死锁防撞 + 预占跳过还原初始）**：验证 2-cycle 死锁自动借道暂存位（`staging=1`）并在落点距他槽 `36mm < 55mm` 时安全防撞中止；随后还原初始快照时准确跳过已归位蓝瓶、仅搬回橙瓶（`tidied=1`，Verify PASS，终态电压 `12.35V` 安全停泊）；
-    - **Stage 5（四进程 UDS + 跨平台矩阵）**：RK3588 四进程 `--pick-layout` 联调 `routed=599, slow_kicked=0, tts_spoken=2`；WSL 三矩阵（ASan+UBSan / TSan / Release）与 RK3588 原生 **`26/26`** 单测全绿，0 警告。
+    - **Stage 5（四进程 UDS + 跨平台矩阵）**：RK3588 四进程 `--pick-layout` 联调 `routed=599, slow_kicked=0, tts_spoken=2`；WSL 三矩阵（ASan+UBSan / TSan / Release）与 RK3588 原生 **`26/26`** 单测全绿，0 警告；
+    - **全流程实机录像验收（2026-12-30）**：针对桌面新增深蓝纸巾包干扰、橙瓶臂影亮度衰减及蓝瓶白标签锚点偏置，进一步收窄 `bottle_blue` HSV（`H=[90,110], S=[38,145]`）并叠加 YOLO `bottle/cup` 2.5× 语义加权、调整腕眼橙瓶阴影阈值（`s_min=68, v_min=112`）与 `workspace_y_max_mm=42.0`，最终完成 P0→P1(摆乱)→P2(恢复初始)→P3(默认模样)→P4(终态恢复初始) 全流程 **`0` 重试 PASS**，硬件 `mpph264enc` 编码归档至 `artifacts/videos/2026-12-30_101724_desk_tidy_acceptance_pass.mp4`（期间 `COM8` 带外看门狗自动自愈 4 次 Wi-Fi 瞬断，终态 `12.368 V` 安全停泊）。
+
+### `ISS-020`｜抓取位姿精度、避碰轨迹规划与放置后二次检查/倾倒恢复机制缺失（🔴 未解决，GitHub Issue #21）
+- **现象与算法短板**：
+  1. **缺少放置后二次复检与倾倒恢复**：当前 `PickPlaceSkill` 在 `kRetracting` 后即标记槽位完成，未做放置后视觉直立/落点复检；也未利用 NexArm `0x0B` 夹爪闭环角度（实抓 `-7°~-13°` vs 滑脱 `-5°→+12°` vs 空抓 `+12°`）拦截空抓/滑脱；若瓶体在摆放中倾倒（高度约 `25mm < min_lamp_safe_z_mm=75mm`），无法识别倒伏态并触发恢复或安全降级；
+  2. **抓取对准与转运避碰算法待升级**：当前依赖 2D HSV 质心 + 固定基坐标系 `offset_x=14mm` 开环偏置 + 单段 `0x08` 直线插补，易受阴影、白标签偏置影响，在密集布局或邻近桌面杂物/机械臂底座时缺少 2.5D 障碍物避碰与夹爪开合方向碰撞预检，且未随水平半径 `R` 动态求解逆解可达姿态。
+- **后续演进跟踪**：已在 GitHub 建单跟踪（[Fruiticecake/luma-arm#21](https://github.com/Fruiticecake/luma-arm/issues/21)），按 `P0` 本体感知验抓 + `kVerifyingPlace` 二次复检 → `P1` 瓶盖/轮廓中心几何抓取 + 2.5D 绕障规划与倾倒分级恢复 → `P2` 逆解可达包络自适应分阶段实施。

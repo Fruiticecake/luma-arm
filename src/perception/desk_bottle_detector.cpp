@@ -101,7 +101,7 @@ std::vector<Detection> DeskBottleDetector::detectGlobal(
             cv::connectedComponentsWithStats(mask, labels, stats, centroids, 8, CV_32S);
 
         int best_idx = -1;
-        int best_area = 0;
+        double best_score = 0.0;
         for (int i = 1; i < n_comp; ++i) {
             const int area = stats.at<int>(i, cv::CC_STAT_AREA);
             const int bx = stats.at<int>(i, cv::CC_STAT_LEFT);
@@ -128,8 +128,20 @@ std::vector<Detection> DeskBottleDetector::detectGlobal(
                 xy->y < cfg_.workspace_y_min_mm || xy->y > cfg_.workspace_y_max_mm) {
                 continue;
             }
-            if (area > best_area) {
-                best_area = area;
+            double score = static_cast<double>(area);
+            // 若该色块落在 YOLO bottle/cup 检测框内，给予 2.5x 语义加权，进一步压制扁平同色杂物
+            const float cx_px = static_cast<float>(bx) + 0.5f * static_cast<float>(bw);
+            const float cy_px = static_cast<float>(by) + 0.5f * static_cast<float>(bh);
+            for (const auto& yd : yolo_dets) {
+                if (yd.confidence >= cfg_.mask_min_conf &&
+                    (yd.label == "bottle" || yd.label == "cup") &&
+                    cx_px >= yd.x1 && cx_px <= yd.x2 && cy_px >= yd.y1 && cy_px <= yd.y2) {
+                    score *= 2.5;
+                    break;
+                }
+            }
+            if (score > best_score) {
+                best_score = score;
                 best_idx = i;
             }
         }

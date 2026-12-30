@@ -23,25 +23,26 @@ struct HsvColorProfile {
 };
 
 struct DeskBottleDetectorConfig {
-    // 全局视角（/dev/video83）实机标定 HSV 区间：橙瓶 + 蓝瓶
+    // 全局视角（/dev/video83）实机标定 HSV 区间：橙瓶 + 浅天蓝瓶（收窄蓝瓶 H/S 上限，避免深蓝纸巾包误检）
     std::vector<HsvColorProfile> global_profiles{
         {"bottle_orange", 6, 24, 45, 210, 130, 255, false},
-        {"bottle_blue", 88, 122, 38, 220, 105, 255, false},
+        {"bottle_blue", 90, 110, 38, 145, 110, 255, false},
     };
 
-    // 腕部视角（/dev/video81）实机标定 HSV 区间
+    // 腕部视角（/dev/video81）实机标定 HSV 区间（橙瓶 s_min=68/v_min=112 兼顾臂影防丢与拒止桌面白影拖尾）
     std::vector<HsvColorProfile> wrist_profiles{
-        {"bottle_orange", 6, 24, 52, 195, 138, 255, true},
-        {"bottle_blue", 86, 126, 35, 230, 95, 255, false},
+        {"bottle_orange", 6, 24, 68, 210, 112, 255, true},
+        {"bottle_blue", 88, 112, 35, 165, 95, 255, false},
     };
 
     // 全局视角允许接受的机械臂安全白桌作业包络（mm）
+    // 注：蓝瓶下部为白色标签，HSV 锚点相对瓶底偏 +Y 约 20~25mm，故 Y 上界放宽至 42mm（桌沿在 ~+65mm）
     float workspace_x_min_mm = 135.0f;
     float workspace_x_max_mm = 385.0f;
     float workspace_y_min_mm = -140.0f;
-    float workspace_y_max_mm = 28.0f;
-    // 屏蔽全局画面顶部桌外木地板区域（v < 0.265），防止桌沿外木地板/拖鞋误检或与橙瓶连通
-    float global_roi_ymin_norm = 0.265f;
+    float workspace_y_max_mm = 42.0f;
+    // 屏蔽全局画面顶部桌外木地板区域（v < 0.255），防止桌沿外木地板/拖鞋误检或与瓶体连通
+    float global_roi_ymin_norm = 0.255f;
 
     int global_min_area = 450;
     int wrist_min_area = 900;
