@@ -39,9 +39,9 @@ struct DeskBottleDetectorConfig {
     float workspace_x_min_mm = 135.0f;
     float workspace_x_max_mm = 385.0f;
     float workspace_y_min_mm = -140.0f;
-    float workspace_y_max_mm = 140.0f;
-    // 屏蔽全局画面顶部桌外木地板区域（v < 0.24），防止靠近桌沿的橙瓶与木地板连通
-    float global_roi_ymin_norm = 0.24f;
+    float workspace_y_max_mm = 28.0f;
+    // 屏蔽全局画面顶部桌外木地板区域（v < 0.265），防止桌沿外木地板/拖鞋误检或与橙瓶连通
+    float global_roi_ymin_norm = 0.265f;
 
     int global_min_area = 450;
     int wrist_min_area = 900;

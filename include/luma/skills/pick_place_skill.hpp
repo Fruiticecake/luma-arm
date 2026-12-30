@@ -133,6 +133,8 @@ struct PickPlaceConfig {
     int max_pick_retries = 2;
     int max_objects_per_session = 6;
     float skip_target_radius_mm = 45.0f;
+    // 腕眼 IBVS 相对全局粗定位锚点的最大允许漂移半径（mm，<=0 表示关闭），防止背景误检把臂拉离桌沿
+    float max_ibvs_drift_mm = 45.0f;
 
     int64_t scan_timeout_ms = 4000;
     int64_t motion_ack_timeout_ms = 4000;

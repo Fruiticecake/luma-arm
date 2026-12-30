@@ -14,7 +14,9 @@
 #include <cmath>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -124,6 +126,83 @@ bool readFreshFrame(cv::VideoCapture& cap, cv::Mat& out, int rotate_deg = 0, int
     return true;
 }
 
+struct FrameRecorder {
+    std::string dir;
+    std::string label;
+    int width = 1280;
+    int height = 720;
+    int next_idx = 1;
+    uint64_t written = 0;
+
+    bool init(const std::string& out_dir, const std::string& rec_label) {
+        dir = out_dir;
+        label = rec_label;
+        if (dir.empty()) {
+            return false;
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        if (ec) {
+            std::cerr << "[REC-WARN] Cannot create record dir " << dir << ": " << ec.message()
+                      << "\n";
+            dir.clear();
+            return false;
+        }
+        int max_idx = 0;
+        for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
+            const std::string fname = ent.path().filename().string();
+            int idx = 0;
+            if (std::sscanf(fname.c_str(), "frame_%d.jpg", &idx) == 1 && idx > max_idx) {
+                max_idx = idx;
+            }
+        }
+        next_idx = max_idx + 1;
+        std::cout << "[REC] Recording frames to " << dir << " starting at frame_" << std::setw(6)
+                  << std::setfill('0') << next_idx << ".jpg (label='" << label << "')\n"
+                  << std::setfill(' ');
+        return true;
+    }
+
+    bool enabled() const noexcept { return !dir.empty(); }
+
+    void writeFrame(const cv::Mat& bgr, int repeat = 1) {
+        if (!enabled() || bgr.empty() || repeat <= 0) {
+            return;
+        }
+        cv::Mat canvas;
+        if (bgr.cols == width && bgr.rows == height) {
+            canvas = bgr;
+        } else {
+            canvas = cv::Mat(height, width, CV_8UC3, cv::Scalar(18, 20, 24));
+            const double scale = std::min(static_cast<double>(width) / static_cast<double>(bgr.cols),
+                                          static_cast<double>(height) / static_cast<double>(bgr.rows));
+            const int rw = std::max(1, std::min(width, static_cast<int>(std::lround(bgr.cols * scale))));
+            const int rh = std::max(1, std::min(height, static_cast<int>(std::lround(bgr.rows * scale))));
+            cv::Mat resized;
+            cv::resize(bgr, resized, cv::Size(rw, rh), 0.0, 0.0, cv::INTER_LINEAR);
+            const int ox = (width - rw) / 2;
+            const int oy = (height - rh) / 2;
+            resized.copyTo(canvas(cv::Rect(ox, oy, rw, rh)));
+        }
+        std::vector<uchar> jpg_buf;
+        static const std::vector<int> kJpgParams{cv::IMWRITE_JPEG_QUALITY, 82};
+        if (!cv::imencode(".jpg", canvas, jpg_buf, kJpgParams)) {
+            return;
+        }
+        for (int r = 0; r < repeat; ++r) {
+            char name[64];
+            std::snprintf(name, sizeof(name), "/frame_%06d.jpg", next_idx++);
+            const std::string full = dir + name;
+            std::FILE* fp = std::fopen(full.c_str(), "wb");
+            if (fp != nullptr) {
+                (void)std::fwrite(jpg_buf.data(), 1, jpg_buf.size(), fp);
+                std::fclose(fp);
+                ++written;
+            }
+        }
+    }
+};
+
 struct DualCameraMux {
     std::string global_dev;
     std::string wrist_dev;
@@ -173,7 +252,7 @@ struct DualCameraMux {
         }
     }
 
-    bool ensureGlobal() {
+    bool ensureGlobal(bool fast_reopen = false) {
         if (!global_available) {
             return false;
         }
@@ -182,7 +261,7 @@ struct DualCameraMux {
         }
         if (exclusive_mux && wcap.isOpened()) {
             wcap.release();
-            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            std::this_thread::sleep_for(std::chrono::milliseconds(fast_reopen ? 40 : 80));
         }
         std::string backend;
         bool is_gst = false;
@@ -190,8 +269,8 @@ struct DualCameraMux {
             return false;
         }
         if (is_gst) {
-            warmupCameraFrames(gcap, 25, 1500);
-        } else {
+            warmupCameraFrames(gcap, fast_reopen ? 4 : 25, fast_reopen ? 300 : 1500);
+        } else if (!fast_reopen) {
             warmupCameraFrames(gcap, 4, 400);
         }
         return true;
@@ -547,6 +626,8 @@ void printUsage(const char* prog) {
         << "  --grasp-z-map <csv> Per-label grasp Z map, e.g. \"bottle_orange:140,bottle_blue:126\"\n"
         << "  --detect-preoccupied Enable preoccupied/blocking slot detection\n"
         << "  --snap-global <p>   Output path for annotated global evidence JPEG\n"
+        << "  --record-frames-dir <d> Save sequential 1280x720 JPEGs for verification video\n"
+        << "  --record-label <txt> Banner prefix shown in recorded verification video\n"
         << "  --no-park-on-exit   Do not auto-park arm on execute exit/abort\n"
         << "  --model <path>        RKNN model (default /root/luma-arm/assets/yolov8.rknn)\n"
         << "  --global-cam <dev>    Global camera (default /dev/video62)\n"
@@ -612,6 +693,8 @@ int main(int argc, char** argv) {
     std::string staging_spec;
     std::string grasp_z_map_spec;
     std::string snap_global_path;
+    std::string record_frames_dir;
+    std::string record_label;
     std::string save_wrist_snap_path;
     std::string batch_points;
     std::string goto_pose_spec;
@@ -684,6 +767,10 @@ int main(int argc, char** argv) {
             pick_cfg.detect_preoccupied_drop_slots = true;
         } else if (arg == "--snap-global") {
             snap_global_path = needVal("--snap-global");
+        } else if (arg == "--record-frames-dir") {
+            record_frames_dir = needVal("--record-frames-dir");
+        } else if (arg == "--record-label") {
+            record_label = needVal("--record-label");
         } else if (arg == "--save-wrist-snap") {
             save_wrist_snap_path = needVal("--save-wrist-snap");
         } else if (arg == "--no-park-on-exit") {
@@ -1031,6 +1118,14 @@ int main(int argc, char** argv) {
     DualCameraMux cams;
     cams.init(global_cam_dev, need_wrist_npu ? wrist_cam_dev : "/dev/null");
 
+    FrameRecorder recorder;
+    if (!record_frames_dir.empty()) {
+        recorder.init(record_frames_dir, record_label);
+    }
+    auto withRecPrefix = [&](const std::string& s) -> std::string {
+        return record_label.empty() ? s : ("[" + record_label + "] " + s);
+    };
+
     // ------------------------------------------------------------------------
     // Mode: snapshot / verify (zero-motion global multi-frame median capture)
     // ------------------------------------------------------------------------
@@ -1119,8 +1214,10 @@ int main(int argc, char** argv) {
                 const std::string out_img =
                     snap_global_path.empty() ? "/tmp/pick_snapshot.jpg" : snap_global_path;
                 drawDetectionsOverlay(last_frame, last_gdf, &homography, &snap.slots,
-                                      "LUMA DESK SNAPSHOT [GLOBAL]", use_bottom_anchor);
+                                      withRecPrefix("LUMA DESK SNAPSHOT [GLOBAL]"),
+                                      use_bottom_anchor);
                 cv::imwrite(out_img, last_frame);
+                recorder.writeFrame(last_frame, 18);
                 std::cout << "[SNAP] Saved " << out_img << "\n";
             }
             return 0;
@@ -1128,6 +1225,7 @@ int main(int argc, char** argv) {
 
         // mode == "verify"
         bool all_ok = true;
+        std::ostringstream summary_line;
         for (const auto& slot : pick_cfg.drop_slots) {
             const auto it = xs_by_label.find(slot.preferred_label);
             if (it == xs_by_label.end() || it->second.empty()) {
@@ -1144,6 +1242,8 @@ int main(int argc, char** argv) {
             if (!pass) {
                 all_ok = false;
             }
+            summary_line << " " << slot.preferred_label << "=" << std::fixed << std::setprecision(1)
+                         << err << "mm";
             std::cout << "[VERIFY] " << (pass ? "PASS" : "FAIL") << " slot=" << slot.name
                       << " label=" << slot.preferred_label << " actual=(" << std::fixed
                       << std::setprecision(1) << mx << "," << my << ") expected=(" << slot.x_mm
@@ -1153,10 +1253,13 @@ int main(int argc, char** argv) {
         if (!last_frame.empty()) {
             const std::string out_img =
                 snap_global_path.empty() ? "/tmp/pick_verify.jpg" : snap_global_path;
-            drawDetectionsOverlay(last_frame, last_gdf, &homography, &pick_cfg.drop_slots,
-                                  std::string("LUMA DESK VERIFY: ") + (all_ok ? "PASS" : "FAIL"),
-                                  use_bottom_anchor);
+            drawDetectionsOverlay(
+                last_frame, last_gdf, &homography, &pick_cfg.drop_slots,
+                withRecPrefix(std::string("VERIFY: ") + (all_ok ? "PASS" : "FAIL") +
+                              summary_line.str()),
+                use_bottom_anchor);
             cv::imwrite(out_img, last_frame);
+            recorder.writeFrame(last_frame, 20);
             std::cout << "[SNAP] Saved " << out_img << "\n";
         }
         return all_ok ? 0 : 1;
@@ -1355,8 +1458,53 @@ int main(int argc, char** argv) {
                             if (!mst.ok()) {
                                 return mst;
                             }
-                            std::this_thread::sleep_for(
-                                std::chrono::milliseconds(static_cast<int>(dur) + 300));
+                            const int64_t wait_total_ms = static_cast<int64_t>(dur) + 300;
+                            const auto wait_end = luma::core::steadyNowMs() + wait_total_ms;
+                            if (recorder.enabled() &&
+                                skill.pickState() != luma::skills::PickPlaceState::kAligningWrist &&
+                                wait_total_ms >= 500) {
+                                // Let the 20-byte UART frame finish TX, then record live overhead
+                                // arm motion at ~12 FPS and release gcap before 0x0B readback.
+                                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                                if (cams.ensureGlobal(true)) {
+                                    std::ostringstream bss;
+                                    bss << skill.stateName();
+                                    const std::string albl = skill.activeTargetLabel();
+                                    if (!albl.empty()) {
+                                        bss << " (" << albl << ")";
+                                    }
+                                    bss << " -> (" << std::fixed << std::setprecision(0)
+                                        << pose.x_mm << "," << pose.y_mm << "," << pose.z_mm
+                                        << ") Claw=" << pose.claw_deg;
+                                    const std::string banner = withRecPrefix(bss.str());
+                                    const luma::perception::DetectionFrame empty_df{};
+                                    while (!g_stop && (wait_end - luma::core::steadyNowMs()) > 95) {
+                                        const auto f_t0 = luma::core::steadyNowMs();
+                                        cv::Mat mframe;
+                                        if (readFreshFrame(cams.gcap, mframe, global_rotate, 0)) {
+                                            drawDetectionsOverlay(mframe, empty_df, &homography,
+                                                                  &pick_cfg.drop_slots, banner,
+                                                                  use_bottom_anchor);
+                                            recorder.writeFrame(mframe);
+                                        }
+                                        const auto spent = luma::core::steadyNowMs() - f_t0;
+                                        const auto rem = wait_end - luma::core::steadyNowMs() - 95;
+                                        const int64_t slp = std::min<int64_t>(
+                                            std::max<int64_t>(0, 80 - spent),
+                                            std::max<int64_t>(0, rem));
+                                        if (slp > 5) {
+                                            std::this_thread::sleep_for(
+                                                std::chrono::milliseconds(slp));
+                                        }
+                                    }
+                                    cams.gcap.release();
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(35));
+                                }
+                            }
+                            const int64_t remain_ms = wait_end - luma::core::steadyNowMs();
+                            if (remain_ms > 0) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(remain_ms));
+                            }
                             (void)arm->getCurrentState(out_st, 500);
                             std::this_thread::sleep_for(std::chrono::milliseconds(60));
                             if (arm->getCurrentState(out_st, 600).ok()) {
@@ -1433,12 +1581,15 @@ int main(int argc, char** argv) {
                     mergeColorBottleDetectionsGlobal(gframe, bottle_detector, homography,
                                                      use_bottom_anchor, pick_cfg.target_labels,
                                                      wrist_detector_mode, gdf);
-                    if (mjpeg != nullptr) {
+                    if (mjpeg != nullptr || recorder.enabled()) {
                         cv::Mat vis = gframe.clone();
                         drawDetectionsOverlay(vis, gdf, &homography, &pick_cfg.drop_slots,
-                                              std::string("PICK ") + skill.stateName(),
+                                              withRecPrefix(std::string("PICK ") + skill.stateName()),
                                               use_bottom_anchor);
-                        mjpeg->updateFrame(vis);
+                        if (mjpeg != nullptr) {
+                            mjpeg->updateFrame(vis);
+                        }
+                        recorder.writeFrame(vis, 3);
                     }
                     if (!dispatchOutput(skill.onGlobalDetections(
                             toGlobalTargetDets(gdf, use_bottom_anchor), now_ms))) {
@@ -1491,9 +1642,9 @@ int main(int argc, char** argv) {
                                   << std::setprecision(2) << offset.confidence << "\n";
                     }
                     cv::Mat vis = wframe.clone();
-                    drawDetectionsOverlay(vis, wdf, nullptr, nullptr,
-                                          std::string("PICK ") + skill.stateName() + " " +
-                                              active_lbl);
+                    drawDetectionsOverlay(
+                        vis, wdf, nullptr, nullptr,
+                        withRecPrefix(std::string("WRIST IBVS ") + active_lbl));
                     cv::imwrite("/tmp/pick_exec_wrist.jpg", vis);
                     if (!active_lbl.empty()) {
                         cv::imwrite("/tmp/pick_exec_wrist_" + active_lbl + ".jpg", vis);
@@ -1501,6 +1652,7 @@ int main(int argc, char** argv) {
                     if (mjpeg != nullptr) {
                         mjpeg->updateFrame(vis);
                     }
+                    recorder.writeFrame(vis, 2);
                     if (!dispatchOutput(skill.onWristTargetOffset(offset))) {
                         break;
                     }
@@ -1530,6 +1682,7 @@ int main(int argc, char** argv) {
               << " align_steps=" << skill.stats().align_steps_sent
               << " retries=" << skill.stats().pick_retries
               << " skipped=" << skill.stats().targets_skipped
-              << " safety_rejects=" << skill.stats().safety_rejects << "\n";
+              << " safety_rejects=" << skill.stats().safety_rejects
+              << " rec_frames=" << recorder.written << "\n";
     return 0;
 }

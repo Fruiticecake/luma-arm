@@ -980,6 +980,15 @@ SkillStepOutput PickPlaceSkill::onWristTargetOffset(const core::BookOffsetMsg& o
         return out;
     }
 
+    if (cfg_.max_ibvs_drift_mm > 0.0f && active_target_.has_value()) {
+        const float drift = std::hypot(step.next_pose.x_mm - active_target_->desk_x_mm,
+                                       step.next_pose.y_mm - active_target_->desk_y_mm);
+        if (drift > cfg_.max_ibvs_drift_mm) {
+            handleAlignmentFailure(now_ms, out);
+            return out;
+        }
+    }
+
     if (!emitCheckedMove(step.next_pose, step.duration_ms, now_ms, out)) {
         handleAlignmentFailure(now_ms, out);
         return out;

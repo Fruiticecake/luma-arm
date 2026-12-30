@@ -203,9 +203,12 @@ std::optional<Detection> DeskBottleDetector::detectWrist(
             if (area < cfg_.wrist_min_area || bw < 18 || bh < 18) {
                 continue;
             }
-            if (prof.reject_left_wood_strip && bx <= 8 &&
-                bh > static_cast<int>(0.42 * static_cast<double>(bgr.rows))) {
-                continue;
+            if (prof.reject_left_wood_strip) {
+                const int img_area = bgr.cols * bgr.rows;
+                if ((bx <= 18 && bh > static_cast<int>(0.35 * static_cast<double>(bgr.rows))) ||
+                    area > static_cast<int>(0.40 * static_cast<double>(img_area))) {
+                    continue;
+                }
             }
             const float aspect = static_cast<float>(bw) / static_cast<float>(bh);
             if (aspect < 0.35f || aspect > 2.8f) {

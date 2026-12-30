@@ -706,4 +706,41 @@ LUMA_TEST(PP13_PerLabelGraspZAppliesSpecificHeight) {
     LUMA_EXPECT_TRUE(std::fabs(out.cmds[0].target_pose.z_mm - 122.0f) < 0.5f);
 }
 
+LUMA_TEST(PP14_WristIbvsDriftGuardBlocksBackgroundHijack) {
+    SafetyGuard guard;
+    PickPlaceConfig cfg;
+    cfg.max_ibvs_drift_mm = 20.0f;
+    cfg.max_pick_retries = 0;  // Immediately skip on drift failure
+    cfg.align_step_interval_ms = 0;
+    cfg.drop_slots = {{"slot_0", "bottle", 190.0f, 130.0f, 110.0f, 35.0f}};
+
+    PickPlaceSkill skill(guard, makeTestHomography(), cfg);
+    auto out = skill.startSession(1000);
+    out = skill.onCmdAck(makeCompletedAck(out, 1500));
+
+    // Bottle at (X=250, Y=0)
+    out = skill.onGlobalDetections({{"bottle", 0.6f, 0.5f, 0.90f}}, 1600);
+    out = skill.onCmdAck(makeCompletedAck(out, 2000));
+    LUMA_EXPECT_EQ(skill.pickState(), PickPlaceState::kAligningWrist);
+
+    // Persistent fake left-side wood blob (dx=-0.50 -> +Y step of 12mm each)
+    BookOffsetMsg off{};
+    off.valid = 1;
+    off.confidence = 0.85f;
+    off.dx_norm = -0.50f;
+    off.dy_norm = 0.0f;
+
+    // Step 1: Y=0 -> +12mm (within 20mm drift budget)
+    off.timestamp_ms = 2100;
+    out = skill.onWristTargetOffset(off);
+    LUMA_EXPECT_EQ(skill.pickState(), PickPlaceState::kAligningWrist);
+    out = skill.onCmdAck(makeCompletedAck(out, 2400));
+
+    // Step 2: Y=+12 -> +24mm (> 20mm drift budget) -> MUST abort alignment & skip instead of drifting off desk!
+    off.timestamp_ms = 2500;
+    out = skill.onWristTargetOffset(off);
+    LUMA_EXPECT_EQ(skill.pickState(), PickPlaceState::kScanningGlobal);
+    LUMA_EXPECT_EQ(skill.stats().targets_skipped, uint32_t{1});
+}
+
 LUMA_TEST_MAIN()
