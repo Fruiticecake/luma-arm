@@ -46,6 +46,8 @@ const char* audioCommandKindName(AudioCommandKind kind) noexcept {
             return "kStop";
         case AudioCommandKind::kResume:
             return "kResume";
+        case AudioCommandKind::kTidyDesk:
+            return "kTidyDesk";
     }
     return "kUnknown";
 }
@@ -55,10 +57,15 @@ AudioCommandKind classifyAudioKeyword(const std::string& keyword) noexcept {
         return AudioCommandKind::kUnknown;
     }
 
-    // Safety-first priority: stop/off phrases always override wake words even in compound utterances.
+    // Safety-first priority: stop/off phrases always override wake/tidy words even in compound utterances.
     if (containsAnyUtf8(keyword, {"停", "关灯", "关闭", "退回", "别照"}) ||
         containsAsciiCaseInsensitive(keyword, "stop")) {
         return AudioCommandKind::kStop;
+    }
+
+    if (containsAnyUtf8(keyword, {"整理", "收拾", "归位"}) ||
+        containsAsciiCaseInsensitive(keyword, "tidy")) {
+        return AudioCommandKind::kTidyDesk;
     }
 
     if (containsAnyUtf8(keyword, {"继续", "恢复"}) ||

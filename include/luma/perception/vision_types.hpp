@@ -67,6 +67,31 @@ public:
                                                  uint32_t seq,
                                                  uint8_t camera_id = 0,
                                                  const std::string& target_label = "book") noexcept;
+
+    /**
+     * @brief 从检测列表中挑选置信度最高的白名单目标（支持多类别如 bottle/cup/mouse），
+     *        构造腕眼精对准偏移 DTO（allowed_labels 为空时接受任意目标）。
+     */
+    static core::BookOffsetMsg buildMultiLabelTargetOffset(
+        const std::vector<Detection>& dets,
+        int img_w,
+        int img_h,
+        core::SteadyMs now_ms,
+        uint32_t seq,
+        uint8_t camera_id,
+        const std::vector<std::string>& allowed_labels) noexcept;
+
+    /**
+     * @brief 将全局相机多目标检测结果打包为固定大小 POD DTO（按置信度降序取前 16 个），
+     *        anchor_y_ratio 默认 0.92 使用物体底部贴桌锚点抑制透视高度视差（ISS-014）。
+     */
+    static core::DeskObjectsMsg buildDeskObjects(const std::vector<Detection>& dets,
+                                                 int img_w,
+                                                 int img_h,
+                                                 core::SteadyMs now_ms,
+                                                 uint32_t seq,
+                                                 uint8_t camera_id = 0,
+                                                 float anchor_y_ratio = 0.92f) noexcept;
 };
 
 /**

@@ -28,6 +28,8 @@
 | `ISS-015` | 2026-12-07 | `algo/safety/mech` | 🟡 已规避 | 伴读高频伺服（12.5Hz）叠加 `X=340mm` 大悬臂烤热肩部 `ID2` 触发热保护断力跌落，暴露开环围栏与物理无刹车失效边界 | `luma_brain_demo` 改「到位锁死 + 人手暂停 + `R≤250mm` 低力矩区 + 腕部 `Pitch` 远距投光」 |
 | `ISS-016` | 2026-12-08 | `perception/hal/tools` | 🟢 已根治 | 橙色喷雾瓶端到端抓取三联实测坑：① 全局俯拍被 COCO 检成 `cup`/`bottle` 且腕眼近距顶拍失检；② 腕眼左侧桌外暖色木地板触发 HSV 误吸；③ 全局 UVC（`1.4.2`）与 NexArm CH340（`1.4.1`, `1Mbps`）同 Hub 并发致 `0x08` 静默丢包 | `luma_pick_demo` 增 `--wrist-detector auto`（HSV 橙瓶 + 人手/木地板边缘抑制）、发指令前释放全局 UVC + 闭环读回一次重试，跑通 13 态全闭环 `tidied=1` |
 | `ISS-017` | 2026-12-15 | `hal/perception/execution` | 🟢 已根治 | 聆构 R1 六麦 DOA 接入与 `0x33` 底座微动三联坑：① R329 内核 ASCII 日志污染 `/dev/ttyUSB2` 且 `wakeup_keywords` 阈值传数字会卡死硬件；② `AlsaAudioDevice` 原对非 ES8388 USB 声卡也写 ES8388 `snd_ctl`；③ NexArm `0x33` 卸力态不自动上电且 `0x3D/0x33` 异步广播运动前 `0x0B` 帧堵在 RX FIFO 致读回误判 | `udev` `devpath` 固定软链 + `LinggouFrameParser` 滑动同步 + `AlsaAudioDevice` 声卡名隔离 + `ITransport::flushInput()` + `setTorque(true)`，跑通“你好露玛”全链路真机微动与 `luma-audiod` UDS 联调 |
+| `ISS-018` | 2026-12-15 | `algo/execution/app` | 🟢 已根治 | 全栈 DOA 标定与实机大角转向闭环：NexArm `0x33` 爬坡限速（`~10~15°/s`）致大角读回误判 + R1 阵列高强度探测偶发静默 | 圆周均值标定（`doa_calibration.cfg`）+ 进度感知 `0x0B` 轮询 + `R≤250mm` 低力矩护栏，单/四进程真机转向闭环全通 |
+| `ISS-019` | 2026-12-30 | `perception/skills/tools` | 🟢 已根治 | 双瓶桌面整理（橙瓶+蓝瓶）无人值守实机四联坑：① COCO 俯拍漏检蓝瓶且键盘浅蓝键帽 HSV 与蓝瓶高度重叠；② 腕眼左侧桌外木地板宽度超 `35%` 穿透过滤、顶部桌沿橙瓶与木地板连通；③ 旧单应性基座漂移 `~88mm` 且 `R≈376mm` 抬至 `Z=220mm` 触 IK 顶限；④ 两瓶互换/自阻挡与 Wi-Fi 休眠断链 | 抽离共享 `DeskBottleDetector`（YOLO `keyboard/person` 掩码 + 顶沿 `v<0.24` 屏蔽 + 腕眼锁色防串瓶）+ `PickPlaceSkill` 快照读写/标签归位/暂存位解死锁 + 4 点自主重标（`rms=0.00mm`）+ `transit_z=205mm` + `COM8` 带外保活监控，无人值守跑通「快照→摆乱→还原初始→默认模样→互换防撞→还原初始」全闭环 |
 
 ---
 
@@ -173,3 +175,27 @@
     - 单进程 `luma_brain_demo --execute`：自动加载 `doa_calibration.cfg` + USB 喇叭自唤醒“你好露玛” → `[DOA] raw=43.0° → -22.5°` → `[CMD] kLookAtYaw OK [EXEC]` → `kIdle → kOrienting → kObserving`（`look_at_ok=1, look_at_fail=0`, 稳态读回 `ID1=1794, yaw=-22.09°`）；
     - 四进程 `luma-audiod → luma-braind → luma-motiond --execute`：`doa_rx=1 → voice_sent=1 → motion_cmds=1 → [MOTIOND] kLookAtYaw OK deg=-35.48 target=1645 actual=1654 err=9 attempt=1 [EXEC]`（`look_at=1, retries=0, readback_ok=1, readback_fail=0`, 稳态 `ID1=1648, yaw=-35.18°`）；
     - WSL 三矩阵（ASan+UBSan / TSan / Release）与 RK3588 原生 **`26/26`** 单测全绿，0 警告。
+
+### `ISS-019`｜双瓶（橙瓶+蓝瓶）桌面快照整理无人值守实机四联坑与全闭环验收（🟢 已根治）
+- **现象与实测根因**：
+  1. **蓝瓶漏检与键盘浅蓝键帽 HSV 重叠**：`yolov8.rknn` 在全局俯拍下对蓝瓶返回 `0` 检出；同时下方机械键盘浅蓝键帽 HSV（`H=98..103, S=53..85, V=126..201`）与蓝瓶（`H=96..101, S=44..101, V=144..182`）高度重叠，裸色阈值会被键盘劫持；
+  2. **桌外木地板边缘穿透**：当机械臂偏向桌沿俯拍时，腕眼左侧木地板宽度达 `~42%` 穿透原 `bw < 0.35*cols` 过滤；全局画面顶部桌沿外木地板（`v < 0.24`）在橙瓶贴近桌沿时易与之连通；
+  3. **旧单应性基座漂移与大半径高位 IK 顶限**：距 12-08 标定后实测 `Y` 轴存在约 `88mm` 偏移（通过腕眼无触碰悬停实拍提前发现并规避掉落风险）；且在 `R ≈ 376mm`（`X=361, Y=-107`）处抬至 `Z=220mm, Pitch=-68°` 触及 NexArm 逆解包络顶限（实测仅抬至 `152mm`），降至 `transit_z=205mm` 后全程零告警；
+  4. **标签归位/互换死锁与 Wi-Fi 断链**：旧 `isInsideAnyDropZone()` 忽略标签，两瓶互换时无法识别错位且易发生目标槽位碰撞；长耗时测试期间 RK3588 USB Wi-Fi 仍会偶发休眠丢包。
+- **工程根治与无人值守整机验收（2026-12-30）**：
+  - **1) 共享 `DeskBottleDetector`**：抽离 [desk_bottle_detector.cpp](../src/perception/desk_bottle_detector.cpp)，全局端叠加 YOLO `person`/`keyboard` 掩码 + 顶部木地板屏蔽（`v < 0.24`），腕眼端按 `PickPlaceSkill::activeTargetLabel()` 严格锁色并放宽木地板宽度抑制（`bx <= 8 && bh > 0.42*rows`）；
+  - **2) `PickPlaceSkill` 快照/默认布局与暂存位调度**：落地 `DeskLayoutSnapshot` 持久化（`saveDeskLayoutToFile`/`loadDeskLayoutFromFile`）、标签感知归位检查、`blockedByOtherFor()` 防自阻挡与 2-cycle `staging_slot` 解死锁，新增 `PP10`~`PP13` 单测并在 `luma_pick_demo` / `luma_brain_demo` / `luma-braind` / `luma-motiond` 补齐 `--layout` / `--mode snapshot|verify` / `kGripper` 闭环 `0x0B` 读回与退出低力矩安全停泊；
+  - **3) 无人值守真机 5 阶段全闭环实证（配合 `COM8` 带外自动唤醒 + `nohup` 解耦）**：
+    - 机械臂自主搬运橙瓶采样 4 点重标 `desk_homography.cfg`（`rms=0.00mm`），零运动捕获初始快照 `config/desk_snapshot.cfg`（橙瓶 `(307.6, -14.3)` 复检误差 `0.4mm`、蓝瓶 `(347.7, -106.6)` 误差 `0.8mm`）；
+    - **Stage 2（自主摆乱双瓶）**：`tidied=2, retries=0, skipped=0`，Verify PASS（橙瓶误差 `7.3mm`、蓝瓶 `13.8mm`）；
+    - **Stage 3（还原初始快照）**：`tidied=2, retries=0, skipped=0`，Verify PASS（橙瓶 `10.5mm`、蓝瓶 `17.3mm`）；
+    - **Stage 4A（整理为默认模样）**：`tidied=2, retries=0, skipped=0`（期间 Wi-Fi 瞬断经 `COM8` 自动自愈不中断动作），Verify PASS（橙瓶 `7.8mm`、蓝瓶 `9.5mm`）；
+    - **Stage 4B/4C（互换死锁防撞 + 预占跳过还原初始）**：验证 2-cycle 死锁自动借道暂存位（`staging=1`）并在落点距他槽 `36mm < 55mm` 时安全防撞中止；随后还原初始快照时准确跳过已归位蓝瓶、仅搬回橙瓶（`tidied=1`，Verify PASS，终态电压 `12.35V` 安全停泊）；
+    - **Stage 5（四进程 UDS + 跨平台矩阵）**：RK3588 四进程 `--pick-layout` 联调 `routed=599, slow_kicked=0, tts_spoken=2`；WSL 三矩阵（ASan+UBSan / TSan / Release）与 RK3588 原生 **`26/26`** 单测全绿，0 警告；
+    - **全流程实机录像验收（2026-12-30）**：针对桌面新增深蓝纸巾包干扰、橙瓶臂影亮度衰减及蓝瓶白标签锚点偏置，进一步收窄 `bottle_blue` HSV（`H=[90,110], S=[38,145]`）并叠加 YOLO `bottle/cup` 2.5× 语义加权、调整腕眼橙瓶阴影阈值（`s_min=68, v_min=112`）与 `workspace_y_max_mm=42.0`，最终完成 P0→P1(摆乱)→P2(恢复初始)→P3(默认模样)→P4(终态恢复初始) 全流程 **`0` 重试 PASS**，硬件 `mpph264enc` 编码归档至 `artifacts/videos/2026-12-30_101724_desk_tidy_acceptance_pass.mp4`（期间 `COM8` 带外看门狗自动自愈 4 次 Wi-Fi 瞬断，终态 `12.368 V` 安全停泊）。
+
+### `ISS-020`｜抓取位姿精度、避碰轨迹规划与放置后二次检查/倾倒恢复机制缺失（🔴 未解决，GitHub Issue #21）
+- **现象与算法短板**：
+  1. **缺少放置后二次复检与倾倒恢复**：当前 `PickPlaceSkill` 在 `kRetracting` 后即标记槽位完成，未做放置后视觉直立/落点复检；也未利用 NexArm `0x0B` 夹爪闭环角度（实抓 `-7°~-13°` vs 滑脱 `-5°→+12°` vs 空抓 `+12°`）拦截空抓/滑脱；若瓶体在摆放中倾倒（高度约 `25mm < min_lamp_safe_z_mm=75mm`），无法识别倒伏态并触发恢复或安全降级；
+  2. **抓取对准与转运避碰算法待升级**：当前依赖 2D HSV 质心 + 固定基坐标系 `offset_x=14mm` 开环偏置 + 单段 `0x08` 直线插补，易受阴影、白标签偏置影响，在密集布局或邻近桌面杂物/机械臂底座时缺少 2.5D 障碍物避碰与夹爪开合方向碰撞预检，且未随水平半径 `R` 动态求解逆解可达姿态。
+- **后续演进跟踪**：已在 GitHub 建单跟踪（[Fruiticecake/luma-arm#21](https://github.com/Fruiticecake/luma-arm/issues/21)），按 `P0` 本体感知验抓 + `kVerifyingPlace` 二次复检 → `P1` 瓶盖/轮廓中心几何抓取 + 2.5D 绕障规划与倾倒分级恢复 → `P2` 逆解可达包络自适应分阶段实施。

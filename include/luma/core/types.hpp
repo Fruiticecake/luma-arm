@@ -81,11 +81,13 @@ enum class TopicId : uint8_t {
     kPerceptionSceneState = 1,   // visiond -> braind  (5-10Hz,  Drop-Oldest)
     kPerceptionBookOffset = 2,   // visiond -> motiond (20Hz,    Drop-Oldest 视觉伺服快环)
     kPerceptionHeadPose = 3,     // visiond -> motiond (20Hz,    Drop-Oldest 快环防撞客观事实)
+    kPerceptionDeskObjects = 4,  // visiond -> braind  (5-10Hz,  Drop-Oldest 全局眼多物体整理检测)
+    kPerceptionWristTarget = 5,  // visiond -> braind  (10-20Hz, Drop-Oldest 腕眼抓取精对准偏差)
     kMotionSkillCmd = 10,        // braind  -> motiond (按需,     高优 FIFO 拒绝覆盖)
     kMotionArmState = 11,        // motiond -> braind  (10-20Hz, Drop-Oldest 实时状态反馈)
     kMotionCmdAck = 12,          // motiond -> braind  (事件触发, 高优 FIFO 拒绝覆盖)
     kSafetyEvent = 20,           // motiond -> braind  (事件触发, 高优 FIFO 拒绝覆盖)
-    kAudioVoiceEvent = 25,       // audiod  -> braind  (事件触发, 高优 FIFO 唤醒/急停/恢复)
+    kAudioVoiceEvent = 25,       // audiod  -> braind  (事件触发, 高优 FIFO 唤醒/急停/恢复/整理)
     kAudioTtsCmd = 26,           // braind  -> audiod  (按需,     高优 FIFO 播报/打断)
     kSysHeartbeat = 30,          // braind/visiond/audiod -> motiond (10Hz, Drop-Oldest)
 };
@@ -94,6 +96,8 @@ constexpr bool isDropOldestTopic(TopicId t) noexcept {
     return t == TopicId::kPerceptionSceneState ||
            t == TopicId::kPerceptionBookOffset ||
            t == TopicId::kPerceptionHeadPose ||
+           t == TopicId::kPerceptionDeskObjects ||
+           t == TopicId::kPerceptionWristTarget ||
            t == TopicId::kMotionArmState ||
            t == TopicId::kSysHeartbeat;
 }
@@ -197,6 +201,27 @@ struct HeadPoseMsg {
 };
 static_assert(std::is_trivially_copyable_v<HeadPoseMsg>);
 
+// Topic: kPerceptionDeskObjects (visiond -> braind，全局眼多目标整理检测事实)
+constexpr std::size_t kMaxDeskObjects = 16;
+
+struct DeskObjectEntry {
+    float u_norm = 0.5f;         // 归一化像素中心 X in [0, 1]
+    float v_norm = 0.5f;         // 归一化像素锚点 Y in [0, 1]（默认底部 0.92 抑制透视高度视差）
+    float confidence = 0.0f;
+    char label[20] = {0};        // UTF-8/ASCII 类别名以 '\0' 结尾
+};
+static_assert(sizeof(DeskObjectEntry) == 32 && std::is_trivially_copyable_v<DeskObjectEntry>);
+
+struct DeskObjectsMsg {
+    SteadyMs timestamp_ms = 0;
+    uint32_t seq = 0;
+    uint8_t count = 0;           // 有效条目数 [0..kMaxDeskObjects]
+    uint8_t camera_id = 0;       // 0=全局相机
+    uint8_t reserved[2] = {0};
+    DeskObjectEntry items[kMaxDeskObjects]{};
+};
+static_assert(sizeof(DeskObjectsMsg) <= 560 && std::is_trivially_copyable_v<DeskObjectsMsg>);
+
 // Topic: kMotionSkillCmd (braind -> motiond，高层技能执行指令)
 enum class SkillAction : uint8_t {
     kStop = 0,
@@ -289,11 +314,12 @@ struct SafetyEventMsg {
 };
 static_assert(std::is_trivially_copyable_v<SafetyEventMsg>);
 
-// Topic: kAudioVoiceEvent (audiod -> braind，离线 KWS 唤醒/急停/恢复事件)
+// Topic: kAudioVoiceEvent (audiod -> braind，离线 KWS 唤醒/急停/恢复/桌面整理事件)
 enum class AudioVoiceKind : uint8_t {
     kWake = 0,
     kStop = 1,
     kResume = 2,
+    kTidyDesk = 3,
 };
 
 struct AudioVoiceEventMsg {

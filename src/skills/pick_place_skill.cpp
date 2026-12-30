@@ -1,9 +1,14 @@
 #include "luma/skills/pick_place_skill.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <utility>
 
 namespace luma::skills {
@@ -38,6 +43,263 @@ const char* pickPlaceStateName(PickPlaceState state) noexcept {
             return "kReturningHome";
     }
     return "kUnknown";
+}
+
+namespace {
+
+std::string trimAscii(const std::string& s) {
+    std::size_t b = 0;
+    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b])) != 0) {
+        ++b;
+    }
+    std::size_t e = s.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1])) != 0) {
+        --e;
+    }
+    return s.substr(b, e - b);
+}
+
+bool parseFloatStrict(const std::string& s, float& out_val) noexcept {
+    const std::string trimmed = trimAscii(s);
+    if (trimmed.empty()) {
+        return false;
+    }
+    char* end = nullptr;
+    const float v = std::strtof(trimmed.c_str(), &end);
+    if (end == nullptr || *end != '\0' || !std::isfinite(v)) {
+        return false;
+    }
+    out_val = v;
+    return true;
+}
+
+}  // namespace
+
+std::vector<std::string> parseTargetLabelsCsv(const std::string& csv) {
+    std::vector<std::string> labels;
+    std::stringstream ss(csv);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        std::string t = trimAscii(tok);
+        if (!t.empty()) {
+            labels.push_back(std::move(t));
+        }
+    }
+    return labels;
+}
+
+core::Status parseDropSlotsSpec(const std::string& spec, std::vector<DropZoneSlot>& out_slots) {
+    std::vector<DropZoneSlot> parsed;
+    std::stringstream ss(spec);
+    std::string item;
+    std::size_t idx = 0;
+    while (std::getline(ss, item, ';')) {
+        const std::string trimmed = trimAscii(item);
+        if (trimmed.empty()) {
+            continue;
+        }
+        std::vector<std::string> parts;
+        std::stringstream ps(trimmed);
+        std::string p;
+        while (std::getline(ps, p, ',')) {
+            parts.push_back(trimAscii(p));
+        }
+        if (parts.size() < 3 || parts.size() > 4) {
+            return core::Status::Error(core::ErrorCode::kInvalidArg,
+                                       "drop slot must be x,y,z[,label]: " + trimmed);
+        }
+        DropZoneSlot slot{};
+        slot.name = "slot_" + std::to_string(idx++);
+        if (!parseFloatStrict(parts[0], slot.x_mm) ||
+            !parseFloatStrict(parts[1], slot.y_mm) ||
+            !parseFloatStrict(parts[2], slot.place_z_mm)) {
+            return core::Status::Error(core::ErrorCode::kInvalidArg,
+                                       "non-numeric drop slot coordinates: " + trimmed);
+        }
+        if (parts.size() == 4) {
+            slot.preferred_label = parts[3];
+        }
+        parsed.push_back(std::move(slot));
+    }
+    if (parsed.empty()) {
+        return core::Status::Error(core::ErrorCode::kInvalidArg, "empty drop slots specification");
+    }
+    out_slots = std::move(parsed);
+    return core::Status::Ok();
+}
+
+core::Status parseLabelGraspZSpec(const std::string& spec,
+                                  std::vector<std::pair<std::string, float>>& out_map) {
+    std::vector<std::pair<std::string, float>> parsed;
+    std::stringstream ss(spec);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        const std::string trimmed = trimAscii(item);
+        if (trimmed.empty()) {
+            continue;
+        }
+        const std::size_t sep = trimmed.find(':');
+        if (sep == std::string::npos || sep == 0 || sep + 1 >= trimmed.size()) {
+            return core::Status::Error(core::ErrorCode::kInvalidArg,
+                                       "label grasp_z must be label:z_mm: " + trimmed);
+        }
+        const std::string label = trimAscii(trimmed.substr(0, sep));
+        float z_mm = 0.0f;
+        if (label.empty() || !parseFloatStrict(trimmed.substr(sep + 1), z_mm)) {
+            return core::Status::Error(core::ErrorCode::kInvalidArg,
+                                       "invalid label:z_mm entry: " + trimmed);
+        }
+        parsed.emplace_back(label, z_mm);
+    }
+    if (parsed.empty()) {
+        return core::Status::Error(core::ErrorCode::kInvalidArg, "empty label grasp_z spec");
+    }
+    out_map = std::move(parsed);
+    return core::Status::Ok();
+}
+
+core::Status saveDeskLayoutToFile(const std::string& path, const DeskLayoutSnapshot& layout) {
+    if (path.empty()) {
+        return core::Status::Error(core::ErrorCode::kInvalidArg, "empty desk layout path");
+    }
+    if (layout.slots.empty()) {
+        return core::Status::Error(core::ErrorCode::kInvalidArg,
+                                   "cannot save desk layout with zero slots");
+    }
+    auto sanitizeToken = [](const std::string& raw, const std::string& fallback) {
+        std::string s = trimAscii(raw);
+        if (s.empty()) {
+            return fallback;
+        }
+        for (char& ch : s) {
+            if (std::isspace(static_cast<unsigned char>(ch)) != 0) {
+                ch = '_';
+            }
+        }
+        return s;
+    };
+
+    std::ofstream ofs(path);
+    if (!ofs.is_open()) {
+        return core::Status::Error(core::ErrorCode::kIoError,
+                                   "failed to open desk layout for write: " + path);
+    }
+    ofs << "# Luma Desk Tidy Layout Snapshot\n";
+    ofs << "# Format: staging <x_mm> <y_mm> <place_z_mm> <exclusion_radius_mm>\n";
+    ofs << "# Format: slot <name> <label_or_*> <x_mm> <y_mm> <place_z_mm> <exclusion_radius_mm>\n";
+    ofs << std::fixed << std::setprecision(2);
+    if (layout.staging_slot.has_value()) {
+        const auto& stg = *layout.staging_slot;
+        if (!std::isfinite(stg.x_mm) || !std::isfinite(stg.y_mm) ||
+            !std::isfinite(stg.place_z_mm) || !std::isfinite(stg.exclusion_radius_mm) ||
+            stg.exclusion_radius_mm <= 0.0f) {
+            return core::Status::Error(core::ErrorCode::kInvalidArg,
+                                       "non-finite or invalid staging slot in layout");
+        }
+        ofs << "staging " << stg.x_mm << " " << stg.y_mm << " " << stg.place_z_mm << " "
+            << stg.exclusion_radius_mm << "\n";
+    }
+    std::size_t idx = 0;
+    for (const auto& slot : layout.slots) {
+        if (!std::isfinite(slot.x_mm) || !std::isfinite(slot.y_mm) ||
+            !std::isfinite(slot.place_z_mm) || !std::isfinite(slot.exclusion_radius_mm) ||
+            slot.exclusion_radius_mm <= 0.0f) {
+            return core::Status::Error(core::ErrorCode::kInvalidArg,
+                                       "non-finite or invalid slot coordinates in layout");
+        }
+        const std::string name = sanitizeToken(slot.name, "slot_" + std::to_string(idx));
+        const std::string label = sanitizeToken(slot.preferred_label, "*");
+        ofs << "slot " << name << " " << label << " " << slot.x_mm << " " << slot.y_mm << " "
+            << slot.place_z_mm << " " << slot.exclusion_radius_mm << "\n";
+        ++idx;
+    }
+    if (!ofs.good()) {
+        return core::Status::Error(core::ErrorCode::kIoError,
+                                   "failed writing desk layout file: " + path);
+    }
+    return core::Status::Ok();
+}
+
+core::Status loadDeskLayoutFromFile(const std::string& path, DeskLayoutSnapshot& out_layout) {
+    if (path.empty()) {
+        return core::Status::Error(core::ErrorCode::kInvalidArg, "empty desk layout path");
+    }
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) {
+        return core::Status::Error(core::ErrorCode::kNotFound,
+                                   "cannot open desk layout file: " + path);
+    }
+
+    DeskLayoutSnapshot parsed{};
+    std::string line;
+    int line_no = 0;
+    while (std::getline(ifs, line)) {
+        ++line_no;
+        const std::size_t hash = line.find('#');
+        if (hash != std::string::npos) {
+            line.erase(hash);
+        }
+        const std::string trimmed = trimAscii(line);
+        if (trimmed.empty()) {
+            continue;
+        }
+        std::istringstream iss(trimmed);
+        std::string kind;
+        iss >> kind;
+        if (kind == "staging") {
+            DropZoneSlot stg{};
+            stg.name = "staging";
+            stg.exclusion_radius_mm = 40.0f;
+            std::string sx, sy, sz, sr;
+            if (!(iss >> sx >> sy >> sz) || !parseFloatStrict(sx, stg.x_mm) ||
+                !parseFloatStrict(sy, stg.y_mm) || !parseFloatStrict(sz, stg.place_z_mm)) {
+                return core::Status::Error(core::ErrorCode::kProtocolError,
+                                           "invalid staging line " + std::to_string(line_no));
+            }
+            if (iss >> sr) {
+                if (!parseFloatStrict(sr, stg.exclusion_radius_mm) ||
+                    stg.exclusion_radius_mm <= 0.0f) {
+                    return core::Status::Error(core::ErrorCode::kProtocolError,
+                                               "invalid staging radius line " +
+                                                   std::to_string(line_no));
+                }
+            }
+            parsed.staging_slot = std::move(stg);
+        } else if (kind == "slot") {
+            DropZoneSlot slot{};
+            slot.exclusion_radius_mm = 38.0f;
+            std::string label_tok, sx, sy, sz, sr;
+            if (!(iss >> slot.name >> label_tok >> sx >> sy >> sz) ||
+                !parseFloatStrict(sx, slot.x_mm) || !parseFloatStrict(sy, slot.y_mm) ||
+                !parseFloatStrict(sz, slot.place_z_mm)) {
+                return core::Status::Error(core::ErrorCode::kProtocolError,
+                                           "invalid slot line " + std::to_string(line_no));
+            }
+            if (label_tok != "*") {
+                slot.preferred_label = label_tok;
+            }
+            if (iss >> sr) {
+                if (!parseFloatStrict(sr, slot.exclusion_radius_mm) ||
+                    slot.exclusion_radius_mm <= 0.0f) {
+                    return core::Status::Error(core::ErrorCode::kProtocolError,
+                                               "invalid slot radius line " +
+                                                   std::to_string(line_no));
+                }
+            }
+            parsed.slots.push_back(std::move(slot));
+        } else {
+            return core::Status::Error(core::ErrorCode::kProtocolError,
+                                       "unknown directive '" + kind + "' at line " +
+                                           std::to_string(line_no));
+        }
+    }
+
+    if (parsed.slots.empty()) {
+        return core::Status::Error(core::ErrorCode::kProtocolError,
+                                   "desk layout file contains no slots: " + path);
+    }
+    out_layout = std::move(parsed);
+    return core::Status::Ok();
 }
 
 PickPlaceSkill::PickPlaceSkill(const safety::SafetyGuard& safety_guard,
@@ -105,6 +367,45 @@ bool PickPlaceSkill::isLabelAllowed(const std::string& label) const noexcept {
            cfg_.target_labels.end();
 }
 
+float PickPlaceSkill::graspZForLabel(const std::string& label) const noexcept {
+    for (const auto& kv : cfg_.label_grasp_z_mm) {
+        if (kv.first == label && std::isfinite(kv.second)) {
+            return kv.second;
+        }
+    }
+    return cfg_.grasp_z_mm;
+}
+
+std::string PickPlaceSkill::activeTargetLabel() const {
+    return active_target_.has_value() ? active_target_->label : std::string{};
+}
+
+bool PickPlaceSkill::isActiveTargetStagingMove() const noexcept {
+    return active_target_.has_value() && active_target_->is_staging_move;
+}
+
+std::optional<std::size_t> PickPlaceSkill::matchingHomeSlotIndex(const std::string& label,
+                                                                 float x_mm,
+                                                                 float y_mm) const noexcept {
+    // 1. 优先匹配显式绑定该标签的槽位
+    for (std::size_t i = 0; i < cfg_.drop_slots.size(); ++i) {
+        const auto& slot = cfg_.drop_slots[i];
+        if (!slot.preferred_label.empty() && slot.preferred_label == label &&
+            std::hypot(x_mm - slot.x_mm, y_mm - slot.y_mm) <= slot.exclusion_radius_mm) {
+            return i;
+        }
+    }
+    // 2. 再匹配通配槽位（preferred_label 为空）
+    for (std::size_t i = 0; i < cfg_.drop_slots.size(); ++i) {
+        const auto& slot = cfg_.drop_slots[i];
+        if (slot.preferred_label.empty() &&
+            std::hypot(x_mm - slot.x_mm, y_mm - slot.y_mm) <= slot.exclusion_radius_mm) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
 bool PickPlaceSkill::isInsideAnyDropZone(float x_mm, float y_mm) const noexcept {
     for (const auto& slot : cfg_.drop_slots) {
         const float dist = std::hypot(x_mm - slot.x_mm, y_mm - slot.y_mm);
@@ -146,33 +447,30 @@ bool PickPlaceSkill::allSlotsOccupied() const noexcept {
     return true;
 }
 
-void PickPlaceSkill::markPreoccupiedSlotIfInside(float x_mm, float y_mm) noexcept {
-    for (std::size_t i = 0; i < cfg_.drop_slots.size() && i < slot_occupied_.size(); ++i) {
-        const auto& slot = cfg_.drop_slots[i];
-        if (std::hypot(x_mm - slot.x_mm, y_mm - slot.y_mm) <= slot.exclusion_radius_mm) {
-            if (!slot_occupied_[i]) {
-                slot_occupied_[i] = true;
-                ++stats_.preoccupied_slots_detected;
-            }
-            return;
-        }
-    }
-}
-
 std::optional<std::size_t> PickPlaceSkill::selectFreeDropSlot(
-    const std::string& label) const noexcept {
+    const std::string& label,
+    const std::vector<bool>* physically_blocked) const noexcept {
+    auto isSlotAvailable = [&](std::size_t i) -> bool {
+        if (i >= slot_occupied_.size() || slot_occupied_[i]) {
+            return false;
+        }
+        if (physically_blocked != nullptr && i < physically_blocked->size() &&
+            (*physically_blocked)[i]) {
+            return false;
+        }
+        return true;
+    };
+
     // 1. 优先匹配显式绑定该类别的空闲槽位
     for (std::size_t i = 0; i < cfg_.drop_slots.size(); ++i) {
-        if (i < slot_occupied_.size() && !slot_occupied_[i] &&
-            !cfg_.drop_slots[i].preferred_label.empty() &&
+        if (isSlotAvailable(i) && !cfg_.drop_slots[i].preferred_label.empty() &&
             cfg_.drop_slots[i].preferred_label == label) {
             return i;
         }
     }
     // 2. 回退到任意通配空闲槽位
     for (std::size_t i = 0; i < cfg_.drop_slots.size(); ++i) {
-        if (i < slot_occupied_.size() && !slot_occupied_[i] &&
-            cfg_.drop_slots[i].preferred_label.empty()) {
+        if (isSlotAvailable(i) && cfg_.drop_slots[i].preferred_label.empty()) {
             return i;
         }
     }
@@ -255,7 +553,7 @@ void PickPlaceSkill::enterDescending(core::SteadyMs now_ms, SkillStepOutput& out
     state_entered_ms_ = now_ms;
 
     core::ArmPose grasp = current_pose_;
-    grasp.z_mm = cfg_.grasp_z_mm;
+    grasp.z_mm = active_target_.has_value() ? graspZForLabel(active_target_->label) : cfg_.grasp_z_mm;
     grasp.pitch_deg = cfg_.grasp_pitch_deg;
     grasp.roll_deg = cfg_.grasp_roll_deg;
     grasp.claw_deg = cfg_.claw_open_deg;
@@ -297,7 +595,8 @@ void PickPlaceSkill::enterLifting(core::SteadyMs now_ms, SkillStepOutput& out) {
 }
 
 void PickPlaceSkill::enterMovingToDrop(core::SteadyMs now_ms, SkillStepOutput& out) {
-    if (!active_target_.has_value() || active_target_->slot_index >= cfg_.drop_slots.size()) {
+    if (!active_target_.has_value() ||
+        (!active_target_->is_staging_move && active_target_->slot_index >= cfg_.drop_slots.size())) {
         out.cmds.push_back(makeCmd(core::SkillAction::kStop, now_ms));
         resetToIdle();
         return;
@@ -305,7 +604,7 @@ void PickPlaceSkill::enterMovingToDrop(core::SteadyMs now_ms, SkillStepOutput& o
     state_ = PickPlaceState::kMovingToDrop;
     state_entered_ms_ = now_ms;
 
-    const auto& slot = cfg_.drop_slots[active_target_->slot_index];
+    const auto& slot = active_target_->drop_slot;
     core::ArmPose over_drop = current_pose_;
     over_drop.x_mm = slot.x_mm;
     over_drop.y_mm = slot.y_mm;
@@ -321,7 +620,8 @@ void PickPlaceSkill::enterMovingToDrop(core::SteadyMs now_ms, SkillStepOutput& o
 }
 
 void PickPlaceSkill::enterPlacing(core::SteadyMs now_ms, SkillStepOutput& out) {
-    if (!active_target_.has_value() || active_target_->slot_index >= cfg_.drop_slots.size()) {
+    if (!active_target_.has_value() ||
+        (!active_target_->is_staging_move && active_target_->slot_index >= cfg_.drop_slots.size())) {
         out.cmds.push_back(makeCmd(core::SkillAction::kStop, now_ms));
         resetToIdle();
         return;
@@ -329,7 +629,7 @@ void PickPlaceSkill::enterPlacing(core::SteadyMs now_ms, SkillStepOutput& out) {
     state_ = PickPlaceState::kPlacing;
     state_entered_ms_ = now_ms;
 
-    const auto& slot = cfg_.drop_slots[active_target_->slot_index];
+    const auto& slot = active_target_->drop_slot;
     core::ArmPose place = current_pose_;
     place.z_mm = slot.place_z_mm;
     place.claw_deg = cfg_.claw_close_deg;
@@ -441,59 +741,108 @@ SkillStepOutput PickPlaceSkill::onGlobalDetections(const std::vector<GlobalTarge
         return out;
     }
 
-    // 先识别并标记收纳槽内已存在的预占物品，避免后续新物体与已归位物体叠放碰撞
-    if (cfg_.detect_preoccupied_drop_slots) {
-        for (const auto& det : dets) {
-            if (!std::isfinite(det.u_norm) || !std::isfinite(det.v_norm) ||
-                !std::isfinite(det.confidence)) {
-                continue;
-            }
-            if (det.confidence < cfg_.global_min_confidence || !isLabelAllowed(det.label)) {
-                continue;
-            }
-            const auto desk_pt = homography_.mapNormalizedToDesk(det.u_norm, det.v_norm);
-            if (desk_pt.has_value()) {
-                markPreoccupiedSlotIfInside(desk_pt->x, desk_pt->y);
-            }
-        }
-    }
+    struct MappedDet {
+        std::string label;
+        float x_mm = 0.0f;
+        float y_mm = 0.0f;
+        float confidence = 0.0f;
+        std::optional<std::size_t> matching_home_slot;
+    };
 
-    // 已经达到最大整理数或收纳槽全满
-    if (static_cast<int>(stats_.objects_tidied) >= cfg_.max_objects_per_session ||
-        allSlotsOccupied()) {
-        enterReturningHome(now_ms, "桌面物品整理完成", out);
-        return out;
-    }
-
-    std::optional<ActiveTarget> best;
-    float best_score = std::numeric_limits<float>::infinity();  // 优先挑离机械臂原点较近且可安全到达的目标
-
+    std::vector<MappedDet> mapped;
+    mapped.reserve(dets.size());
     for (const auto& det : dets) {
         if (!std::isfinite(det.u_norm) || !std::isfinite(det.v_norm) ||
             !std::isfinite(det.confidence)) {
             continue;
         }
-        if (det.confidence < cfg_.global_min_confidence) {
-            continue;
-        }
-        if (!isLabelAllowed(det.label)) {
+        if (det.confidence < cfg_.global_min_confidence || !isLabelAllowed(det.label)) {
             continue;
         }
         const auto desk_pt = homography_.mapNormalizedToDesk(det.u_norm, det.v_norm);
         if (!desk_pt.has_value()) {
             continue;
         }
-        if (isInsideAnyDropZone(desk_pt->x, desk_pt->y) ||
-            isTargetSkipped(desk_pt->x, desk_pt->y)) {
+        MappedDet m{};
+        m.label = det.label;
+        m.x_mm = desk_pt->x;
+        m.y_mm = desk_pt->y;
+        m.confidence = det.confidence;
+        m.matching_home_slot = matchingHomeSlotIndex(m.label, m.x_mm, m.y_mm);
+        mapped.push_back(std::move(m));
+    }
+
+    if (cfg_.detect_preoccupied_drop_slots) {
+        for (const auto& m : mapped) {
+            if (m.matching_home_slot.has_value()) {
+                const std::size_t idx = *m.matching_home_slot;
+                if (idx < slot_occupied_.size() && !slot_occupied_[idx]) {
+                    slot_occupied_[idx] = true;
+                    ++stats_.preoccupied_slots_detected;
+                }
+            }
+        }
+    }
+
+    // 已经达到最大整理数或所有正式收纳槽都已有匹配的归位物体
+    if (static_cast<int>(stats_.objects_tidied) >= cfg_.max_objects_per_session ||
+        allSlotsOccupied()) {
+        enterReturningHome(now_ms, "桌面物品整理完成", out);
+        return out;
+    }
+
+    auto isBlockingSomeSlot = [&](float x_mm, float y_mm) -> bool {
+        for (const auto& slot : cfg_.drop_slots) {
+            const float r = std::max(slot.exclusion_radius_mm, cfg_.slot_collision_radius_mm);
+            if (std::hypot(x_mm - slot.x_mm, y_mm - slot.y_mm) <= r) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // 判断某个槽位是否被除 candidate_idx 之外的其他物体物理占用（搬起 candidate 自身后不会自阻挡）
+    auto blockedByOtherFor = [&](std::size_t candidate_idx) -> std::vector<bool> {
+        std::vector<bool> blocked(cfg_.drop_slots.size(), false);
+        if (!cfg_.detect_preoccupied_drop_slots) {
+            return blocked;
+        }
+        for (std::size_t j = 0; j < mapped.size(); ++j) {
+            if (j == candidate_idx) {
+                continue;
+            }
+            for (std::size_t i = 0; i < cfg_.drop_slots.size(); ++i) {
+                const auto& slot = cfg_.drop_slots[i];
+                const float r = std::max(slot.exclusion_radius_mm, cfg_.slot_collision_radius_mm);
+                if (std::hypot(mapped[j].x_mm - slot.x_mm, mapped[j].y_mm - slot.y_mm) <= r) {
+                    blocked[i] = true;
+                }
+            }
+        }
+        return blocked;
+    };
+
+    std::optional<ActiveTarget> best_direct;
+    bool best_direct_is_blocker = false;
+    float best_direct_dist = std::numeric_limits<float>::infinity();
+
+    std::optional<ActiveTarget> best_staging;
+    bool best_staging_is_blocker = false;
+    float best_staging_dist = std::numeric_limits<float>::infinity();
+
+    for (std::size_t m_idx = 0; m_idx < mapped.size(); ++m_idx) {
+        const auto& m = mapped[m_idx];
+        if (m.matching_home_slot.has_value() || isTargetSkipped(m.x_mm, m.y_mm)) {
             continue;
         }
 
         // 预检粗趋近位姿与抓姿是否在安全围栏内，避免向不可达目标出发
-        core::ArmPose probe_hover{desk_pt->x, desk_pt->y, cfg_.hover_z_mm,
+        const float target_grasp_z = graspZForLabel(m.label);
+        core::ArmPose probe_hover{m.x_mm, m.y_mm, cfg_.hover_z_mm,
                                   cfg_.hover_pitch_deg, cfg_.hover_roll_deg, cfg_.claw_open_deg};
-        core::ArmPose probe_grasp{desk_pt->x + cfg_.grasp_offset_x_mm,
-                                  desk_pt->y + cfg_.grasp_offset_y_mm,
-                                  cfg_.grasp_z_mm,
+        core::ArmPose probe_grasp{m.x_mm + cfg_.grasp_offset_x_mm,
+                                  m.y_mm + cfg_.grasp_offset_y_mm,
+                                  target_grasp_z,
                                   cfg_.grasp_pitch_deg, cfg_.grasp_roll_deg, cfg_.claw_open_deg};
         if (!validateMovePose(probe_hover, cfg_.approach_duration_ms) ||
             !validateMovePose(probe_grasp, cfg_.descend_duration_ms)) {
@@ -501,21 +850,83 @@ SkillStepOutput PickPlaceSkill::onGlobalDetections(const std::vector<GlobalTarge
             continue;
         }
 
-        const auto slot_idx = selectFreeDropSlot(det.label);
-        if (!slot_idx.has_value()) {
+        const bool blocker = isBlockingSomeSlot(m.x_mm, m.y_mm);
+        const float dist = std::hypot(m.x_mm, m.y_mm);
+
+        const std::vector<bool> blocked_by_others = blockedByOtherFor(m_idx);
+        const std::vector<bool>* block_ptr =
+            cfg_.detect_preoccupied_drop_slots ? &blocked_by_others : nullptr;
+        const auto free_slot = selectFreeDropSlot(m.label, block_ptr);
+        if (free_slot.has_value()) {
+            const bool better =
+                !best_direct.has_value() ||
+                (blocker && !best_direct_is_blocker) ||
+                (blocker == best_direct_is_blocker && dist < best_direct_dist);
+            if (better) {
+                best_direct_is_blocker = blocker;
+                best_direct_dist = dist;
+                ActiveTarget cand{};
+                cand.label = m.label;
+                cand.desk_x_mm = m.x_mm;
+                cand.desk_y_mm = m.y_mm;
+                cand.slot_index = *free_slot;
+                cand.is_staging_move = false;
+                cand.drop_slot = cfg_.drop_slots[*free_slot];
+                best_direct = std::move(cand);
+            }
             continue;
         }
 
-        const float dist = std::hypot(desk_pt->x, desk_pt->y);
-        if (dist < best_score) {
-            best_score = dist;
-            best = ActiveTarget{det.label, desk_pt->x, desk_pt->y, *slot_idx, 0};
+        // 若目标槽位当前仅被异标签物体物理占用，记录为暂存位解死锁候选
+        if (cfg_.detect_preoccupied_drop_slots && cfg_.staging_slot.has_value() &&
+            static_cast<int>(stats_.staging_moves) < cfg_.max_staging_moves_per_session &&
+            selectFreeDropSlot(m.label, nullptr).has_value()) {
+            const bool better =
+                !best_staging.has_value() ||
+                (blocker && !best_staging_is_blocker) ||
+                (blocker == best_staging_is_blocker && dist < best_staging_dist);
+            if (better) {
+                best_staging_is_blocker = blocker;
+                best_staging_dist = dist;
+                ActiveTarget cand{};
+                cand.label = m.label;
+                cand.desk_x_mm = m.x_mm;
+                cand.desk_y_mm = m.y_mm;
+                cand.slot_index = 0;
+                cand.is_staging_move = true;
+                cand.drop_slot = *cfg_.staging_slot;
+                best_staging = std::move(cand);
+            }
         }
     }
 
-    if (best.has_value()) {
-        active_target_ = *best;
+    if (best_direct.has_value()) {
+        active_target_ = std::move(*best_direct);
         enterApproachingCoarse(now_ms, out);
+        return out;
+    }
+
+    if (best_staging.has_value() && cfg_.staging_slot.has_value()) {
+        const auto& stg = *cfg_.staging_slot;
+        const float stg_r = std::max(stg.exclusion_radius_mm, cfg_.slot_collision_radius_mm);
+        bool staging_occupied = false;
+        for (const auto& m : mapped) {
+            if (std::hypot(m.x_mm - stg.x_mm, m.y_mm - stg.y_mm) <= stg_r) {
+                staging_occupied = true;
+                break;
+            }
+        }
+        core::ArmPose probe_stg_transit{stg.x_mm, stg.y_mm, cfg_.transit_z_mm,
+                                        cfg_.grasp_pitch_deg, cfg_.grasp_roll_deg,
+                                        cfg_.claw_close_deg};
+        core::ArmPose probe_stg_place{stg.x_mm, stg.y_mm, stg.place_z_mm,
+                                      cfg_.grasp_pitch_deg, cfg_.grasp_roll_deg,
+                                      cfg_.claw_close_deg};
+        if (!staging_occupied && validateMovePose(probe_stg_transit, cfg_.transit_duration_ms) &&
+            validateMovePose(probe_stg_place, cfg_.place_duration_ms)) {
+            active_target_ = std::move(*best_staging);
+            enterApproachingCoarse(now_ms, out);
+        }
     }
     return out;
 }
@@ -569,6 +980,15 @@ SkillStepOutput PickPlaceSkill::onWristTargetOffset(const core::BookOffsetMsg& o
         return out;
     }
 
+    if (cfg_.max_ibvs_drift_mm > 0.0f && active_target_.has_value()) {
+        const float drift = std::hypot(step.next_pose.x_mm - active_target_->desk_x_mm,
+                                       step.next_pose.y_mm - active_target_->desk_y_mm);
+        if (drift > cfg_.max_ibvs_drift_mm) {
+            handleAlignmentFailure(now_ms, out);
+            return out;
+        }
+    }
+
     if (!emitCheckedMove(step.next_pose, step.duration_ms, now_ms, out)) {
         handleAlignmentFailure(now_ms, out);
         return out;
@@ -580,6 +1000,53 @@ SkillStepOutput PickPlaceSkill::onWristTargetOffset(const core::BookOffsetMsg& o
     return out;
 }
 
+bool PickPlaceSkill::wantsActivateOnVoice(const VoiceCommandEvent& voice) const noexcept {
+    return state_ == PickPlaceState::kIdle && voice.type == VoiceCommandType::kTidyDesk;
+}
+
+bool PickPlaceSkill::isExplicitVoiceTrigger(VoiceCommandType voice_type) const noexcept {
+    return voice_type == VoiceCommandType::kTidyDesk;
+}
+
+bool PickPlaceSkill::canBePreemptedByVoice(VoiceCommandType voice_type) const noexcept {
+    // 持物期间绝对禁止软抢占（仅允许 kUserStop / kSafetyFault）；
+    // 空爪期间允许显式 kWake 语音打断进入伴读/定向。
+    return !holding_object_ && voice_type == VoiceCommandType::kWake;
+}
+
+void PickPlaceSkill::syncArmPose(const core::ArmPose& pose) noexcept {
+    if (state_ == PickPlaceState::kIdle) {
+        current_pose_ = pose;
+    }
+}
+
+SkillStepOutput PickPlaceSkill::onDeskObjects(const core::DeskObjectsMsg& objects) {
+    if (state_ != PickPlaceState::kScanningGlobal) {
+        return {};
+    }
+    const std::size_t n =
+        std::min<std::size_t>(static_cast<std::size_t>(objects.count), core::kMaxDeskObjects);
+    std::vector<GlobalTargetDet> dets;
+    dets.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& item = objects.items[i];
+        std::size_t len = 0;
+        while (len < sizeof(item.label) && item.label[len] != '\0') {
+            ++len;
+        }
+        if (len == 0) {
+            continue;
+        }
+        GlobalTargetDet d{};
+        d.label.assign(item.label, len);
+        d.u_norm = item.u_norm;
+        d.v_norm = item.v_norm;
+        d.confidence = item.confidence;
+        dets.push_back(std::move(d));
+    }
+    return onGlobalDetections(dets, objects.timestamp_ms);
+}
+
 SkillStepOutput PickPlaceSkill::onSceneState(const core::SceneStateMsg& scene) {
     // 兼容 ISkill 接口：若未接入专用 onGlobalDetections，仅驱动心跳超时逻辑
     return onTick(scene.timestamp_ms);
@@ -589,6 +1056,9 @@ SkillStepOutput PickPlaceSkill::onVoiceCommand(const VoiceCommandEvent& voice) {
     SkillStepOutput out{};
     if (voice.type == VoiceCommandType::kStop) {
         return onPreempted(PreemptReason::kUserStop, voice.timestamp_ms);
+    }
+    if (voice.type == VoiceCommandType::kTidyDesk && state_ == PickPlaceState::kIdle) {
+        return startSession(voice.timestamp_ms);
     }
     return out;
 }
@@ -678,25 +1148,19 @@ SkillStepOutput PickPlaceSkill::onCmdAck(const core::SkillCmdAckMsg& ack) {
             enterRetracting(now_ms, out);
             break;
         case PickPlaceState::kRetracting:
+            if (active_target_.has_value() && active_target_->is_staging_move) {
+                ++stats_.staging_moves;
+                enterScanningGlobal(now_ms, out);
+                break;
+            }
             if (active_target_.has_value() && active_target_->slot_index < slot_occupied_.size()) {
                 slot_occupied_[active_target_->slot_index] = true;
             }
             ++stats_.objects_tidied;
             if (static_cast<int>(stats_.objects_tidied) >= cfg_.max_objects_per_session ||
-                !selectFreeDropSlot("").has_value()) {
-                // 检查是否仍有其他可匹配槽位：若全部占满则直接回零结束
-                bool any_free = false;
-                for (bool occ : slot_occupied_) {
-                    if (!occ) {
-                        any_free = true;
-                        break;
-                    }
-                }
-                if (!any_free ||
-                    static_cast<int>(stats_.objects_tidied) >= cfg_.max_objects_per_session) {
-                    enterReturningHome(now_ms, "桌面整理完成，收纳区已归位", out);
-                    break;
-                }
+                allSlotsOccupied()) {
+                enterReturningHome(now_ms, "桌面整理完成，收纳区已归位", out);
+                break;
             }
             enterScanningGlobal(now_ms, out);
             break;

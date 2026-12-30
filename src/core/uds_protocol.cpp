@@ -11,16 +11,18 @@ namespace luma::core {
 namespace {
 
 constexpr TopicRoutingPolicy kTopicPolicyTable[] = {
-    {TopicId::kPerceptionSceneState, UdsPriority::kNormal, true, sizeof(SceneStateMsg)},
-    {TopicId::kPerceptionBookOffset, UdsPriority::kNormal, true, sizeof(BookOffsetMsg)},
-    {TopicId::kPerceptionHeadPose,   UdsPriority::kNormal, true, sizeof(HeadPoseMsg)},
-    {TopicId::kMotionArmState,       UdsPriority::kNormal, true, sizeof(ArmStateMsg)},
-    {TopicId::kSysHeartbeat,         UdsPriority::kNormal, true, sizeof(HeartbeatMsg)},
-    {TopicId::kMotionSkillCmd,       UdsPriority::kHigh,   false, sizeof(SkillCmdMsg)},
-    {TopicId::kMotionCmdAck,         UdsPriority::kHigh,   false, sizeof(SkillCmdAckMsg)},
-    {TopicId::kSafetyEvent,          UdsPriority::kHigh,   false, sizeof(SafetyEventMsg)},
-    {TopicId::kAudioVoiceEvent,      UdsPriority::kHigh,   false, sizeof(AudioVoiceEventMsg)},
-    {TopicId::kAudioTtsCmd,          UdsPriority::kHigh,   false, sizeof(AudioTtsCmdMsg)},
+    {TopicId::kPerceptionSceneState,  UdsPriority::kNormal, true, sizeof(SceneStateMsg)},
+    {TopicId::kPerceptionBookOffset,  UdsPriority::kNormal, true, sizeof(BookOffsetMsg)},
+    {TopicId::kPerceptionHeadPose,    UdsPriority::kNormal, true, sizeof(HeadPoseMsg)},
+    {TopicId::kPerceptionDeskObjects, UdsPriority::kNormal, true, sizeof(DeskObjectsMsg)},
+    {TopicId::kPerceptionWristTarget, UdsPriority::kNormal, true, sizeof(BookOffsetMsg)},
+    {TopicId::kMotionArmState,        UdsPriority::kNormal, true, sizeof(ArmStateMsg)},
+    {TopicId::kSysHeartbeat,          UdsPriority::kNormal, true, sizeof(HeartbeatMsg)},
+    {TopicId::kMotionSkillCmd,        UdsPriority::kHigh,   false, sizeof(SkillCmdMsg)},
+    {TopicId::kMotionCmdAck,          UdsPriority::kHigh,   false, sizeof(SkillCmdAckMsg)},
+    {TopicId::kSafetyEvent,           UdsPriority::kHigh,   false, sizeof(SafetyEventMsg)},
+    {TopicId::kAudioVoiceEvent,       UdsPriority::kHigh,   false, sizeof(AudioVoiceEventMsg)},
+    {TopicId::kAudioTtsCmd,           UdsPriority::kHigh,   false, sizeof(AudioTtsCmdMsg)},
 };
 
 // 未注册 Topic 默认按 kNormal + Drop-Oldest 处理，防止异常流量伪装高优打爆控制队列

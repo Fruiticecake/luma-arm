@@ -20,6 +20,7 @@ enum class AudioCommandKind : uint8_t {
     kWake = 1,
     kStop = 2,
     kResume = 3,
+    kTidyDesk = 4,
 };
 
 const char* audioCommandKindName(AudioCommandKind kind) noexcept;

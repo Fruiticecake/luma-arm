@@ -270,6 +270,14 @@ void InProcApp::pushSceneState(core::SceneStateMsg scene) {
     enqueueEvent(scene);
 }
 
+void InProcApp::pushDeskObjects(const core::DeskObjectsMsg& objects) {
+    enqueueEvent(objects);
+}
+
+void InProcApp::pushWristTargetOffset(const core::BookOffsetMsg& offset) {
+    enqueueEvent(WristTargetEvent{offset});
+}
+
 void InProcApp::pushBookOffset(const core::BookOffsetMsg& offset) {
     bus_.publishTyped(core::TopicId::kPerceptionBookOffset, offset);
     if (!running_.load(std::memory_order_acquire) ||
@@ -482,7 +490,24 @@ void InProcApp::brainLoop() {
             handleSceneOnBrainThread(scene);
         } else if (auto* scene = std::get_if<core::SceneStateMsg>(&*ev)) {
             handleSceneOnBrainThread(*scene);
+        } else if (auto* desk = std::get_if<core::DeskObjectsMsg>(&*ev)) {
+            bus_.publishTyped(core::TopicId::kPerceptionDeskObjects, *desk);
+            {
+                std::lock_guard<std::mutex> lock(stats_mu_);
+                ++stats_.desk_objects_processed;
+            }
+            registry_.syncArmPose(executor_->currentPose());
+            dispatchOutputs(registry_.onDeskObjects(*desk), desk->timestamp_ms);
+        } else if (auto* wrist = std::get_if<WristTargetEvent>(&*ev)) {
+            bus_.publishTyped(core::TopicId::kPerceptionWristTarget, wrist->offset);
+            {
+                std::lock_guard<std::mutex> lock(stats_mu_);
+                ++stats_.wrist_targets_processed;
+            }
+            dispatchOutputs(registry_.onWristTargetOffset(wrist->offset),
+                            wrist->offset.timestamp_ms);
         } else if (auto* voice = std::get_if<skills::VoiceCommandEvent>(&*ev)) {
+            registry_.syncArmPose(executor_->currentPose());
             dispatchOutputs(registry_.onVoiceCommand(*voice), voice->timestamp_ms);
         } else if (auto* vlm = std::get_if<VlmResultEvent>(&*ev)) {
             {

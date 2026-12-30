@@ -23,8 +23,12 @@ Thumbs.db
 *.csv
 *.sock
 
-# Local model weights, proprietary vendor headers, and test snapshots
+# Local model weights, proprietary vendor headers, test snapshots, and verification videos
 assets/
+artifacts/
 *.rknn
 *.jpg
 *.png
+*.mp4
+*.avi
+*.mkv

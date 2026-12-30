@@ -77,13 +77,53 @@ public:
                     return st;
                 }
                 if (execute_ && driver_ != nullptr) {
-                    const auto drv_st = driver_->moveToPose(cmd.target_pose, cmd.duration_ms);
+                    const bool verify_gripper_move = (cmd.tcp_type == core::TcpType::kGripper);
+                    auto sendAndCheck = [&](core::ArmStateMsg& out_st,
+                                            float& out_dz,
+                                            float& out_dp) -> core::Status {
+                        const auto drv_st = driver_->moveToPose(cmd.target_pose, cmd.duration_ms);
+                        if (!drv_st.ok()) {
+                            return drv_st;
+                        }
+                        torque_enabled_ = true;
+                        if (!verify_gripper_move) {
+                            return core::Status::Ok();
+                        }
+                        const int64_t wait_ms = static_cast<int64_t>(cmd.duration_ms) +
+                                                std::max<int64_t>(look_at_opts_.settle_ms, 250);
+                        sleepInterruptibleMs(wait_ms);
+                        core::ArmStateMsg rd{};
+                        if (readStateWithRetry(rd, 2)) {
+                            out_st = rd;
+                            out_dz = std::fabs(rd.gripper_pose.z_mm - cmd.target_pose.z_mm);
+                            out_dp =
+                                std::fabs(rd.gripper_pose.pitch_deg - cmd.target_pose.pitch_deg);
+                        } else {
+                            out_dz = 0.0f;
+                            out_dp = 0.0f;
+                        }
+                        return core::Status::Ok();
+                    };
+
+                    core::ArmStateMsg rd_st{};
+                    float dz = 0.0f;
+                    float dp = 0.0f;
+                    auto drv_st = sendAndCheck(rd_st, dz, dp);
+                    if (drv_st.ok() && verify_gripper_move && (dz > 50.0f || dp > 22.0f)) {
+                        sleepInterruptibleMs(80);
+                        drv_st = sendAndCheck(rd_st, dz, dp);
+                    }
                     if (!drv_st.ok()) {
                         out_ack.result = drv_st.code;
                         out_ack.state = core::CmdAckState::kRejected;
                         return drv_st;
                     }
-                    torque_enabled_ = true;
+                    if (verify_gripper_move && (dz > 85.0f || dp > 28.0f)) {
+                        out_ack.result = core::ErrorCode::kHardwareFault;
+                        out_ack.state = core::CmdAckState::kRejected;
+                        return core::Status::Error(core::ErrorCode::kHardwareFault,
+                                                   "kMovePose gripper readback sag/stall");
+                    }
                 }
                 pose_ = cmd.target_pose;
                 current_id1_pulse_ = algo::DoaYawMapper::yawDegToPulse(
@@ -512,6 +552,8 @@ skills::VoiceCommandType toSkillVoiceType(core::AudioVoiceKind kind) noexcept {
             return skills::VoiceCommandType::kStop;
         case core::AudioVoiceKind::kResume:
             return skills::VoiceCommandType::kResume;
+        case core::AudioVoiceKind::kTidyDesk:
+            return skills::VoiceCommandType::kTidyDesk;
     }
     return skills::VoiceCommandType::kWake;
 }
@@ -886,6 +928,21 @@ BrainDaemon::BrainDaemon(BrainDaemonConfig cfg)
         (void)registry_.registerSkill(
             std::make_unique<skills::PostReadingCuriositySkill>(safety_guard_, cfg_.curiosity_cfg));
     }
+    if (cfg_.enable_pick_place) {
+        algo::HomographyMapper homography = cfg_.homography_override;
+        if (!homography.isValid() && !cfg_.homography_path.empty()) {
+            const auto hst = homography.loadFromFile(cfg_.homography_path);
+            if (!hst.ok()) {
+                std::cerr << "[BRAIND-WARN] Failed to load homography " << cfg_.homography_path
+                          << ": " << hst.message << "\n"
+                          << std::flush;
+            }
+        }
+        auto pick = std::make_unique<skills::PickPlaceSkill>(safety_guard_, std::move(homography),
+                                                             cfg_.pick_place_cfg);
+        pick_place_skill_ = pick.get();
+        (void)registry_.registerSkill(std::move(pick));
+    }
 }
 
 BrainDaemon::~BrainDaemon() {
@@ -907,6 +964,21 @@ core::Status BrainDaemon::start() {
     subs_.push_back(bus_.subscribeTyped<core::SceneStateMsg>(
         core::TopicId::kPerceptionSceneState, [this](const core::SceneStateMsg& scene) {
             enqueueEvent(scene, false);
+        }));
+
+    subs_.push_back(bus_.subscribeTyped<core::DeskObjectsMsg>(
+        core::TopicId::kPerceptionDeskObjects, [this](const core::DeskObjectsMsg& objects) {
+            enqueueEvent(objects, false);
+        }));
+
+    subs_.push_back(bus_.subscribeTyped<core::BookOffsetMsg>(
+        core::TopicId::kPerceptionWristTarget, [this](const core::BookOffsetMsg& offset) {
+            enqueueEvent(WristTargetEvent{offset}, false);
+        }));
+
+    subs_.push_back(bus_.subscribeTyped<core::ArmStateMsg>(
+        core::TopicId::kMotionArmState, [this](const core::ArmStateMsg& arm) {
+            enqueueEvent(arm, false);
         }));
 
     subs_.push_back(bus_.subscribeTyped<core::AudioVoiceEventMsg>(
@@ -1186,6 +1258,16 @@ void BrainDaemon::dispatchOutputs(skills::SkillStepOutput initial_out, core::Ste
             }
         }
     }
+    syncBrainStatsSnapshot();
+}
+
+void BrainDaemon::syncBrainStatsSnapshot() {
+    std::lock_guard<std::mutex> lock(stats_mu_);
+    stats_.active_skill = registry_.activeSkillName();
+    stats_.active_skill_state = registry_.activeSkillStateName();
+    if (pick_place_skill_ != nullptr) {
+        stats_.pick_place_objects_tidied = pick_place_skill_->stats().objects_tidied;
+    }
 }
 
 void BrainDaemon::publishClearLatchHandshake(core::SteadyMs now_ms) {
@@ -1261,6 +1343,21 @@ void BrainDaemon::brainLoop() {
 
         if (auto* scene = std::get_if<core::SceneStateMsg>(&*ev)) {
             handleSceneOnBrainThread(*scene);
+        } else if (auto* desk = std::get_if<core::DeskObjectsMsg>(&*ev)) {
+            {
+                std::lock_guard<std::mutex> lock(stats_mu_);
+                ++stats_.desk_objects_processed;
+            }
+            dispatchOutputs(registry_.onDeskObjects(*desk), desk->timestamp_ms);
+        } else if (auto* wrist = std::get_if<WristTargetEvent>(&*ev)) {
+            {
+                std::lock_guard<std::mutex> lock(stats_mu_);
+                ++stats_.wrist_targets_processed;
+            }
+            dispatchOutputs(registry_.onWristTargetOffset(wrist->offset),
+                            wrist->offset.timestamp_ms);
+        } else if (auto* arm = std::get_if<core::ArmStateMsg>(&*ev)) {
+            registry_.syncArmPose(arm->gripper_pose);
         } else if (auto* voice = std::get_if<skills::VoiceCommandEvent>(&*ev)) {
             dispatchOutputs(registry_.onVoiceCommand(*voice), voice->timestamp_ms);
         } else if (auto* vlm = std::get_if<VlmResultEvent>(&*ev)) {
@@ -1311,8 +1408,35 @@ core::Status VisionDaemon::start() {
         return st;
     }
 
+    if (cfg_.mock_mode && cfg_.mock_scenario == "tidy") {
+        {
+            std::lock_guard<std::mutex> lock(tidy_mu_);
+            mock_tidy_objects_ = {
+                {"bottle", 0.25f, 0.25f, 200.0f, 0.0f, false},
+                {"cup",    0.50f, 0.50f, 240.0f, 40.0f, false},
+                {"mouse",  0.75f, 0.25f, 280.0f, 0.0f, false},
+            };
+        }
+        subs_.push_back(bus_.subscribeTyped<core::ArmStateMsg>(
+            core::TopicId::kMotionArmState, [this](const core::ArmStateMsg& arm) {
+                std::lock_guard<std::mutex> lock(tidy_mu_);
+                latest_arm_pose_ = arm.gripper_pose;
+                if (arm.gripper_pose.claw_deg >= 0.0f && arm.gripper_pose.z_mm <= 135.0f) {
+                    for (auto& obj : mock_tidy_objects_) {
+                        if (!obj.picked &&
+                            std::hypot(arm.gripper_pose.x_mm - obj.desk_x_mm,
+                                       arm.gripper_pose.y_mm - obj.desk_y_mm) <= 50.0f) {
+                            obj.picked = true;
+                            break;
+                        }
+                    }
+                }
+            }));
+    }
+
     st = bus_.start();
     if (!st.ok()) {
+        subs_.clear();
         wrist_shm_.reset();
         global_shm_.reset();
         running_.store(false, std::memory_order_release);
@@ -1337,6 +1461,7 @@ void VisionDaemon::stop() {
         cap_thread_.join();
     }
 
+    subs_.clear();
     bus_.stop();
     wrist_shm_.reset();
     global_shm_.reset();
@@ -1428,6 +1553,63 @@ void VisionDaemon::captureLoop() {
                 off.valid = 1;
                 off.camera_id = 1;
                 (void)bus_.publishTyped(core::TopicId::kPerceptionBookOffset, off);
+            }
+
+            if (cfg_.mock_scenario == "tidy") {
+                core::DeskObjectsMsg desk_msg{};
+                desk_msg.timestamp_ms = now_ms;
+                desk_msg.seq = frame_seq;
+                desk_msg.camera_id = 0;
+
+                core::BookOffsetMsg wrist_off{};
+                wrist_off.timestamp_ms = now_ms;
+                wrist_off.seq = frame_seq;
+                wrist_off.camera_id = 1;
+                wrist_off.valid = 0;
+
+                {
+                    std::lock_guard<std::mutex> lock(tidy_mu_);
+                    const MockTidyObject* nearest = nullptr;
+                    float best_dist = 1e9f;
+                    for (const auto& obj : mock_tidy_objects_) {
+                        if (obj.picked) {
+                            continue;
+                        }
+                        if (desk_msg.count < core::kMaxDeskObjects) {
+                            auto& item = desk_msg.items[desk_msg.count++];
+                            item.u_norm = obj.u_norm;
+                            item.v_norm = obj.v_norm;
+                            item.confidence = 0.92f;
+                            const std::size_t n =
+                                std::min(obj.label.size(), sizeof(item.label) - 1);
+                            std::memcpy(item.label, obj.label.data(), n);
+                            item.label[n] = '\0';
+                        }
+                        const float dist = std::hypot(latest_arm_pose_.x_mm - obj.desk_x_mm,
+                                                      latest_arm_pose_.y_mm - obj.desk_y_mm);
+                        if (dist < best_dist) {
+                            best_dist = dist;
+                            nearest = &obj;
+                        }
+                    }
+
+                    if (nearest != nullptr && best_dist <= 120.0f) {
+                        // 与默认 VisualServoConfig(x_sign=-1, y_sign=-1) 匹配：
+                        // dy_norm < 0 使 +X 前伸，dx_norm < 0 使 +Y 左移，闭环收敛入死区
+                        wrist_off.dx_norm = std::clamp(
+                            (latest_arm_pose_.y_mm - nearest->desk_y_mm) / 100.0f, -1.0f, 1.0f);
+                        wrist_off.dy_norm = std::clamp(
+                            (latest_arm_pose_.x_mm - nearest->desk_x_mm) / 100.0f, -1.0f, 1.0f);
+                        wrist_off.area_ratio = 0.10f;
+                        wrist_off.confidence = 0.90f;
+                        wrist_off.valid = 1;
+                    }
+                }
+
+                (void)bus_.publishTyped(core::TopicId::kPerceptionDeskObjects, desk_msg);
+                if (wrist_off.valid != 0) {
+                    (void)bus_.publishTyped(core::TopicId::kPerceptionWristTarget, wrist_off);
+                }
             }
         }
 
@@ -1599,6 +1781,8 @@ void AudioDaemon::handleDoaWakeup(const perception::linggou::WakeupEvent& ev) {
     const auto cmd_kind = perception::classifyAudioKeyword(ev.keyword);
     if (cmd_kind == perception::AudioCommandKind::kStop) {
         av.kind = core::AudioVoiceKind::kStop;
+    } else if (cmd_kind == perception::AudioCommandKind::kTidyDesk) {
+        av.kind = core::AudioVoiceKind::kTidyDesk;
     } else if (cmd_kind == perception::AudioCommandKind::kResume) {
         av.kind = core::AudioVoiceKind::kResume;
     } else {
@@ -1632,6 +1816,7 @@ void AudioDaemon::workerLoop() {
     bool wake_sent = false;
     bool stop_sent = false;
     bool resume_sent = false;
+    bool tidy_sent = false;
 
     while (running_.load(std::memory_order_acquire)) {
         const core::SteadyMs now_ms = core::steadyNowMs();
@@ -1670,6 +1855,8 @@ void AudioDaemon::workerLoop() {
                            "关闭台灯");
             maybeSendVoice(cfg_.inject_resume_ms, resume_sent, core::AudioVoiceKind::kResume,
                            "恢复伴读");
+            maybeSendVoice(cfg_.inject_tidy_ms, tidy_sent, core::AudioVoiceKind::kTidyDesk,
+                           "整理桌面");
         } else {
             sent_init = false;
             connected_since_ms = -1;

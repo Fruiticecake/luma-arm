@@ -190,17 +190,21 @@ SkillStepOutput SkillRegistry::onSceneState(const core::SceneStateMsg& scene) {
         return merged;
     }
 
-    // 1. 探测是否有严格更高优先级的空闲技能需要激活/抢占
+    // 1. 探测是否有严格更高优先级的空闲技能需要激活/抢占（先尊重活跃技能的防抢占保护）
+    const bool can_preempt_active =
+        (active_skill_ == nullptr) || active_skill_->canBePreemptedByScene();
     const int cur_prio = (active_skill_ != nullptr) ? active_skill_->priority() : -1000000;
     ISkill* preemptor = nullptr;
-    for (const auto& candidate : skills_) {
-        if (candidate.get() == active_skill_) {
-            break;  // skills_ 降序排列，后续优先级均 <= 当前活跃技能
-        }
-        if (candidate->priority() > cur_prio && !candidate->isActive() &&
-            candidate->wantsActivateOnScene(scene)) {
-            preemptor = candidate.get();
-            break;
+    if (can_preempt_active) {
+        for (const auto& candidate : skills_) {
+            if (candidate.get() == active_skill_) {
+                break;  // skills_ 降序排列，后续优先级均 <= 当前活跃技能
+            }
+            if (candidate->priority() > cur_prio && !candidate->isActive() &&
+                candidate->wantsActivateOnScene(scene)) {
+                preemptor = candidate.get();
+                break;
+            }
         }
     }
 
@@ -264,16 +268,20 @@ SkillStepOutput SkillRegistry::onVoiceCommand(const VoiceCommandEvent& voice) {
     }
 
     if (voice.type == VoiceCommandType::kWake) {
+        const bool can_preempt_active =
+            (active_skill_ == nullptr) || active_skill_->canBePreemptedByVoice(voice.type);
         const int cur_prio = (active_skill_ != nullptr) ? active_skill_->priority() : -1000000;
         ISkill* preemptor = nullptr;
-        for (const auto& candidate : skills_) {
-            if (candidate.get() == active_skill_) {
-                break;
-            }
-            if (candidate->priority() > cur_prio && !candidate->isActive() &&
-                candidate->wantsActivateOnVoice(voice)) {
-                preemptor = candidate.get();
-                break;
+        if (can_preempt_active) {
+            for (const auto& candidate : skills_) {
+                if (candidate.get() == active_skill_) {
+                    break;
+                }
+                if (candidate->priority() > cur_prio && !candidate->isActive() &&
+                    candidate->wantsActivateOnVoice(voice)) {
+                    preemptor = candidate.get();
+                    break;
+                }
             }
         }
 
@@ -296,6 +304,44 @@ SkillStepOutput SkillRegistry::onVoiceCommand(const VoiceCommandEvent& voice) {
             stampOutgoingOutput(active_skill_, act_out, merged);
             return merged;
         }
+    } else if (voice.type != VoiceCommandType::kResume) {
+        // 显式指向型语音指令（如 kTidyDesk「整理桌面」）：
+        // 若当前活跃技能允许被该语音意图软抢占，则按显式用户意图软交接给对应技能
+        const bool can_preempt_active =
+            (active_skill_ == nullptr) || active_skill_->canBePreemptedByVoice(voice.type);
+        ISkill* preemptor = nullptr;
+        if (can_preempt_active) {
+            for (const auto& candidate : skills_) {
+                if (!candidate->isActive() && candidate->isExplicitVoiceTrigger(voice.type) &&
+                    candidate->wantsActivateOnVoice(voice)) {
+                    preemptor = candidate.get();
+                    break;
+                }
+            }
+        }
+
+        if (preemptor != nullptr) {
+            if (active_skill_ != nullptr) {
+                auto pre_out = active_skill_->onPreempted(PreemptReason::kPreemptedByHigherSkill,
+                                                          voice.timestamp_ms);
+                invalidatePendingState();
+                merged.epoch_invalidated = true;
+                appendSanitizedPreemptOutput(active_skill_, PreemptReason::kPreemptedByHigherSkill,
+                                             std::move(pre_out), merged);
+                active_skill_ = nullptr;
+                ++stats_.preemptions;
+            }
+            auto act_out = preemptor->onVoiceCommand(voice);
+            if (preemptor->isActive()) {
+                active_skill_ = preemptor;
+                ++stats_.activations;
+            }
+            stampOutgoingOutput(active_skill_, act_out, merged);
+            if (active_skill_ == nullptr && !merged.domain_events.empty()) {
+                dispatchDomainEvents(merged.domain_events, merged);
+            }
+            return merged;
+        }
     }
 
     if (active_skill_ != nullptr) {
@@ -304,6 +350,32 @@ SkillStepOutput SkillRegistry::onVoiceCommand(const VoiceCommandEvent& voice) {
     }
 
     return merged;
+}
+
+SkillStepOutput SkillRegistry::onDeskObjects(const core::DeskObjectsMsg& objects) {
+    SkillStepOutput merged{};
+    if (safety_fault_ || active_skill_ == nullptr) {
+        return merged;
+    }
+    auto out = active_skill_->onDeskObjects(objects);
+    finalizeActiveSkillStep(active_skill_, out, merged);
+    return merged;
+}
+
+SkillStepOutput SkillRegistry::onWristTargetOffset(const core::BookOffsetMsg& offset) {
+    SkillStepOutput merged{};
+    if (safety_fault_ || active_skill_ == nullptr) {
+        return merged;
+    }
+    auto out = active_skill_->onWristTargetOffset(offset);
+    finalizeActiveSkillStep(active_skill_, out, merged);
+    return merged;
+}
+
+void SkillRegistry::syncArmPose(const core::ArmPose& pose) noexcept {
+    for (const auto& skill : skills_) {
+        skill->syncArmPose(pose);
+    }
 }
 
 SkillStepOutput SkillRegistry::onVlmResult(const VlmConfirmResult& result,

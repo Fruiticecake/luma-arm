@@ -58,6 +58,7 @@ enum class VoiceCommandType : uint8_t {
     kWake = 0,
     kStop = 1,
     kResume = 2,
+    kTidyDesk = 3,
 };
 
 struct VoiceCommandEvent {

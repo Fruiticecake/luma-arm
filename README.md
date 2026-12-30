@@ -32,7 +32,7 @@
 - **单进程全栈闭环 + 严格无环 DAG**：`core` → `safety / hal / algo / perception` → `execution / cognition` → `skills` → `app`，零循环依赖，核心层仅依赖 C++17 标准库与 POSIX 系统调用。
 - **确定性物理安全底座**：底层 `SafetyGuard` 独立于视觉与大模型，强制守住底座限位（`ID1 ≤ +28°`）、桌面高度底线（`Z ≥ 60mm`）、防 NaN 与最低时长限速；所有工具默认 `--dry-run` / `inspect` 零运动，必须显式 `--execute` 才驱动物理硬件。
 - **端侧多模态低延迟管线**：RK3588 NPU 自训 3 类模型（`~60 FPS`）+ `Drop-Oldest` 独立抓帧线程 + 到位锁死/低力矩伴读伺服 + 离线 `sherpa-onnx` 中文 TTS / KWS 与半双工防自激门控。
-- **V3 桌面抓取与物品归位闭环（Pick & Place）**：零 OpenCV 依赖的 Hartley 归一化 4 点平面单应性（`HomographyMapper`）全局粗定位 + 腕眼闭环 IBVS 精对准 + 13 态 `PickPlaceSkill`（含灯盘净空底线、收纳区 55mm 防重抓、持物抢占防撒手及到位读回防丢包/防下垂保护）。
+- **V3 桌面抓取与物品归位闭环（Pick & Place）**：零 OpenCV 依赖的 Hartley 归一化 4 点平面单应性（`HomographyMapper`）全局粗定位 + 腕眼闭环 IBVS 精对准 + 13 态 `PickPlaceSkill`（含灯盘净空底线、收纳区 55mm 防重抓、持物抢占防撒手及到位读回防丢包/防下垂保护）；现已通过 UDS 话题（`kPerceptionDeskObjects` / `kPerceptionWristTarget`）与显式语音指令 `kTidyDesk`（「整理桌面」）接入 `InProcApp`、`luma_brain_demo` 与四进程守护进程闭环。
 - **严苛质量门禁**：默认开启 `-Wall -Wextra -Wpedantic -Wshadow -Wconversion`，CI 覆盖 `Release`、`ASan+UBSan`、`TSan` 三矩阵（**26/26 测试全绿，0 数据竞争，含聆构 R1 DOA 协议/映射/守护进程接入与真实四进程 `kill -9` / `SIGSTOP` 看门狗验收**）。
 
 ---
@@ -77,29 +77,38 @@ taskset -c 4-7 ./build/luma_brain_demo \
   --kws-keywords /opt/luma/models/kws-zh-en-chunk8/luma_keywords.txt \
   --conf 0.30 --mjpeg-port 8088 --assume-person --dry-run
 
-# 3) 场景二（V3 桌面抓取与物品归位）：先零运动 inspect 核对单应性坐标，再执行 --mode execute --execute
+# 3) 场景二（V3 桌面抓取与双瓶快照整理）：先零运动捕获初始快照，再恢复初始模样或默认模样，最后零运动 verify 客观验收
 ./build/luma_pick_demo \
-  --mode inspect \
+  --mode snapshot \
   --global-cam /dev/video83 --wrist-cam /dev/null --no-arm \
   --model /root/luma-arm/assets/yolov8.rknn \
   --homography /root/luma-arm/config/desk_homography.cfg \
-  --target bottle,cup --conf 0.20 --wrist-detector auto --frames 2
+  --target bottle_orange,bottle_blue --conf 0.20 --frames 5 \
+  --save-snapshot /root/luma-arm/config/desk_snapshot.cfg
 
 ./build/luma_pick_demo \
   --mode execute --execute \
-  --global-cam /dev/video83 --wrist-cam /dev/video81 --serial /dev/ttyUSB0 \
+  --global-cam /dev/video83 --wrist-cam /dev/video81 --serial /dev/luma_nexarm \
   --model /root/luma-arm/assets/yolov8.rknn \
   --homography /root/luma-arm/config/desk_homography.cfg \
-  --target bottle,cup --conf 0.20 --wrist-detector auto --gripper-mask 0.68 \
+  --layout /root/luma-arm/config/desk_snapshot.cfg \
+  --target bottle_orange,bottle_blue --conf 0.20 --wrist-detector auto --gripper-mask 0.68 \
   --hover-z 205 --hover-pitch -65 --align-dx 0.0 --align-dy -0.16 \
   --offset-x 14 --offset-y 0 \
-  --pre-grasp-z 205 --grasp-z 140 --grasp-pitch -68 --transit-z 215 --min-z 75 \
-  --claw-open -60 --claw-close 12 \
-  --drop-x 335 --drop-y 10 --drop-z 145 \
-  --max-objects 1 --mjpeg-port 8088 --duration-sec 85
+  --pre-grasp-z 205 --grasp-z 140 --grasp-pitch -68 --transit-z 205 --min-z 75 \
+  --claw-open -60 --claw-close 12 --max-objects 4 --duration-sec 140
+
+./build/luma_pick_demo \
+  --mode verify \
+  --global-cam /dev/video83 --wrist-cam /dev/null --no-arm \
+  --model /root/luma-arm/assets/yolov8.rknn \
+  --homography /root/luma-arm/config/desk_homography.cfg \
+  --layout /root/luma-arm/config/desk_snapshot.cfg \
+  --target bottle_orange,bottle_blue --conf 0.20 --frames 3 --verify-tol-mm 35
 ```
 
-> 抓取归位说明：`--drop-x / --drop-y / --drop-z` 为固定收纳槽目标坐标（周围默认带 `55 mm` 防重复抓取保护圈）；如需每步人工回车放行可追加 `--step-pause`，浏览器访问 `http://<RK3588_IP>:8088/` 可实时查看全局扫描与腕眼 IBVS 框。
+> 抓取归位说明：支持 `--layout config/desk_snapshot.cfg`（恢复初始快照模样）或 `--layout config/desk_default_layout.cfg`（整理为默认模样），内置标签感知归位、防自阻挡与 `staging` 暂存位解死锁；如需每步人工回车放行可追加 `--step-pause`，浏览器访问 `http://<RK3588_IP>:8088/` 可实时查看全局扫描与腕眼 IBVS 框。
+> 主系统全栈集成：在 `luma_brain_demo` 或四进程 `luma-braind` 中传入 `--homography <path>` 与 `--pick-layout <path>`（可选 `--pick-targets` / `--pick-max-objects` / `--pick-drop-slots` / `--pick-grasp-z-map` / `--pick-detect-preoccupied`）即可挂载 `PickPlaceSkill`，说出「整理桌面」（或使用 `luma-audiod --inject-tidy-ms` + `luma-visiond --scenario tidy` 离线四进程演练）即可软交接伴读并自动完成多物体归位；持物期受安全锁保护，严禁被被动视觉或普通唤醒打断。
 
 ### 3. 聆构 R1 六麦 DOA 声源定位转向与自唤醒闭环（`luma_doa_demo` & `luma-audiod`）
 

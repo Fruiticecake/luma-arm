@@ -10,11 +10,15 @@ LUMA_TEST(T01_PodContractsAndSizes) {
     LUMA_EXPECT_EQ(sizeof(FrameRef), std::size_t{16});
     LUMA_EXPECT_EQ(sizeof(Point3f), std::size_t{16});
     LUMA_EXPECT_EQ(sizeof(ArmPose), std::size_t{24});
+    LUMA_EXPECT_EQ(sizeof(DeskObjectEntry), std::size_t{32});
+    LUMA_EXPECT_TRUE(sizeof(DeskObjectsMsg) <= std::size_t{560});
     LUMA_EXPECT_TRUE(sizeof(SkillCmdMsg) <= std::size_t{256});
     LUMA_EXPECT_TRUE(std::is_trivially_copyable_v<ArmStateMsg>);
     LUMA_EXPECT_TRUE(std::is_trivially_copyable_v<SceneStateMsg>);
     LUMA_EXPECT_TRUE(std::is_trivially_copyable_v<BookOffsetMsg>);
     LUMA_EXPECT_TRUE(std::is_trivially_copyable_v<HeadPoseMsg>);
+    LUMA_EXPECT_TRUE(std::is_trivially_copyable_v<DeskObjectEntry>);
+    LUMA_EXPECT_TRUE(std::is_trivially_copyable_v<DeskObjectsMsg>);
     LUMA_EXPECT_TRUE(std::is_trivially_copyable_v<SkillCmdAckMsg>);
     LUMA_EXPECT_TRUE(std::is_trivially_copyable_v<SafetyEventMsg>);
     LUMA_EXPECT_TRUE(std::is_trivially_copyable_v<HeartbeatMsg>);
@@ -25,6 +29,8 @@ LUMA_TEST(T01_BackpressureTopicSemantics) {
     LUMA_EXPECT_TRUE(isDropOldestTopic(TopicId::kPerceptionSceneState));
     LUMA_EXPECT_TRUE(isDropOldestTopic(TopicId::kPerceptionBookOffset));
     LUMA_EXPECT_TRUE(isDropOldestTopic(TopicId::kPerceptionHeadPose));
+    LUMA_EXPECT_TRUE(isDropOldestTopic(TopicId::kPerceptionDeskObjects));
+    LUMA_EXPECT_TRUE(isDropOldestTopic(TopicId::kPerceptionWristTarget));
     LUMA_EXPECT_TRUE(isDropOldestTopic(TopicId::kMotionArmState));
     LUMA_EXPECT_TRUE(isDropOldestTopic(TopicId::kSysHeartbeat));
 
