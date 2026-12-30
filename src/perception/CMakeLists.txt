@@ -31,6 +31,7 @@ if(LUMA_ENABLE_RKNPU)
     add_library(luma_perception_rknn STATIC
         rknn_yolov5_detector.cpp
         mjpeg_stream_server.cpp
+        desk_bottle_detector.cpp
     )
 
     add_library(luma::perception_rknn ALIAS luma_perception_rknn)
@@ -46,6 +47,7 @@ if(LUMA_ENABLE_RKNPU)
     target_link_libraries(luma_perception_rknn
         PUBLIC
             luma::perception
+            luma::algo
             ${OpenCV_LIBS}
             ${RKNNRT_LIB}
         PRIVATE

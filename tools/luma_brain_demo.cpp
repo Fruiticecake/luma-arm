@@ -14,6 +14,7 @@
 #include "luma/execution/sherpa_tts_engine.hpp"
 #endif
 #include "luma/hal/posix_serial_transport.hpp"
+#include "luma/perception/desk_bottle_detector.hpp"
 #include "luma/perception/kws_engine.hpp"
 #include "luma/perception/linggou_doa_source.hpp"
 #include "luma/perception/mjpeg_stream_server.hpp"
@@ -230,6 +231,21 @@ public:
         curiosity_probe_ = std::move(fn);
     }
 
+    void setPickPlaceActiveProbe(std::function<bool()> fn) {
+        std::lock_guard<std::mutex> lock(probe_mu_);
+        pick_place_probe_ = std::move(fn);
+    }
+
+    void setActivePickLabelReader(std::function<std::string()> fn) {
+        std::lock_guard<std::mutex> lock(probe_mu_);
+        pick_label_reader_ = std::move(fn);
+    }
+
+    std::string cachedPickTargetLabel() const {
+        std::lock_guard<std::mutex> lock(probe_mu_);
+        return cached_pick_label_;
+    }
+
     luma::core::Status moveSafePose(const luma::core::ArmPose& target, uint16_t duration_ms,
                                     const char* tag) {
         const auto st = guard_.validatePose(target, duration_ms);
@@ -260,6 +276,8 @@ public:
         out_ack.state = luma::core::CmdAckState::kCompleted;
 
         const bool in_curiosity = isCuriosityActive();
+        const bool in_pick_place = isPickPlaceActive();
+        refreshCachedPickLabel();
         std::lock_guard<std::mutex> lock(mu_);
         if (!in_curiosity) {
             curiosity_lifted_ = false;
@@ -267,10 +285,10 @@ public:
         switch (cmd.action) {
             case luma::core::SkillAction::kMovePose: {
                 luma::core::ArmPose target = cmd.target_pose;
-                if (!in_curiosity && keep_target_on_approach_ &&
+                if (!in_curiosity && !in_pick_place && keep_target_on_approach_ &&
                     book_in_view_.load(std::memory_order_acquire) &&
                     guard_.validatePose(pose_, cmd.duration_ms).ok()) {
-                    // 仅在伴读态保持已锁定方位并收紧至低力矩舒适区，好奇歪头凝视态保留完整目标位姿（含 roll=+18°）
+                    // 仅在伴读态保持已锁定方位并收紧至低力矩舒适区，好奇歪头凝视态与抓取态保留完整目标位姿
                     target.x_mm = std::clamp(pose_.x_mm, 160.0f, policy_.max_x_mm);
                     target.y_mm = pose_.y_mm;
                     target.z_mm = std::clamp(pose_.z_mm, 230.0f, 290.0f);
@@ -284,20 +302,58 @@ public:
                     return st;
                 }
                 if (execute_ && driver_ != nullptr) {
-                    const auto drv_st = driver_->moveToPose(target, cmd.duration_ms);
+                    const bool verify_gripper =
+                        (cmd.tcp_type == luma::core::TcpType::kGripper);
+                    auto sendOnce = [&](luma::core::ArmStateMsg& out_st,
+                                        float& out_dz,
+                                        float& out_dp) -> luma::core::Status {
+                        const auto drv_st = driver_->moveToPose(target, cmd.duration_ms);
+                        if (!drv_st.ok()) {
+                            return drv_st;
+                        }
+                        torque_enabled_ = true;
+                        if (!verify_gripper) {
+                            return luma::core::Status::Ok();
+                        }
+                        std::this_thread::sleep_for(
+                            std::chrono::milliseconds(static_cast<int>(cmd.duration_ms) + 300));
+                        if (readArmStateRetry(out_st, 2)) {
+                            out_dz = std::fabs(out_st.gripper_pose.z_mm - target.z_mm);
+                            out_dp = std::fabs(out_st.gripper_pose.pitch_deg - target.pitch_deg);
+                        } else {
+                            out_dz = 0.0f;
+                            out_dp = 0.0f;
+                        }
+                        return luma::core::Status::Ok();
+                    };
+
+                    luma::core::ArmStateMsg actual_st{};
+                    float dz = 0.0f;
+                    float dp = 0.0f;
+                    auto drv_st = sendOnce(actual_st, dz, dp);
+                    if (drv_st.ok() && verify_gripper && (dz > 50.0f || dp > 22.0f)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                        drv_st = sendOnce(actual_st, dz, dp);
+                    }
                     if (!drv_st.ok()) {
                         out_ack.result = drv_st.code;
                         out_ack.state = luma::core::CmdAckState::kRejected;
                         return drv_st;
                     }
-                    torque_enabled_ = true;
+                    if (verify_gripper && (dz > 85.0f || dp > 28.0f)) {
+                        out_ack.result = luma::core::ErrorCode::kHardwareFault;
+                        out_ack.state = luma::core::CmdAckState::kRejected;
+                        return luma::core::Status::Error(
+                            luma::core::ErrorCode::kHardwareFault,
+                            "kMovePose gripper readback sag/stall");
+                    }
                 }
                 pose_ = target;
                 current_id1_pulse_ = luma::algo::DoaYawMapper::yawDegToPulse(
                     luma::safety::SafetyGuard::computeBaseYawDeg(pose_.x_mm, pose_.y_mm));
                 std::cout << "[CMD] kMovePose X=" << pose_.x_mm << " Y=" << pose_.y_mm
                           << " Z=" << pose_.z_mm << " Pitch=" << pose_.pitch_deg
-                          << " Roll=" << pose_.roll_deg
+                          << " Roll=" << pose_.roll_deg << " Claw=" << pose_.claw_deg
                           << (execute_ ? " [EXEC]" : " [DRY]") << "\n";
                 break;
             }
@@ -820,6 +876,28 @@ private:
         return fn ? fn() : false;
     }
 
+    bool isPickPlaceActive() const {
+        std::function<bool()> fn;
+        {
+            std::lock_guard<std::mutex> lock(probe_mu_);
+            fn = pick_place_probe_;
+        }
+        return fn ? fn() : false;
+    }
+
+    void refreshCachedPickLabel() {
+        std::function<std::string()> fn;
+        {
+            std::lock_guard<std::mutex> lock(probe_mu_);
+            fn = pick_label_reader_;
+        }
+        if (fn) {
+            std::string lbl = fn();
+            std::lock_guard<std::mutex> lock(probe_mu_);
+            cached_pick_label_ = std::move(lbl);
+        }
+    }
+
     luma::execution::NexArmDriver* driver_;
     luma::hal::LcusRelayLight* relay_;
     luma::execution::AsyncTtsSpeaker* speaker_;
@@ -833,6 +911,9 @@ private:
     std::atomic<uint64_t> look_at_ok_{0};
     std::atomic<uint64_t> look_at_fail_{0};
     mutable std::mutex probe_mu_;
+    std::function<bool()> pick_place_probe_;
+    std::function<std::string()> pick_label_reader_;
+    std::string cached_pick_label_;
     std::function<bool()> curiosity_probe_;
     mutable std::mutex mu_;
     luma::core::ArmPose comfort_park_pose_;
@@ -1167,6 +1248,48 @@ int main(int argc, char** argv) {
                 return 2;
             }
             pick_cfg.drop_slots = std::move(slots);
+        } else if (arg == "--pick-layout") {
+            luma::skills::DeskLayoutSnapshot layout{};
+            const auto lst = luma::skills::loadDeskLayoutFromFile(needVal("--pick-layout"), layout);
+            if (!lst.ok()) {
+                std::cerr << "[FAIL] Invalid --pick-layout: " << lst.message << "\n";
+                return 2;
+            }
+            pick_cfg.drop_slots = std::move(layout.slots);
+            pick_cfg.staging_slot = layout.staging_slot;
+            pick_cfg.detect_preoccupied_drop_slots = true;
+            enable_pick_place = true;
+        } else if (arg == "--pick-grasp-z-map") {
+            const auto gst = luma::skills::parseLabelGraspZSpec(needVal("--pick-grasp-z-map"),
+                                                                pick_cfg.label_grasp_z_mm);
+            if (!gst.ok()) {
+                std::cerr << "[FAIL] Invalid --pick-grasp-z-map: " << gst.message << "\n";
+                return 2;
+            }
+        } else if (arg == "--pick-hover-z") {
+            pick_cfg.hover_z_mm = std::stof(needVal("--pick-hover-z"));
+        } else if (arg == "--pick-hover-pitch") {
+            pick_cfg.hover_pitch_deg = std::stof(needVal("--pick-hover-pitch"));
+        } else if (arg == "--pick-pre-grasp-z") {
+            pick_cfg.pre_grasp_z_mm = std::stof(needVal("--pick-pre-grasp-z"));
+        } else if (arg == "--pick-grasp-z") {
+            pick_cfg.grasp_z_mm = std::stof(needVal("--pick-grasp-z"));
+        } else if (arg == "--pick-grasp-pitch") {
+            pick_cfg.grasp_pitch_deg = std::stof(needVal("--pick-grasp-pitch"));
+        } else if (arg == "--pick-transit-z") {
+            pick_cfg.transit_z_mm = std::stof(needVal("--pick-transit-z"));
+        } else if (arg == "--pick-claw-open") {
+            pick_cfg.claw_open_deg = std::stof(needVal("--pick-claw-open"));
+        } else if (arg == "--pick-claw-close") {
+            pick_cfg.claw_close_deg = std::stof(needVal("--pick-claw-close"));
+        } else if (arg == "--pick-offset-x") {
+            pick_cfg.grasp_offset_x_mm = std::stof(needVal("--pick-offset-x"));
+        } else if (arg == "--pick-offset-y") {
+            pick_cfg.grasp_offset_y_mm = std::stof(needVal("--pick-offset-y"));
+        } else if (arg == "--pick-align-dx") {
+            pick_cfg.align_target_dx_norm = std::stof(needVal("--pick-align-dx"));
+        } else if (arg == "--pick-align-dy") {
+            pick_cfg.align_target_dy_norm = std::stof(needVal("--pick-align-dy"));
         } else if (arg == "--pick-detect-preoccupied") {
             pick_cfg.detect_preoccupied_drop_slots = true;
         }
@@ -1455,6 +1578,9 @@ int main(int argc, char** argv) {
                   << ", phone_ms=" << curiosity_phone_ms
                   << ", gaze_ms=" << curiosity_gaze_ms << ")\n";
     }
+    luma::algo::HomographyMapper global_homography_readonly{};
+    luma::perception::DeskBottleDetector desk_bottle_detector;
+    luma::skills::PickPlaceSkill* pick_skill_raw = nullptr;
     if (enable_pick_place) {
         luma::algo::HomographyMapper homography{};
         if (!homography_path.empty()) {
@@ -1466,8 +1592,11 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        const auto reg_st = app.registerSkill(std::make_unique<luma::skills::PickPlaceSkill>(
-            demo_safety_guard, std::move(homography), pick_cfg));
+        global_homography_readonly = homography;
+        auto pick_skill = std::make_unique<luma::skills::PickPlaceSkill>(
+            demo_safety_guard, std::move(homography), pick_cfg);
+        pick_skill_raw = pick_skill.get();
+        const auto reg_st = app.registerSkill(std::move(pick_skill));
         if (!reg_st.ok()) {
             std::cerr << "[FAIL] registerSkill(PickPlaceSkill): " << reg_st.message << "\n";
             mjpeg_server.stop();
@@ -1476,12 +1605,19 @@ int main(int argc, char** argv) {
         std::cout << "[INIT] PickPlaceSkill mounted (homography="
                   << (homography_path.empty() ? "uncalibrated" : homography_path)
                   << ", slots=" << pick_cfg.drop_slots.size()
+                  << ", staging=" << (pick_cfg.staging_slot.has_value() ? 1 : 0)
                   << ", max_objects=" << pick_cfg.max_objects_per_session
                   << ", detect_preoccupied="
                   << (pick_cfg.detect_preoccupied_drop_slots ? 1 : 0) << ")\n";
     }
     executor->setCuriosityActiveProbe(
         [&app]() { return app.activeSkillName() == "post_reading_curiosity"; });
+    executor->setPickPlaceActiveProbe(
+        [&app]() { return app.activeSkillName() == "pick_place"; });
+    if (pick_skill_raw != nullptr) {
+        executor->setActivePickLabelReader(
+            [pick_skill_raw]() { return pick_skill_raw->activeTargetLabel(); });
+    }
     if (const auto st = app.start(); !st.ok()) {
         std::cerr << "[FAIL] InProcApp::start: " << st.message << "\n";
         mjpeg_server.stop();
@@ -1846,8 +1982,17 @@ int main(int argc, char** argv) {
                             cv::Scalar(240, 240, 240), 1);
 
                 if (enable_pick_place) {
+                    auto desk_dets = gdet.detections;
+                    if (global_homography_readonly.isValid()) {
+                        const auto color_dets = desk_bottle_detector.detectGlobal(
+                            gbgr, global_homography_readonly, gdet.detections, true,
+                            pick_cfg.target_labels);
+                        for (const auto& c : color_dets) {
+                            desk_dets.push_back(c);
+                        }
+                    }
                     const auto desk_msg = luma::perception::SceneBuilder::buildDeskObjects(
-                        gdet.detections, gdet.image_width, gdet.image_height, now_g, ++g_desk_seq,
+                        desk_dets, gdet.image_width, gdet.image_height, now_g, ++g_desk_seq,
                         0, 0.92f);
                     app.pushDeskObjects(desk_msg);
                 }
@@ -2138,9 +2283,23 @@ int main(int argc, char** argv) {
 
         app.pushRawDetections(std::move(dets_for_app), cf.timestamp_ms, 1);
         if (enable_pick_place && pick_place_running) {
-            const auto wrist_target = luma::perception::SceneBuilder::buildMultiLabelTargetOffset(
-                det_frame.detections, det_frame.image_width, det_frame.image_height,
-                cf.timestamp_ms, seq, 1, pick_cfg.target_labels);
+            const std::string active_pick_lbl = executor->cachedPickTargetLabel();
+            auto wrist_dets = det_frame.detections;
+            const auto color_wrist = desk_bottle_detector.detectWrist(
+                cf.bgr, gripper_mask_ratio, det_frame.detections, active_pick_lbl);
+            luma::core::BookOffsetMsg wrist_target{};
+            if (color_wrist.has_value()) {
+                wrist_target = luma::perception::SceneBuilder::buildMultiLabelTargetOffset(
+                    {*color_wrist}, det_frame.image_width, det_frame.image_height,
+                    cf.timestamp_ms, seq, 1, {color_wrist->label});
+            } else {
+                const std::vector<std::string> w_labels =
+                    active_pick_lbl.empty() ? pick_cfg.target_labels
+                                            : std::vector<std::string>{active_pick_lbl};
+                wrist_target = luma::perception::SceneBuilder::buildMultiLabelTargetOffset(
+                    wrist_dets, det_frame.image_width, det_frame.image_height,
+                    cf.timestamp_ms, seq, 1, w_labels);
+            }
             app.pushWristTargetOffset(wrist_target);
         }
 

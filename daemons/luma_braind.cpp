@@ -64,6 +64,25 @@ int main(int argc, char** argv) {
                 return 1;
             }
             cfg.pick_place_cfg.drop_slots = std::move(slots);
+        } else if (arg == "--pick-layout" && i + 1 < argc) {
+            luma::skills::DeskLayoutSnapshot layout{};
+            const auto lst = luma::skills::loadDeskLayoutFromFile(argv[++i], layout);
+            if (!lst.ok()) {
+                std::cerr << "[BRAIND] Invalid --pick-layout: " << lst.message << "\n";
+                return 1;
+            }
+            cfg.pick_place_cfg.drop_slots = std::move(layout.slots);
+            cfg.pick_place_cfg.staging_slot = layout.staging_slot;
+            cfg.pick_place_cfg.detect_preoccupied_drop_slots = true;
+            cfg.enable_pick_place = true;
+        } else if (arg == "--pick-grasp-z-map" && i + 1 < argc) {
+            std::vector<std::pair<std::string, float>> gmap;
+            const auto gst = luma::skills::parseLabelGraspZSpec(argv[++i], gmap);
+            if (!gst.ok()) {
+                std::cerr << "[BRAIND] Invalid --pick-grasp-z-map: " << gst.message << "\n";
+                return 1;
+            }
+            cfg.pick_place_cfg.label_grasp_z_mm = std::move(gmap);
         } else if (arg == "--pick-detect-preoccupied") {
             cfg.pick_place_cfg.detect_preoccupied_drop_slots = true;
         } else if (arg == "--no-clear-latch") {

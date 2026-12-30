@@ -47,7 +47,12 @@ struct DropZoneSlot {
     float x_mm = 190.0f;
     float y_mm = 130.0f;               // 默认落在 Y > 0 安全左侧（远离 ID1 +28° 墙面）
     float place_z_mm = 110.0f;
-    float exclusion_radius_mm = 55.0f; // 落在此半径内的物体视为已归位，扫描时自动忽略
+    float exclusion_radius_mm = 55.0f; // 落在此半径内的同标签物体视为已归位，扫描时自动忽略
+};
+
+struct DeskLayoutSnapshot {
+    std::vector<DropZoneSlot> slots;
+    std::optional<DropZoneSlot> staging_slot;  // 可选安全暂存位（用于两物互换占用时解死锁）
 };
 
 // 解析逗号分隔的目标白名单（例如 "bottle,cup,mouse"）
@@ -55,6 +60,14 @@ std::vector<std::string> parseTargetLabelsCsv(const std::string& csv);
 
 // 解析分号分隔的收纳槽规格（例如 "190,130,110;255,130,110,cup"）
 core::Status parseDropSlotsSpec(const std::string& spec, std::vector<DropZoneSlot>& out_slots);
+
+// 解析按标签微调的抓取高度（例如 "bottle_orange:140,bottle_blue:125"）
+core::Status parseLabelGraspZSpec(const std::string& spec,
+                                  std::vector<std::pair<std::string, float>>& out_map);
+
+// 桌面布局快照配置文件持久化（初始模样 / 默认模样 / 测试场景）
+core::Status saveDeskLayoutToFile(const std::string& path, const DeskLayoutSnapshot& layout);
+core::Status loadDeskLayoutFromFile(const std::string& path, DeskLayoutSnapshot& out_layout);
 
 struct GlobalTargetDet {
     std::string label;
@@ -138,8 +151,16 @@ struct PickPlaceConfig {
     uint32_t default_cmd_ttl_ms = 2500;
 
     bool speak_feedback = true;
-    // 若为 true，全局扫描发现收纳槽排斥半径内已有物体时自动标为已占用，避免叠放碰撞
+    // 若为 true，全局扫描发现收纳槽内已有物体时自动识别预占或阻塞，避免叠放碰撞
     bool detect_preoccupied_drop_slots = false;
+
+    // 可选临时安全暂存位：当两件物体互相占住对方目标槽位（2-cycle 死锁）时先借道暂存位破局
+    std::optional<DropZoneSlot> staging_slot;
+    float slot_collision_radius_mm = 55.0f;
+    int max_staging_moves_per_session = 2;
+
+    // 可选按标签指定的抓取高度（空或未命中时回退至 grasp_z_mm）
+    std::vector<std::pair<std::string, float>> label_grasp_z_mm;
 };
 
 struct PickPlaceStats {
@@ -149,6 +170,7 @@ struct PickPlaceStats {
     uint32_t targets_skipped = 0;
     uint32_t safety_rejects = 0;
     uint32_t preoccupied_slots_detected = 0;
+    uint32_t staging_moves = 0;
 };
 
 class PickPlaceSkill final : public ISkill {
@@ -181,6 +203,8 @@ public:
     // V3 抓取专用输入与状态查询
     PickPlaceState pickState() const noexcept { return state_; }
     bool isHoldingObject() const noexcept { return holding_object_; }
+    std::string activeTargetLabel() const;
+    bool isActiveTargetStagingMove() const noexcept;
     const PickPlaceConfig& config() const noexcept { return cfg_; }
     const algo::HomographyMapper& homography() const noexcept { return homography_; }
     const PickPlaceStats& stats() const noexcept { return stats_; }
@@ -203,11 +227,14 @@ private:
         float desk_x_mm = 0.0f;
         float desk_y_mm = 0.0f;
         std::size_t slot_index = 0;
+        bool is_staging_move = false;
+        DropZoneSlot drop_slot{};
         int retry_count = 0;
     };
 
     core::SkillCmdMsg makeCmd(core::SkillAction action, core::SteadyMs now_ms) noexcept;
     core::SkillCmdMsg makeSpeakCmd(const std::string& text, core::SteadyMs now_ms) noexcept;
+    float graspZForLabel(const std::string& label) const noexcept;
     bool validateMovePose(const core::ArmPose& pose, uint16_t duration_ms) const noexcept;
     bool emitCheckedMove(const core::ArmPose& pose,
                          uint16_t duration_ms,
@@ -215,11 +242,15 @@ private:
                          SkillStepOutput& out);
 
     bool isLabelAllowed(const std::string& label) const noexcept;
+    std::optional<std::size_t> matchingHomeSlotIndex(const std::string& label,
+                                                     float x_mm,
+                                                     float y_mm) const noexcept;
     bool isInsideAnyDropZone(float x_mm, float y_mm) const noexcept;
     bool isTargetSkipped(float x_mm, float y_mm) const noexcept;
     bool allSlotsOccupied() const noexcept;
-    void markPreoccupiedSlotIfInside(float x_mm, float y_mm) noexcept;
-    std::optional<std::size_t> selectFreeDropSlot(const std::string& label) const noexcept;
+    std::optional<std::size_t> selectFreeDropSlot(
+        const std::string& label,
+        const std::vector<bool>* physically_blocked = nullptr) const noexcept;
 
     void enterScanningGlobal(core::SteadyMs now_ms, SkillStepOutput& out);
     void enterApproachingCoarse(core::SteadyMs now_ms, SkillStepOutput& out);

@@ -77,13 +77,53 @@ public:
                     return st;
                 }
                 if (execute_ && driver_ != nullptr) {
-                    const auto drv_st = driver_->moveToPose(cmd.target_pose, cmd.duration_ms);
+                    const bool verify_gripper_move = (cmd.tcp_type == core::TcpType::kGripper);
+                    auto sendAndCheck = [&](core::ArmStateMsg& out_st,
+                                            float& out_dz,
+                                            float& out_dp) -> core::Status {
+                        const auto drv_st = driver_->moveToPose(cmd.target_pose, cmd.duration_ms);
+                        if (!drv_st.ok()) {
+                            return drv_st;
+                        }
+                        torque_enabled_ = true;
+                        if (!verify_gripper_move) {
+                            return core::Status::Ok();
+                        }
+                        const int64_t wait_ms = static_cast<int64_t>(cmd.duration_ms) +
+                                                std::max<int64_t>(look_at_opts_.settle_ms, 250);
+                        sleepInterruptibleMs(wait_ms);
+                        core::ArmStateMsg rd{};
+                        if (readStateWithRetry(rd, 2)) {
+                            out_st = rd;
+                            out_dz = std::fabs(rd.gripper_pose.z_mm - cmd.target_pose.z_mm);
+                            out_dp =
+                                std::fabs(rd.gripper_pose.pitch_deg - cmd.target_pose.pitch_deg);
+                        } else {
+                            out_dz = 0.0f;
+                            out_dp = 0.0f;
+                        }
+                        return core::Status::Ok();
+                    };
+
+                    core::ArmStateMsg rd_st{};
+                    float dz = 0.0f;
+                    float dp = 0.0f;
+                    auto drv_st = sendAndCheck(rd_st, dz, dp);
+                    if (drv_st.ok() && verify_gripper_move && (dz > 50.0f || dp > 22.0f)) {
+                        sleepInterruptibleMs(80);
+                        drv_st = sendAndCheck(rd_st, dz, dp);
+                    }
                     if (!drv_st.ok()) {
                         out_ack.result = drv_st.code;
                         out_ack.state = core::CmdAckState::kRejected;
                         return drv_st;
                     }
-                    torque_enabled_ = true;
+                    if (verify_gripper_move && (dz > 85.0f || dp > 28.0f)) {
+                        out_ack.result = core::ErrorCode::kHardwareFault;
+                        out_ack.state = core::CmdAckState::kRejected;
+                        return core::Status::Error(core::ErrorCode::kHardwareFault,
+                                                   "kMovePose gripper readback sag/stall");
+                    }
                 }
                 pose_ = cmd.target_pose;
                 current_id1_pulse_ = algo::DoaYawMapper::yawDegToPulse(

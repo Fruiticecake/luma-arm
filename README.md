@@ -77,30 +77,38 @@ taskset -c 4-7 ./build/luma_brain_demo \
   --kws-keywords /opt/luma/models/kws-zh-en-chunk8/luma_keywords.txt \
   --conf 0.30 --mjpeg-port 8088 --assume-person --dry-run
 
-# 3) 场景二（V3 桌面抓取与物品归位）：先零运动 inspect 核对单应性坐标，再执行 --mode execute --execute
+# 3) 场景二（V3 桌面抓取与双瓶快照整理）：先零运动捕获初始快照，再恢复初始模样或默认模样，最后零运动 verify 客观验收
 ./build/luma_pick_demo \
-  --mode inspect \
+  --mode snapshot \
   --global-cam /dev/video83 --wrist-cam /dev/null --no-arm \
   --model /root/luma-arm/assets/yolov8.rknn \
   --homography /root/luma-arm/config/desk_homography.cfg \
-  --target bottle,cup --conf 0.20 --wrist-detector auto --frames 2
+  --target bottle_orange,bottle_blue --conf 0.20 --frames 5 \
+  --save-snapshot /root/luma-arm/config/desk_snapshot.cfg
 
 ./build/luma_pick_demo \
   --mode execute --execute \
-  --global-cam /dev/video83 --wrist-cam /dev/video81 --serial /dev/ttyUSB0 \
+  --global-cam /dev/video83 --wrist-cam /dev/video81 --serial /dev/luma_nexarm \
   --model /root/luma-arm/assets/yolov8.rknn \
   --homography /root/luma-arm/config/desk_homography.cfg \
-  --target bottle,cup --conf 0.20 --wrist-detector auto --gripper-mask 0.68 \
+  --layout /root/luma-arm/config/desk_snapshot.cfg \
+  --target bottle_orange,bottle_blue --conf 0.20 --wrist-detector auto --gripper-mask 0.68 \
   --hover-z 205 --hover-pitch -65 --align-dx 0.0 --align-dy -0.16 \
   --offset-x 14 --offset-y 0 \
-  --pre-grasp-z 205 --grasp-z 140 --grasp-pitch -68 --transit-z 215 --min-z 75 \
-  --claw-open -60 --claw-close 12 \
-  --drop-x 335 --drop-y 10 --drop-z 145 \
-  --max-objects 1 --mjpeg-port 8088 --duration-sec 85
+  --pre-grasp-z 205 --grasp-z 140 --grasp-pitch -68 --transit-z 205 --min-z 75 \
+  --claw-open -60 --claw-close 12 --max-objects 4 --duration-sec 140
+
+./build/luma_pick_demo \
+  --mode verify \
+  --global-cam /dev/video83 --wrist-cam /dev/null --no-arm \
+  --model /root/luma-arm/assets/yolov8.rknn \
+  --homography /root/luma-arm/config/desk_homography.cfg \
+  --layout /root/luma-arm/config/desk_snapshot.cfg \
+  --target bottle_orange,bottle_blue --conf 0.20 --frames 3 --verify-tol-mm 35
 ```
 
-> 抓取归位说明：`--drop-x / --drop-y / --drop-z` 为固定收纳槽目标坐标（周围默认带 `55 mm` 防重复抓取保护圈）；如需每步人工回车放行可追加 `--step-pause`，浏览器访问 `http://<RK3588_IP>:8088/` 可实时查看全局扫描与腕眼 IBVS 框。
-> 主系统全栈集成：在 `luma_brain_demo` 或四进程 `luma-braind` 中传入 `--homography <path>`（可选 `--pick-targets` / `--pick-max-objects` / `--pick-drop-slots` / `--pick-detect-preoccupied`）即可挂载 `PickPlaceSkill`，说出「整理桌面」（或使用 `luma-audiod --inject-tidy-ms` + `luma-visiond --scenario tidy` 离线四进程演练）即可软交接伴读并自动完成多物体归位；持物期受安全锁保护，严禁被被动视觉或普通唤醒打断。
+> 抓取归位说明：支持 `--layout config/desk_snapshot.cfg`（恢复初始快照模样）或 `--layout config/desk_default_layout.cfg`（整理为默认模样），内置标签感知归位、防自阻挡与 `staging` 暂存位解死锁；如需每步人工回车放行可追加 `--step-pause`，浏览器访问 `http://<RK3588_IP>:8088/` 可实时查看全局扫描与腕眼 IBVS 框。
+> 主系统全栈集成：在 `luma_brain_demo` 或四进程 `luma-braind` 中传入 `--homography <path>` 与 `--pick-layout <path>`（可选 `--pick-targets` / `--pick-max-objects` / `--pick-drop-slots` / `--pick-grasp-z-map` / `--pick-detect-preoccupied`）即可挂载 `PickPlaceSkill`，说出「整理桌面」（或使用 `luma-audiod --inject-tidy-ms` + `luma-visiond --scenario tidy` 离线四进程演练）即可软交接伴读并自动完成多物体归位；持物期受安全锁保护，严禁被被动视觉或普通唤醒打断。
 
 ### 3. 聆构 R1 六麦 DOA 声源定位转向与自唤醒闭环（`luma_doa_demo` & `luma-audiod`）
 
