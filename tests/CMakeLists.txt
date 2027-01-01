@@ -21,6 +21,7 @@ luma_add_test(test_doa_yaw_mapper algo/test_doa_yaw_mapper.cpp luma::algo luma::
 luma_add_test(test_homography_mapper algo/test_homography_mapper.cpp luma::algo)
 luma_add_test(test_scene_builder perception/test_scene_builder.cpp luma::perception)
 luma_add_test(test_audio_front_end perception/test_audio_front_end.cpp luma::perception luma::execution)
+luma_add_test(test_aec_and_jitter_buffer perception/test_aec_and_jitter_buffer.cpp luma::perception)
 luma_add_test(test_linggou_doa perception/test_linggou_doa.cpp luma::perception)
 luma_add_test(test_reading_assist_sm skills/test_reading_assist_sm.cpp luma::skills)
 luma_add_test(test_skill_registry skills/test_skill_registry.cpp luma::skills)

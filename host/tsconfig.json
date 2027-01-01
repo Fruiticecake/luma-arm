@@ -6,6 +6,8 @@
     { "path": "packages/orch-bridge" },
     { "path": "packages/voice-hub" },
     { "path": "packages/luma-client" },
-    { "path": "apps/luma-host" }
+    { "path": "packages/flight-recorder" },
+    { "path": "apps/luma-host" },
+    { "path": "apps/stage-console" }
   ]
 }

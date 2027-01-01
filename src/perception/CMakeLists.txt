@@ -1,9 +1,16 @@
 add_library(luma_perception STATIC
+    aec_engine.cpp
     scene_builder.cpp
     kws_engine.cpp
     linggou_doa_protocol.cpp
     linggou_doa_source.cpp
 )
+
+if(LUMA_ENABLE_AEC3)
+    target_compile_definitions(luma_perception PUBLIC LUMA_HAS_SONORA_AEC3=1)
+    target_include_directories(luma_perception PRIVATE ${SONORA_FFI_INCLUDE_DIR})
+    target_link_libraries(luma_perception PUBLIC ${SONORA_FFI_LIB})
+endif()
 
 if(LUMA_ENABLE_SHERPA_ONNX)
     target_sources(luma_perception PRIVATE sherpa_kws_engine.cpp)
