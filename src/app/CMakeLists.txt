@@ -1,5 +1,6 @@
 add_library(luma_app STATIC
     daemon_nodes.cpp
+    embodied_tool_router.cpp
     inproc_app.cpp
     motion_watchdog.cpp
 )

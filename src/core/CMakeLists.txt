@@ -22,6 +22,7 @@ target_link_libraries(luma_core
 )
 
 if(LUMA_ENABLE_ZENOH)
+    target_sources(luma_core PRIVATE zenoh_transport_bridge.cpp)
     target_compile_definitions(luma_core PUBLIC LUMA_HAS_ZENOH=1)
     target_link_libraries(luma_core PUBLIC zenohcxx::zenohc)
 endif()

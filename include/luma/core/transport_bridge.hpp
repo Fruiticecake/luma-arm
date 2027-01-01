@@ -15,7 +15,7 @@
 namespace luma::core {
 
 // ============================================================================
-// V3 Cross-Machine Transport Bridge Interface (Zenoh-ready, zero-dep default)
+// V3/V4 Cross-Machine Transport Bridge Interface (Zenoh-ready, zero-dep default)
 //
 // Architectural invariants:
 //   - Local fast-path (20Hz visual servo / SHM zero-copy frames / UDS watchdog)
@@ -23,9 +23,9 @@ namespace luma::core {
 //   - Cross-machine telemetry & remote Agent Queryable RPC go through
 //     ITransportBridge so Zenoh (LUMA_ENABLE_ZENOH=ON) or in-proc loopback
 //     can be swapped without coupling core/ to external transport SDKs or safety/.
-//   - Safety boundary: every Queryable request passes epoch ABA verification,
-//     bounded cmd_seq idempotency dedup, and an injected SafetyValidatorFn
-//     (bound to SafetyGuard in upper layers) BEFORE reaching tool handlers.
+//   - Shared TransportSafetyGate enforces epoch ABA verification, bounded
+//     (epoch, cmd_seq) idempotency dedup, and injected SafetyValidatorFn
+//     consistently across BOTH InProcTransportBridge and ZenohTransportBridge.
 // ============================================================================
 
 enum class TransportQos : uint8_t {
@@ -97,6 +97,58 @@ public:
     virtual TransportBridgeStats stats() const = 0;
 };
 
+/**
+ * @brief Thread-safe reusable safety gate enforcing epoch ABA protection,
+ *        bounded (epoch, cmd_seq) idempotency dedup, and SafetyValidatorFn
+ *        prior to invoking any Queryable tool handler.
+ */
+class TransportSafetyGate final {
+public:
+    explicit TransportSafetyGate(std::size_t max_dedup_entries = 128) noexcept;
+
+    TransportSafetyGate(const TransportSafetyGate&) = delete;
+    TransportSafetyGate& operator=(const TransportSafetyGate&) = delete;
+
+    void setActiveEpoch(uint64_t epoch) noexcept;
+    uint64_t activeEpoch() const noexcept;
+    void setSafetyValidator(ITransportBridge::SafetyValidatorFn validator);
+
+    ToolQueryResponse execute(const ToolQueryRequest& req,
+                              const ITransportBridge::QueryHandler& handler);
+
+    void recordTelemetryPublished() noexcept;
+    void recordTelemetryDelivered(uint64_t count = 1) noexcept;
+    void recordTelemetryDropped(uint64_t count = 1) noexcept;
+    TransportBridgeStats stats() const;
+
+private:
+    struct DedupKey {
+        uint64_t epoch = 0;
+        uint64_t cmd_seq = 0;
+
+        bool operator==(const DedupKey& other) const noexcept {
+            return epoch == other.epoch && cmd_seq == other.cmd_seq;
+        }
+    };
+
+    struct DedupKeyHash {
+        std::size_t operator()(const DedupKey& k) const noexcept {
+            const std::size_t h1 = std::hash<uint64_t>{}(k.epoch);
+            const std::size_t h2 = std::hash<uint64_t>{}(k.cmd_seq);
+            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6U) + (h1 >> 2U));
+        }
+    };
+
+    std::size_t max_dedup_entries_ = 128;
+    std::atomic<uint64_t> active_epoch_{0};
+
+    mutable std::mutex mu_;
+    ITransportBridge::SafetyValidatorFn safety_validator_;
+    std::unordered_map<DedupKey, ToolQueryResponse, DedupKeyHash> dedup_map_;
+    std::deque<DedupKey> dedup_order_;
+    TransportBridgeStats stats_{};
+};
+
 struct InProcTransportBridgeConfig {
     std::size_t max_dedup_entries = 128;
     std::size_t max_telemetry_payload_bytes = 64 * 1024;
@@ -104,7 +156,7 @@ struct InProcTransportBridgeConfig {
 
 /**
  * @brief Thread-safe loopback ITransportBridge implementation for zero-dependency builds,
- *        unit tests, and local verification of V3 telemetry/Queryable safety invariants.
+ *        unit tests, and local verification of V3/V4 telemetry/Queryable safety invariants.
  */
 class InProcTransportBridge final : public ITransportBridge {
 public:
@@ -143,36 +195,14 @@ private:
         QueryHandler handler;
     };
 
-    struct DedupKey {
-        uint64_t epoch = 0;
-        uint64_t cmd_seq = 0;
-
-        bool operator==(const DedupKey& other) const noexcept {
-            return epoch == other.epoch && cmd_seq == other.cmd_seq;
-        }
-    };
-
-    struct DedupKeyHash {
-        std::size_t operator()(const DedupKey& k) const noexcept {
-            const std::size_t h1 = std::hash<uint64_t>{}(k.epoch);
-            const std::size_t h2 = std::hash<uint64_t>{}(k.cmd_seq);
-            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6U) + (h1 >> 2U));
-        }
-    };
-
     InProcTransportBridgeConfig cfg_;
     std::atomic<bool> open_{false};
-    std::atomic<uint64_t> active_epoch_{0};
+    TransportSafetyGate gate_;
 
     mutable std::mutex mu_;
     uint64_t next_sub_id_ = 1;
     std::vector<SubscriptionEntry> subs_;
     std::vector<QueryableEntry> queryables_;
-    SafetyValidatorFn safety_validator_;
-
-    std::unordered_map<DedupKey, ToolQueryResponse, DedupKeyHash> dedup_map_;
-    std::deque<DedupKey> dedup_order_;
-    TransportBridgeStats stats_{};
 };
 
 }  // namespace luma::core

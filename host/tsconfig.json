@@ -5,6 +5,7 @@
     { "path": "packages/memory-engine" },
     { "path": "packages/orch-bridge" },
     { "path": "packages/voice-hub" },
+    { "path": "packages/luma-client" },
     { "path": "apps/luma-host" }
   ]
 }

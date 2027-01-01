@@ -113,6 +113,8 @@ public:
         (void)voice_type;
         return true;
     }
+    // 持物硬锁查询（V4 具身原语网关据此拒绝 express_state / spotlight_point 抢占）
+    virtual bool isHoldingObject() const noexcept { return false; }
 
     // 单线程事件处理入口
     virtual SkillStepOutput onSceneState(const core::SceneStateMsg& scene) = 0;

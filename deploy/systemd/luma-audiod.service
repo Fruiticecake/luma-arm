@@ -6,6 +6,7 @@ PartOf=luma.target
 
 [Service]
 Type=simple
+LimitMEMLOCK=infinity
 ExecStart=/usr/local/bin/luma-audiod --socket /tmp/luma_bus.sock --alsa-device hw:CARD=rockchipes8388,DEV=0
 Restart=always
 RestartSec=1
