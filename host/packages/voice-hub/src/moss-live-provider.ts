@@ -186,13 +186,18 @@ export class MossLiveVoiceProvider extends EventEmitter implements IVoiceSession
       });
     });
 
-    ws.on('message', (data, isBinary) => this.handleIncoming(data, isBinary));
+    ws.on('message', (data, isBinary) => {
+      if (this.ws !== ws) return;
+      this.handleIncoming(data, isBinary);
+    });
     ws.on('error', (err) => {
+      if (this.ws !== ws) return;
       if (!this.closing && !this.rotating) {
         this.emit('error', err instanceof Error ? err : new Error(String(err)));
       }
     });
     ws.on('close', (_code, reasonBuf) => {
+      if (this.ws !== ws) return;
       this.rejectAllWaiters(new Error('WebSocket closed'));
       if (!this.rotating) {
         const wasConnected = this.connected;
@@ -347,10 +352,17 @@ export class MossLiveVoiceProvider extends EventEmitter implements IVoiceSession
     try {
       this.stopBackgroundLoops();
       this.ackController.reset();
-      if (prevWs && prevWs.readyState === WebSocket.OPEN) {
-        prevWs.send(JSON.stringify({ action: 'session.close' }));
-        prevWs.close();
+      if (prevWs) {
+        prevWs.removeAllListeners();
+        prevWs.on('error', () => {});
+        if (prevWs.readyState === WebSocket.OPEN) {
+          prevWs.send(JSON.stringify({ action: 'session.close' }));
+          prevWs.close();
+        } else if (prevWs.readyState === WebSocket.CONNECTING) {
+          prevWs.terminate();
+        }
       }
+      this.ws = null;
       const nextInfo = await this.connectToEndpoint(
         this.info?.endpoint ?? this.endpoints[0],
         this.lastConfig,

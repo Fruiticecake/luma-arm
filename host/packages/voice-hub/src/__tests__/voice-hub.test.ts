@@ -97,6 +97,9 @@ async function startMockMossServer(opts?: { rejectUpgrade?: boolean }): Promise<
 afterEach(async () => {
   while (servers.length) {
     const s = servers.pop()!;
+    for (const client of s.clients) {
+      client.terminate();
+    }
     await new Promise<void>((resolve) => s.close(() => resolve()));
   }
 });
@@ -277,17 +280,21 @@ describe('@luma/voice-hub', () => {
       pingIntervalMs: 60_000,
     });
 
-    const rotated: string[] = [];
-    provider.on('rotated', (info) => rotated.push(info.sessionId));
+    const rotatedPromise = new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for session rotation')), 3000);
+      provider.once('rotated', (info) => {
+        clearTimeout(timer);
+        resolve(info.sessionId);
+      });
+    });
 
     const first = await provider.connect({
       persona: { name: '露玛', prompt: 'test' },
       instructions: 'test',
       tools: LUMA_MOSS_TOOLS,
     });
-    await new Promise((r) => setTimeout(r, 260));
-    expect(rotated.length).toBeGreaterThanOrEqual(1);
-    expect(rotated[0]).toBe(first.sessionId);
+    const rotatedSessionId = await rotatedPromise;
+    expect(rotatedSessionId).toBe(first.sessionId);
 
     await provider.disconnect();
   });
