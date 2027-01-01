@@ -6,6 +6,7 @@ PartOf=luma.target
 
 [Service]
 Type=simple
+LimitMEMLOCK=infinity
 ExecStart=/usr/local/bin/luma-braind --socket /tmp/luma_bus.sock --global-shm /luma_shm_global --wrist-shm /luma_shm_wrist
 Restart=always
 RestartSec=1

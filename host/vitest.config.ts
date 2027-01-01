@@ -11,6 +11,7 @@ export default defineConfig({
       '@luma/memory-engine': path.join(rootDir, 'packages/memory-engine/src/index.ts'),
       '@luma/orch-bridge': path.join(rootDir, 'packages/orch-bridge/src/index.ts'),
       '@luma/voice-hub': path.join(rootDir, 'packages/voice-hub/src/index.ts'),
+      '@luma/luma-client': path.join(rootDir, 'packages/luma-client/src/index.ts'),
       '@luma/host': path.join(rootDir, 'apps/luma-host/src/index.ts'),
     },
   },

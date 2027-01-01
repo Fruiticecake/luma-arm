@@ -53,6 +53,9 @@ public:
     bool inSafetyFault() const noexcept { return safety_fault_; }
     bool safetyReviewRequested() const noexcept { return safety_fault_ && safety_review_requested_; }
     bool hasActiveSkill() const noexcept { return active_skill_ != nullptr; }
+    bool isHoldingObject() const noexcept {
+        return active_skill_ != nullptr && active_skill_->isHoldingObject();
+    }
     std::string activeSkillName() const;
     const char* activeSkillStateName() const noexcept;
     int activeSkillPriority() const noexcept;

@@ -204,7 +204,7 @@ public:
 
     // V3 抓取专用输入与状态查询
     PickPlaceState pickState() const noexcept { return state_; }
-    bool isHoldingObject() const noexcept { return holding_object_; }
+    bool isHoldingObject() const noexcept override { return holding_object_; }
     std::string activeTargetLabel() const;
     bool isActiveTargetStagingMove() const noexcept;
     const PickPlaceConfig& config() const noexcept { return cfg_; }
