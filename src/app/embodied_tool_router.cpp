@@ -177,11 +177,26 @@ core::ToolQueryResponse EmbodiedToolRouter::handleExpressState(const core::ToolQ
     const bool has_light = extractJsonNumber(req.args_json, "light_pct", light_raw);
     const uint8_t light_pct = has_light ? clampLightPct(light_raw) : 0U;
 
-    if (callbacks_.on_express_state) {
+    double yaw_raw = 0.0;
+    const bool has_yaw = extractJsonNumber(req.args_json, "yaw_deg", yaw_raw);
+    const float yaw_deg = has_yaw ? static_cast<float>(yaw_raw) : 0.0f;
+
+    if (callbacks_.on_express_state_ex) {
+        const core::Status st = callbacks_.on_express_state_ex(gesture, light_pct, has_yaw, yaw_deg);
+        if (!st.ok()) {
+            return core::ToolQueryResponse{st.code, false, st.message, ""};
+        }
+    } else if (callbacks_.on_express_state) {
         const core::Status st = callbacks_.on_express_state(gesture, light_pct);
         if (!st.ok()) {
             return core::ToolQueryResponse{st.code, false, st.message, ""};
         }
+    }
+
+    // Explicit sleep_park cancels any active spotlight lease.
+    if (gesture == "sleep_park") {
+        std::lock_guard<std::mutex> lock(mu_);
+        lease_.active = false;
     }
 
     std::ostringstream oss;
@@ -244,7 +259,13 @@ core::ToolQueryResponse EmbodiedToolRouter::handleSpotlightPoint(
         }
     }
 
-    const core::SteadyMs now_ms = req.issued_ms > 0 ? req.issued_ms : core::steadyNowMs();
+    // Guard against cross-machine wall-clock Unix epoch ms (> 1e12, post-2001)
+    // leaking into board-local monotonic SteadyMs lease deadlines while keeping
+    // deterministic small monotonic timestamps in offline unit tests intact.
+    constexpr core::SteadyMs kUnixEpochMsThreshold = 1000000000000LL;
+    const core::SteadyMs now_ms =
+        (req.issued_ms > 0 && req.issued_ms < kUnixEpochMsThreshold) ? req.issued_ms
+                                                                     : core::steadyNowMs();
     {
         std::lock_guard<std::mutex> lock(mu_);
         lease_.active = true;
@@ -268,8 +289,8 @@ core::ToolQueryResponse EmbodiedToolRouter::handleRunSkill(const core::ToolQuery
                                        "Invalid or missing skill name", ""};
     }
 
-    // Emergency stop ALWAYS bypasses holding-object lock and cancels any spotlight lease.
-    if (skill == "stop") {
+    // Emergency stop ALWAYS bypasses holding-object lock; both stop and home cancel any active spotlight lease.
+    if (skill == "stop" || skill == "home") {
         std::lock_guard<std::mutex> lock(mu_);
         lease_.active = false;
     }

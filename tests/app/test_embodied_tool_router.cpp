@@ -1,4 +1,3 @@
-#include <cassert>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -8,24 +7,25 @@
 #include "luma/safety/safety_guard.hpp"
 #include "luma/skills/pick_place_skill.hpp"
 #include "luma/skills/skill_registry.hpp"
+#include "test_framework.hpp"
 
-int main() {
+LUMA_TEST(EmbodiedToolRouterAllLayers) {
     using namespace luma::app;
     using namespace luma::core;
     using namespace luma::safety;
     using namespace luma::skills;
 
     InProcTransportBridge bridge;
-    assert(bridge.open().ok());
+    LUMA_EXPECT_TRUE(bridge.open().ok());
     bridge.setActiveEpoch(10);
 
     SafetyGuard guard;
     SkillRegistry registry;
     auto pick = std::make_unique<PickPlaceSkill>(guard);
     auto* pick_raw = pick.get();
-    assert(registry.registerSkill(std::move(pick)).ok());
-    assert(!pick_raw->isHoldingObject());
-    assert(!registry.isHoldingObject());
+    LUMA_EXPECT_TRUE(registry.registerSkill(std::move(pick)).ok());
+    LUMA_EXPECT_FALSE(pick_raw->isHoldingObject());
+    LUMA_EXPECT_FALSE(registry.isHoldingObject());
 
     bool holding_override = false;
     int express_calls = 0;
@@ -51,86 +51,85 @@ int main() {
     };
 
     EmbodiedToolRouter router(bridge, guard, std::move(cbs));
-    assert(router.registerAll().ok());
+    LUMA_EXPECT_TRUE(router.registerAll().ok());
 
     // 1. Layer 1: express_state happy path + stale epoch ABA rejection
     auto stale = bridge.queryTool(ToolQueryRequest{9, 1, EmbodiedToolKeys::kExpressState,
                                                    "express_state",
                                                    R"({"gesture":"double_nod"})", 1000});
-    assert(stale.code == ErrorCode::kCancelled);
-    assert(express_calls == 0);
+    LUMA_EXPECT_EQ(stale.code, ErrorCode::kCancelled);
+    LUMA_EXPECT_EQ(express_calls, 0);
 
     auto nod = bridge.queryTool(ToolQueryRequest{10, 1, EmbodiedToolKeys::kExpressState,
                                                  "express_state",
                                                  R"({"gesture":"double_nod","light_pct":80})",
                                                  1000});
-    assert(nod.ok());
-    assert(express_calls == 1);
+    LUMA_EXPECT_TRUE(nod.ok());
+    LUMA_EXPECT_EQ(express_calls, 1);
 
     // Duplicate (epoch, cmd_seq) returns cached idempotent reply without double actuation
     auto nod_dup = bridge.queryTool(ToolQueryRequest{10, 1, EmbodiedToolKeys::kExpressState,
                                                      "express_state",
                                                      R"({"gesture":"double_nod","light_pct":80})",
                                                      1005});
-    assert(nod_dup.ok());
-    assert(nod_dup.deduplicated);
-    assert(express_calls == 1);
+    LUMA_EXPECT_TRUE(nod_dup.ok());
+    LUMA_EXPECT_TRUE(nod_dup.deduplicated);
+    LUMA_EXPECT_EQ(express_calls, 1);
 
-    // 2. Layer 1 safety check: yaw > +28° rejected
+    // 2. Layer 1 safety check: yaw > +28 deg rejected
     auto bad_yaw = bridge.queryTool(ToolQueryRequest{10, 2, EmbodiedToolKeys::kExpressState,
                                                      "express_state",
                                                      R"({"gesture":"look_at_speaker","yaw_deg":40})",
                                                      1010});
-    assert(bad_yaw.code == ErrorCode::kSafetyViolation);
+    LUMA_EXPECT_EQ(bad_yaw.code, ErrorCode::kSafetyViolation);
 
     // 3. Layer 2: snap_camera returns base64 JPEG
     auto snap = bridge.queryTool(ToolQueryRequest{10, 3, EmbodiedToolKeys::kSnapCamera,
                                                   "snap_camera", R"({"camera":"global"})", 1020});
-    assert(snap.ok());
-    assert(snap.result_json.find("AQID") != std::string::npos);
+    LUMA_EXPECT_TRUE(snap.ok());
+    LUMA_EXPECT_TRUE(snap.result_json.find("AQID") != std::string::npos);
 
     // 4. Layer 2: spotlight_point SafetyGuard Z < 60mm rejected
     auto low_z = bridge.queryTool(
         ToolQueryRequest{10, 4, EmbodiedToolKeys::kSpotlightPoint, "spotlight_point",
                          R"({"x_mm":220,"y_mm":0,"z_mm":20,"light_pct":85,"ttl_ms":500})", 1030});
-    assert(low_z.code == ErrorCode::kSafetyViolation);
-    assert(spotlight_calls == 0);
+    LUMA_EXPECT_EQ(low_z.code, ErrorCode::kSafetyViolation);
+    LUMA_EXPECT_EQ(spotlight_calls, 0);
 
     // Valid spotlight_point acquires lease and auto-releases when ttl_ms expires
     auto spot = bridge.queryTool(
         ToolQueryRequest{10, 5, EmbodiedToolKeys::kSpotlightPoint, "spotlight_point",
                          R"({"x_mm":240,"y_mm":40,"z_mm":180,"light_pct":85,"ttl_ms":500})", 2000});
-    assert(spot.ok());
-    assert(spotlight_calls == 1);
-    assert(router.spotlightLease().active);
-    assert(!router.tick(2499));
-    assert(release_calls == 0);
-    assert(router.tick(2500));
-    assert(release_calls == 1);
-    assert(!router.spotlightLease().active);
+    LUMA_EXPECT_TRUE(spot.ok());
+    LUMA_EXPECT_EQ(spotlight_calls, 1);
+    LUMA_EXPECT_TRUE(router.spotlightLease().active);
+    LUMA_EXPECT_FALSE(router.tick(2499));
+    LUMA_EXPECT_EQ(release_calls, 0);
+    LUMA_EXPECT_TRUE(router.tick(2500));
+    LUMA_EXPECT_EQ(release_calls, 1);
+    LUMA_EXPECT_FALSE(router.spotlightLease().active);
 
     // 5. Layer 3 + Holding-Object Hard Lock: block express_state/spotlight_point, allow stop
     holding_override = true;
     auto blocked_nod = bridge.queryTool(ToolQueryRequest{10, 6, EmbodiedToolKeys::kExpressState,
                                                          "express_state",
                                                          R"({"gesture":"double_nod"})", 2600});
-    assert(blocked_nod.code == ErrorCode::kBusy);
+    LUMA_EXPECT_EQ(blocked_nod.code, ErrorCode::kBusy);
     auto blocked_spot = bridge.queryTool(
         ToolQueryRequest{10, 7, EmbodiedToolKeys::kSpotlightPoint, "spotlight_point",
                          R"({"x_mm":220,"y_mm":0,"z_mm":180})", 2610});
-    assert(blocked_spot.code == ErrorCode::kBusy);
+    LUMA_EXPECT_EQ(blocked_spot.code, ErrorCode::kBusy);
 
     auto stop_ok = bridge.queryTool(ToolQueryRequest{10, 8, EmbodiedToolKeys::kRunSkill,
                                                      "run_skill", R"({"skill":"stop"})", 2620});
-    assert(stop_ok.ok());
-    assert(last_skill == "stop");
+    LUMA_EXPECT_TRUE(stop_ok.ok());
+    LUMA_EXPECT_EQ(last_skill, std::string("stop"));
 
     // Verify stats counts accurately track safety rejections, stale epoch, and dedup
     const auto st = bridge.stats();
-    assert(st.queries_stale_epoch_rejected == 1);
-    assert(st.queries_deduplicated == 1);
-    assert(st.queries_safety_rejected == 2);
-
-    std::cout << "test_embodied_tool_router PASSED\n";
-    return 0;
+    LUMA_EXPECT_EQ(st.queries_stale_epoch_rejected, uint64_t{1});
+    LUMA_EXPECT_EQ(st.queries_deduplicated, uint64_t{1});
+    LUMA_EXPECT_EQ(st.queries_safety_rejected, uint64_t{2});
 }
+
+LUMA_TEST_MAIN()

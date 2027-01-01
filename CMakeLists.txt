@@ -114,6 +114,18 @@ if(LUMA_BUILD_TOOLS)
         luma_compile_options
     )
 
+    add_executable(luma_v4_bridge tools/luma_v4_bridge.cpp)
+    target_link_libraries(luma_v4_bridge PRIVATE
+        luma::app
+        luma::execution
+        luma_compile_options
+    )
+    if(LUMA_ENABLE_RKNPU)
+        target_link_libraries(luma_v4_bridge PRIVATE luma::perception_rknn)
+        target_include_directories(luma_v4_bridge SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
+        target_compile_definitions(luma_v4_bridge PRIVATE LUMA_ENABLE_RKNPU=1)
+    endif()
+
     if(LUMA_ENABLE_ALSA)
         add_executable(luma_tts_probe tools/luma_tts_probe.cpp)
         target_link_libraries(luma_tts_probe PRIVATE luma::execution luma_compile_options)

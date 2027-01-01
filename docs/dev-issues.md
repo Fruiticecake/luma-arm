@@ -30,6 +30,8 @@
 | `ISS-017` | 2026-12-15 | `hal/perception/execution` | 🟢 已根治 | 聆构 R1 六麦 DOA 接入与 `0x33` 底座微动三联坑：① R329 内核 ASCII 日志污染 `/dev/ttyUSB2` 且 `wakeup_keywords` 阈值传数字会卡死硬件；② `AlsaAudioDevice` 原对非 ES8388 USB 声卡也写 ES8388 `snd_ctl`；③ NexArm `0x33` 卸力态不自动上电且 `0x3D/0x33` 异步广播运动前 `0x0B` 帧堵在 RX FIFO 致读回误判 | `udev` `devpath` 固定软链 + `LinggouFrameParser` 滑动同步 + `AlsaAudioDevice` 声卡名隔离 + `ITransport::flushInput()` + `setTorque(true)`，跑通“你好露玛”全链路真机微动与 `luma-audiod` UDS 联调 |
 | `ISS-018` | 2026-12-15 | `algo/execution/app` | 🟢 已根治 | 全栈 DOA 标定与实机大角转向闭环：NexArm `0x33` 爬坡限速（`~10~15°/s`）致大角读回误判 + R1 阵列高强度探测偶发静默 | 圆周均值标定（`doa_calibration.cfg`）+ 进度感知 `0x0B` 轮询 + `R≤250mm` 低力矩护栏，单/四进程真机转向闭环全通 |
 | `ISS-019` | 2026-12-30 | `perception/skills/tools` | 🟢 已根治 | 双瓶桌面整理（橙瓶+蓝瓶）无人值守实机四联坑：① COCO 俯拍漏检蓝瓶且键盘浅蓝键帽 HSV 与蓝瓶高度重叠；② 腕眼左侧桌外木地板宽度超 `35%` 穿透过滤、顶部桌沿橙瓶与木地板连通；③ 旧单应性基座漂移 `~88mm` 且 `R≈376mm` 抬至 `Z=220mm` 触 IK 顶限；④ 两瓶互换/自阻挡与 Wi-Fi 休眠断链 | 抽离共享 `DeskBottleDetector`（YOLO `keyboard/person` 掩码 + 顶沿 `v<0.24` 屏蔽 + 腕眼锁色防串瓶）+ `PickPlaceSkill` 快照读写/标签归位/暂存位解死锁 + 4 点自主重标（`rms=0.00mm`）+ `transit_z=205mm` + `COM8` 带外保活监控，无人值守跑通「快照→摆乱→还原初始→默认模样→互换防撞→还原初始」全闭环 |
+| `ISS-020` | 2026-12-30 | `skills/perception` | 🔴 未解决 | 抓取位姿精度、避碰轨迹规划与放置后二次检查/倾倒恢复机制缺失 | GitHub `#21` |
+| `ISS-021` | 2027-01-01 | `core/app/host` | 🟢 已根治 | V4 跨机真机联调双坑：① 主机 Unix `Date.now()` 与 RK3588 `steadyNowMs()` 时钟域错位致 `spotlight_point` `ttl_ms` 租约永不过期；② 冷开 UVC `snap_camera` 实测 `2.3–5.6s` 超默认 `2s` RPC 超时 | `tcp_json_bridge.cpp` / `embodied_tool_router.cpp` / `verify-board.ts` |
 
 ---
 
@@ -199,3 +201,13 @@
   1. **缺少放置后二次复检与倾倒恢复**：当前 `PickPlaceSkill` 在 `kRetracting` 后即标记槽位完成，未做放置后视觉直立/落点复检；也未利用 NexArm `0x0B` 夹爪闭环角度（实抓 `-7°~-13°` vs 滑脱 `-5°→+12°` vs 空抓 `+12°`）拦截空抓/滑脱；若瓶体在摆放中倾倒（高度约 `25mm < min_lamp_safe_z_mm=75mm`），无法识别倒伏态并触发恢复或安全降级；
   2. **抓取对准与转运避碰算法待升级**：当前依赖 2D HSV 质心 + 固定基坐标系 `offset_x=14mm` 开环偏置 + 单段 `0x08` 直线插补，易受阴影、白标签偏置影响，在密集布局或邻近桌面杂物/机械臂底座时缺少 2.5D 障碍物避碰与夹爪开合方向碰撞预检，且未随水平半径 `R` 动态求解逆解可达姿态。
 - **后续演进跟踪**：已在 GitHub 建单跟踪（[Fruiticecake/luma-arm#21](https://github.com/Fruiticecake/luma-arm/issues/21)），按 `P0` 本体感知验抓 + `kVerifyingPlace` 二次复检 → `P1` 瓶盖/轮廓中心几何抓取 + 2.5D 绕障规划与倾倒分级恢复 → `P2` 逆解可达包络自适应分阶段实施。
+
+### `ISS-021`｜V4 跨机真机联调双坑：时钟域错位致租约永不过期与冷开 UVC RPC 超时（🟢 已根治）
+- **现象与实测根因**：
+  1. **跨机时钟域错位（`spotlight_point` `ttl_ms` 租约失效）**：Windows 主机 `LumaBridgeClient` 发送 `issued_ms = Date.now()`（Unix 纪元 `~1.798e12 ms`），而板端 `EmbodiedToolRouter::handleSpotlightPoint` 原直接以 `req.issued_ms + ttl_ms` 计算到期时间并与 RK3588 单调开机时钟 `steadyNowMs()`（`~6.23e6 ms`）比较，导致真实 TCP 联调下 `ttl_ms=2500` 到期后灯头持续停留在 `(205, 19, 172, light=85%)` 不自动回位；
+  2. **冷开 UVC `snap_camera` 实测耗时超出默认 RPC 超时**：按 `ISS-016` 每次抓拍后释放全局 UVC，叠加 3 帧预热与 `hw_mu_` 串行化后，`snap_camera('global')` 实测耗时 `2.3–5.6 s`，触发原默认 `rpcTimeoutMs=2000` 超时。
+- **根治与真机闭环验收（2027-01-01，Swarm 联调 `#24`/`#26`）**：
+  - 在 [tcp_json_bridge.cpp](../src/core/tcp_json_bridge.cpp) 对入站远端 `query` 强制盖章板端 `steadyNowMs()`，并在 [embodied_tool_router.cpp](../src/app/embodied_tool_router.cpp) 增加防御性边界保护（`issued_ms <= 0 || issued_ms >= 1e12` 回退 `steadyNowMs()`）及 `run_skill("home")` / `express_state("sleep_park")` 清除租约，补齐 [test_tcp_json_bridge.cpp](../tests/core/test_tcp_json_bridge.cpp) 回归用例；
+  - 在 [verify-board.ts](../host/apps/luma-host/src/verify-board.ts) 将 `--rpc-timeout-ms` 默认设为 `12000` 且 `maxRetries: 0`（防止物理动作超时误重发），并将 `luma_v4_bridge --record-frames-dir` 文件名统一为 `frame_%06llu.jpg` 直接对接 `encode_verify_video.sh`；
+  - **RK3588 真机实测 PASS**：ARM64（`RKNPU/ALSA/SHERPA_ONNX/ZENOH=ON`）`30/30` 单测全绿，Host `37/37` 全绿；Phase A `--dry-run`（`supply_mv=12354mV`, `snap_camera=2775ms`, `SafetyGuard` 拦截 `Z=20mm` 与 `yaw=40°`, UDP `:17448` `barge_in_flush=0.002ms`）；Phase B `--execute` 验证 `lamp_set`/`double_nod`/`spotlight_point(210,20,180,ttl_ms=2500)` **到期自动关灯回位**（`light_percent=0`, `X=132, Y=1, Z=172, supply_mv=12355mV`）；验收录像归档至 `artifacts/videos/2027-01-01_204013_v4_live_integration_pass.mp4`（H.264 `1280×720`, `10 fps`, `5.50 s`），黑匣子归档至 `artifacts/v4_dry_run.lumarec.zst` 与 `artifacts/v4_live_exec.lumarec.zst`。
+- **待跟进备注**：① 静音室 `card 6 L6Microphone` 采样 `rms=0.02, peak=1`，待人声实测复核；② `sonora-ffi v0.3.0` 官方 Release 无 ARM64 预编译资产，暂保持 `LUMA_ENABLE_AEC3=OFF`；③ 2.4GHz USB Wi-Fi 长时间空闲仍会偶发休眠（建议舞台演示使用单根网线直连）。

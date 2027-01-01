@@ -137,7 +137,16 @@ export interface ToolQueryRequest {
 }
 
 export interface ToolQueryResponse {
-  code: 'ok' | 'invalid_arg' | 'safety_violation' | 'timeout' | 'not_connected' | 'busy' | 'error';
+  code:
+    | 'ok'
+    | 'invalid_arg'
+    | 'safety_violation'
+    | 'busy'
+    | 'cancelled'
+    | 'timeout'
+    | 'not_found'
+    | 'not_connected'
+    | 'error';
   deduplicated: boolean;
   message: string;
   result_json: string;
@@ -148,6 +157,7 @@ export const ZENOH_KEYS = {
   armState: 'luma/v3/telemetry/arm_state',
   sceneState: 'luma/v3/telemetry/scene',
   deskObjects: 'luma/v3/telemetry/desk_objects',
+  audio: 'luma/v3/telemetry/audio',
   doa: 'luma/v3/telemetry/doa',
   safetyEvent: 'luma/v3/telemetry/safety_event',
   skillEvent: 'luma/v3/telemetry/skill_event',

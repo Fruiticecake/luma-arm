@@ -6,8 +6,11 @@
   },
   "references": [
     { "path": "../../packages/contracts" },
+    { "path": "../../packages/flight-recorder" },
+    { "path": "../../packages/luma-client" },
     { "path": "../../packages/memory-engine" },
     { "path": "../../packages/orch-bridge" },
+    { "path": "../../apps/stage-console" },
     { "path": "../../packages/voice-hub" }
   ],
   "include": ["src/**/*.ts"],
