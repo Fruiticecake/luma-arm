@@ -15,6 +15,8 @@ option(LUMA_ENABLE_RKNPU "Build RK3588 RKNPU C++ vision detector" OFF)
 option(LUMA_ENABLE_ALSA "Build Linux ALSA audio backend and TTS probe" OFF)
 option(LUMA_ENABLE_SHERPA_ONNX "Enable offline sherpa-onnx C API TTS/KWS" OFF)
 option(LUMA_ENABLE_ZENOH "Enable optional Zenoh C++17 cross-machine transport bridge" OFF)
+option(LUMA_ENABLE_AEC3 "Enable optional Sonora WebRTC AEC3 FFI engine" OFF)
+set(LUMA_SONORA_FFI_DIR "" CACHE PATH "Root directory of sonora-ffi install (include/ and lib/)")
 set(LUMA_RKNN_INCLUDE_DIR "" CACHE PATH "Directory containing rknn_api.h")
 set(LUMA_SHERPA_ONNX_DIR "" CACHE PATH "Root directory of sherpa-onnx shared install (include/ and lib/)")
 
@@ -73,6 +75,17 @@ endif()
 if(LUMA_ENABLE_ZENOH)
     find_package(zenohc REQUIRED)
     find_package(zenohcxx REQUIRED)
+endif()
+
+if(LUMA_ENABLE_AEC3)
+    find_path(SONORA_FFI_INCLUDE_DIR wap_audio_processing.h
+        PATHS ${LUMA_SONORA_FFI_DIR}/include /opt/luma/third_party/sonora-ffi/include /usr/local/include
+        REQUIRED
+    )
+    find_library(SONORA_FFI_LIB NAMES sonora_ffi
+        PATHS ${LUMA_SONORA_FFI_DIR}/lib /opt/luma/third_party/sonora-ffi/lib /usr/local/lib
+        REQUIRED
+    )
 endif()
 
 # 严格无环 DAG：core -> safety / hal / algo / perception -> execution / cognition -> skills
