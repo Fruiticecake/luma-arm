@@ -6,6 +6,7 @@ PartOf=luma.target
 
 [Service]
 Type=simple
+LimitMEMLOCK=infinity
 ExecStart=/usr/local/bin/luma-visiond --socket /tmp/luma_bus.sock --global-shm /luma_shm_global --wrist-shm /luma_shm_wrist --fps 15
 Restart=always
 RestartSec=1

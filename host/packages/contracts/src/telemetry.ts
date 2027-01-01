@@ -144,13 +144,18 @@ export interface ToolQueryResponse {
 }
 
 export const ZENOH_KEYS = {
-  telemetryAll: 'luma/v4/telemetry/**',
-  armState: 'luma/v4/telemetry/arm_state',
-  sceneState: 'luma/v4/telemetry/scene_state',
-  deskObjects: 'luma/v4/telemetry/desk_objects',
-  safetyEvent: 'luma/v4/telemetry/safety_event',
-  skillEvent: 'luma/v4/telemetry/skill_event',
-  toolPrefix: 'luma/v4/agent/tool',
-  toolAll: 'luma/v4/agent/tool/**',
-  voiceEvent: 'luma/v4/audio/voice_event',
+  telemetryAll: 'luma/v3/telemetry/**',
+  armState: 'luma/v3/telemetry/arm_state',
+  sceneState: 'luma/v3/telemetry/scene',
+  deskObjects: 'luma/v3/telemetry/desk_objects',
+  doa: 'luma/v3/telemetry/doa',
+  safetyEvent: 'luma/v3/telemetry/safety_event',
+  skillEvent: 'luma/v3/telemetry/skill_event',
+  toolPrefix: 'luma/v3/agent/tool',
+  toolAll: 'luma/v3/agent/tool/**',
+  toolExpressState: 'luma/v3/agent/tool/express_state',
+  toolSnapCamera: 'luma/v3/agent/tool/snap_camera',
+  toolSpotlightPoint: 'luma/v3/agent/tool/spotlight_point',
+  toolRunSkill: 'luma/v3/agent/tool/run_skill',
+  voiceEvent: 'luma/v3/audio/voice_event',
 } as const;

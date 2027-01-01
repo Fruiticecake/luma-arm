@@ -5,6 +5,7 @@ PartOf=luma.target
 
 [Service]
 Type=simple
+LimitMEMLOCK=infinity
 ExecStart=/usr/local/bin/luma-motiond --socket /tmp/luma_bus.sock --watchdog-ms 500 --execute --serial /dev/ttyUSB0 --relay /dev/ttyUSB1
 Restart=always
 RestartSec=0.5
