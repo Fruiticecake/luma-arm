@@ -1,0 +1,15 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "references": [
+    { "path": "../../packages/contracts" },
+    { "path": "../../packages/memory-engine" },
+    { "path": "../../packages/orch-bridge" },
+    { "path": "../../packages/voice-hub" }
+  ],
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/__tests__/**/*.ts", "dist"]
+}
