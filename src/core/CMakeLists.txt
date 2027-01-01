@@ -5,6 +5,7 @@ add_library(luma_core STATIC
     uds_message_bus.cpp
     shm_frame_pool.cpp
     transport_bridge.cpp
+    tcp_json_bridge.cpp
 )
 
 add_library(luma::core ALIAS luma_core)

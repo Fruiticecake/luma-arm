@@ -1,11 +1,11 @@
-#include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 
 #include "luma/core/udp_audio_protocol.hpp"
+#include "test_framework.hpp"
 
-int main() {
+LUMA_TEST(UdpAudioHeaderEncodeDecode) {
     using namespace luma::core;
 
     UdpAudioFrameHeader hdr{};
@@ -17,30 +17,30 @@ int main() {
     hdr.payload_bytes = 640U;
 
     uint8_t wire[kUdpAudioHeaderBytes] = {};
-    assert(encodeUdpAudioHeader(hdr, wire, sizeof(wire)));
+    LUMA_EXPECT_TRUE(encodeUdpAudioHeader(hdr, wire, sizeof(wire)));
 
     // Verify exact little-endian magic "LUAU" (0x4C554155)
-    assert(wire[0] == 0x55U);
-    assert(wire[1] == 0x41U);
-    assert(wire[2] == 0x55U);
-    assert(wire[3] == 0x4CU);
+    LUMA_EXPECT_EQ(wire[0], uint8_t{0x55U});
+    LUMA_EXPECT_EQ(wire[1], uint8_t{0x41U});
+    LUMA_EXPECT_EQ(wire[2], uint8_t{0x55U});
+    LUMA_EXPECT_EQ(wire[3], uint8_t{0x4CU});
 
     UdpAudioFrameHeader decoded{};
-    assert(decodeUdpAudioHeader(wire, sizeof(wire), decoded));
-    assert(decoded.magic == kUdpAudioMagic);
-    assert(decoded.version == kUdpAudioVersion);
-    assert(decoded.flags == (kUdpAudioFlagBargeInFlush | kUdpAudioFlagPttActive));
-    assert(decoded.channels == 1U);
-    assert(decoded.seq == 42U);
-    assert(decoded.sample_rate == 16000U);
-    assert(decoded.timestamp_ms == 123456789012ULL);
-    assert(decoded.payload_bytes == 640U);
+    LUMA_EXPECT_TRUE(decodeUdpAudioHeader(wire, sizeof(wire), decoded));
+    LUMA_EXPECT_EQ(decoded.magic, kUdpAudioMagic);
+    LUMA_EXPECT_EQ(decoded.version, kUdpAudioVersion);
+    LUMA_EXPECT_EQ(decoded.flags,
+                   static_cast<uint8_t>(kUdpAudioFlagBargeInFlush | kUdpAudioFlagPttActive));
+    LUMA_EXPECT_EQ(decoded.channels, uint16_t{1U});
+    LUMA_EXPECT_EQ(decoded.seq, uint32_t{42U});
+    LUMA_EXPECT_EQ(decoded.sample_rate, uint32_t{16000U});
+    LUMA_EXPECT_EQ(decoded.timestamp_ms, uint64_t{123456789012ULL});
+    LUMA_EXPECT_EQ(decoded.payload_bytes, uint16_t{640U});
 
     // Reject truncated and bad-magic frames
-    assert(!decodeUdpAudioHeader(wire, 16U, decoded));
+    LUMA_EXPECT_FALSE(decodeUdpAudioHeader(wire, 16U, decoded));
     wire[0] ^= 0xFFU;
-    assert(!decodeUdpAudioHeader(wire, sizeof(wire), decoded));
-
-    std::cout << "test_udp_audio_protocol PASSED\n";
-    return 0;
+    LUMA_EXPECT_FALSE(decodeUdpAudioHeader(wire, sizeof(wire), decoded));
 }
+
+LUMA_TEST_MAIN()

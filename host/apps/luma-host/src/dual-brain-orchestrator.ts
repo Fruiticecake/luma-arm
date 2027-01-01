@@ -27,12 +27,17 @@ import {
   type IVoiceSessionProvider,
   type VoiceSessionInfo,
 } from '@luma/voice-hub';
+import type { FlightEventKind, FlightRecorder } from '@luma/flight-recorder';
+import type { TelemetrySinkTarget } from '@luma/luma-client';
+import type { StageConsoleServer } from '@luma/stage-console';
 
 export interface EmbodiedActionSink {
   expressState(cmd: EmbodiedCueCommand): Promise<Record<string, unknown>> | Record<string, unknown>;
   snapCamera(camera: 'global' | 'wrist'): Promise<{ base64Jpeg?: string; message: string }>;
   spotlightPoint(args: { x_mm: number; y_mm: number; light_pct: number; ttl_ms: number }): Promise<Record<string, unknown>> | Record<string, unknown>;
   runSkill(skill: 'tidy_desk' | 'reading_assist' | 'home' | 'stop'): Promise<Record<string, unknown>> | Record<string, unknown>;
+  attachMemoryTarget?(target: TelemetrySinkTarget): void;
+  detach?(): void;
 }
 
 export class DryRunEmbodiedSink implements EmbodiedActionSink {
@@ -88,8 +93,12 @@ export interface DualBrainOrchestratorOptions {
   voiceProvider?: IVoiceSessionProvider;
   /** Optional fallback voice provider injection. */
   fallbackVoiceProvider?: IVoiceSessionProvider;
-  /** Optional custom embodied sink (Phase 2 Zenoh bridge drops in here). */
+  /** Optional custom embodied sink (TCP/Zenoh bridge drops in here). */
   embodiedSink?: EmbodiedActionSink;
+  /** Optional flight recorder for capturing DualBrainEvents into `.lumarec.zst`. */
+  flightRecorder?: FlightRecorder;
+  /** Optional live stage console WebSocket server for broadcasting DualBrainEvents. */
+  stageConsole?: StageConsoleServer;
   /** Optional custom ORCH workspace directory (defaults to profile rootDir). */
   orchWorkspaceRoot?: string;
   /** Extra OrchBridge options (e.g. MockWorkerExecutor, defaultWorkers). */
@@ -106,8 +115,11 @@ export class DualBrainOrchestrator extends EventEmitter {
   public readonly audioRouter: AudioRouter;
   public readonly voiceHub: VoiceHubController;
   public readonly embodiedSink: EmbodiedActionSink;
+  public readonly flightRecorder?: FlightRecorder;
+  public readonly stageConsole?: StageConsoleServer;
   public readonly dryRun: boolean;
   private readonly voiceName: string;
+  private sinkAttachedToMemory = false;
   private started = false;
 
   constructor(opts: DualBrainOrchestratorOptions) {
@@ -131,6 +143,13 @@ export class DualBrainOrchestrator extends EventEmitter {
       });
 
     this.embodiedSink = opts.embodiedSink ?? new DryRunEmbodiedSink();
+    this.flightRecorder = opts.flightRecorder;
+    this.stageConsole = opts.stageConsole;
+
+    if (typeof this.embodiedSink.attachMemoryTarget === 'function') {
+      this.embodiedSink.attachMemoryTarget(this.deskMemory);
+      this.sinkAttachedToMemory = true;
+    }
 
     const orchRoot = path.resolve(opts.orchWorkspaceRoot ?? this.profileGuard.rootDir);
     this.orchBridge = new OrchBridge({
@@ -163,6 +182,17 @@ export class DualBrainOrchestrator extends EventEmitter {
   }
 
   private emitDualEvent(evt: DualBrainEvent): void {
+    if (this.flightRecorder) {
+      let kind: FlightEventKind = 'cue';
+      if (evt.type.startsWith('voice.')) kind = 'voice';
+      else if (evt.type.startsWith('orch.')) kind = 'orch';
+      else if (evt.type === 'embodied.tool_invoked') kind = 'tool_rpc';
+      else if (evt.type === 'embodied.cue') kind = 'cue';
+      this.flightRecorder.record(kind, evt as unknown as Record<string, unknown>);
+    }
+    if (this.stageConsole) {
+      this.stageConsole.broadcast(evt);
+    }
     this.emit('event', evt);
   }
 
@@ -357,6 +387,10 @@ export class DualBrainOrchestrator extends EventEmitter {
   public async stop(): Promise<void> {
     if (!this.started) return;
     this.started = false;
+    if (this.sinkAttachedToMemory && typeof this.embodiedSink.detach === 'function') {
+      this.embodiedSink.detach();
+      this.sinkAttachedToMemory = false;
+    }
     await this.voiceHub.disconnect().catch(() => {});
     await this.orchBridge.dispose();
     this.deskMemory.close();

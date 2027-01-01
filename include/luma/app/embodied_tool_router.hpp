@@ -49,6 +49,8 @@ struct SpotlightLeaseState {
 struct EmbodiedToolCallbacks {
     std::function<bool()> is_holding_object;
     std::function<core::Status(const std::string& gesture, uint8_t light_pct)> on_express_state;
+    std::function<core::Status(const std::string& gesture, uint8_t light_pct, bool has_yaw, float yaw_deg)>
+        on_express_state_ex;
     std::function<std::string(const std::string& camera)> on_snap_camera;
     std::function<core::Status(float x_mm, float y_mm, float z_mm, uint8_t light_pct, uint32_t ttl_ms)> on_spotlight_point;
     std::function<void()> on_spotlight_release;
