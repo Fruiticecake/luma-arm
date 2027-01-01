@@ -1,0 +1,457 @@
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  buildFullContainer,
+  type Container,
+  type IAgentAdapter,
+  type OrchestratorEvent,
+  type Task,
+  type TaskStatus,
+} from '@oxgeneral/orch';
+import type { EmbodiedCue } from '@luma/contracts';
+import { ensureOrchWorkspaceConfig, type OrchBootstrapOptions } from './config-bootstrap.js';
+import { ScopeLockManager } from './scope-lock.js';
+import { Win32AdapterWrapper } from './win32-adapter.js';
+
+export interface OrchDispatchInput {
+  title: string;
+  description: string;
+  scope: string | string[];
+  assignee?: string;
+  priority?: number;
+}
+
+export interface OrchDispatchReceipt {
+  accepted: boolean;
+  task_id: string;
+  status: TaskStatus;
+  scope: string[];
+  queuedBehindScope?: boolean;
+  message: string;
+}
+
+export interface OrchReviewActionInput {
+  task_id: string;
+  decision: 'approve' | 'reject';
+  feedback?: string;
+}
+
+export interface OrchReviewActionResult {
+  ok: boolean;
+  task_id: string;
+  status: TaskStatus;
+  message: string;
+}
+
+export interface OrchBridgeTaskEvent {
+  taskId: string;
+  title: string;
+  status: TaskStatus;
+  scope: string[];
+  cue?: EmbodiedCue;
+  spokenSummary?: string;
+  feedback?: string;
+}
+
+export interface OrchBridgeOptions extends OrchBootstrapOptions {
+  workspaceRoot: string;
+  /** Optional custom adapters (e.g. MockWorkerExecutor) registered into AdapterRegistry. */
+  customAdapters?: IAgentAdapter[];
+  /** Seed default idle worker agents when none exist yet. */
+  defaultWorkers?: Array<{
+    name: string;
+    adapter: string;
+    role?: string;
+    skills?: string[];
+  }>;
+  /** Whether to start the in-process orchestrator watch loop immediately. */
+  autoStartWatch?: boolean;
+  /** Automatically wrap built-in CLI adapters with Win32AdapterWrapper on Windows. */
+  wrapWin32Adapters?: boolean;
+}
+
+const RETRYABLE_WIN32_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+/**
+ * Retries transient Windows NTFS EPERM/EBUSY/EACCES rename collisions caused by
+ * concurrent readers, fs.watch, or Windows Defender scanning atomic `.tmp -> rename`.
+ */
+async function retryWin32FsOp<T>(fn: () => Promise<T>, maxAttempts = 6): Promise<T> {
+  let attempt = 0;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (err) {
+      attempt += 1;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (!code || !RETRYABLE_WIN32_FS_CODES.has(code) || attempt >= maxAttempts) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 15 * attempt));
+    }
+  }
+}
+
+export class OrchBridge extends EventEmitter {
+  private readonly workspaceRoot: string;
+  private readonly opts: OrchBridgeOptions;
+  private readonly scopeLocks = new ScopeLockManager();
+  private container: Container | null = null;
+  private unsubBus: (() => void) | null = null;
+  private fsWatcher: fs.FSWatcher | null = null;
+  private watchModeActive = false;
+  private readOnlyFallback = false;
+  private lastKnownStatuses = new Map<string, TaskStatus>();
+  private disposed = false;
+
+  constructor(opts: OrchBridgeOptions) {
+    super();
+    this.workspaceRoot = path.resolve(opts.workspaceRoot);
+    this.opts = opts;
+  }
+
+  public get isWatchOwner(): boolean {
+    return this.watchModeActive;
+  }
+
+  public get isReadOnlyFallback(): boolean {
+    return this.readOnlyFallback;
+  }
+
+  public getContainer(): Container {
+    if (!this.container) {
+      throw new Error('OrchBridge is not initialized; call init() first');
+    }
+    return this.container;
+  }
+
+  public async init(): Promise<void> {
+    if (this.container) return;
+
+    ensureOrchWorkspaceConfig(this.workspaceRoot, {
+      projectName: this.opts.projectName,
+      defaultAdapter: this.opts.defaultAdapter,
+      maxConcurrentAgents: this.opts.maxConcurrentAgents,
+      pollIntervalMs: this.opts.pollIntervalMs,
+    });
+
+    this.container = await buildFullContainer({
+      projectRoot: this.workspaceRoot,
+      json: true,
+      quiet: true,
+      noColor: true,
+      ascii: true,
+    });
+
+    // Enforce safe runtime defaults even if an existing config had overrides.
+    this.container.config.defaults.agent.approval_policy = 'manual';
+    this.container.config.defaults.agent.workspace_mode = 'shared';
+
+    // Guard atomic `.tmp -> rename` writes against transient Windows NTFS lock collisions.
+    if (process.platform === 'win32') {
+      const taskStore = this.container.taskStore;
+      const origTaskSave = taskStore.save.bind(taskStore);
+      taskStore.save = (task) => retryWin32FsOp(() => origTaskSave(task));
+
+      const agentStore = this.container.agentStore;
+      const origAgentSave = agentStore.save.bind(agentStore);
+      agentStore.save = (agent) => retryWin32FsOp(() => origAgentSave(agent));
+
+      const runStore = this.container.runStore;
+      const origRunSave = runStore.save.bind(runStore);
+      runStore.save = (run) => retryWin32FsOp(() => origRunSave(run));
+
+      const stateStore = this.container.stateStore;
+      const origStateWrite = stateStore.write.bind(stateStore);
+      stateStore.write = (state) => retryWin32FsOp(() => origStateWrite(state));
+    }
+
+    // Wrap built-in adapters with Win32 executable resolution & taskkill tree cleanup.
+    if (this.opts.wrapWin32Adapters ?? process.platform === 'win32') {
+      for (const existing of this.container.adapterRegistry.list()) {
+        this.container.adapterRegistry.register(new Win32AdapterWrapper(existing));
+      }
+    }
+
+    // Register caller-supplied adapters (e.g. MockWorkerExecutor).
+    if (this.opts.customAdapters?.length) {
+      for (const adapter of this.opts.customAdapters) {
+        this.container.adapterRegistry.register(adapter);
+      }
+    }
+
+    // Seed configured workers with strict manual approval and shared workspace mode.
+    const existingAgents = await this.container.agentService.list();
+    if (this.opts.defaultWorkers?.length) {
+      for (const worker of this.opts.defaultWorkers) {
+        const found = existingAgents.find((a) => a.name === worker.name);
+        if (!found) {
+          await this.container.agentService.create({
+            name: worker.name,
+            adapter: worker.adapter,
+            role: worker.role,
+            skills: worker.skills,
+            approval_policy: 'manual',
+            workspace_mode: 'shared',
+          });
+        } else {
+          // Ensure existing agents never silently auto-approve.
+          found.config.approval_policy = 'manual';
+          found.config.workspace_mode = 'shared';
+          if (found.status === 'disabled') found.status = 'idle';
+          await this.container.agentStore.save(found);
+        }
+      }
+    }
+
+    // Disable agt_creator if it was somehow persisted before.
+    const creator = await this.container.agentStore.get('agt_creator');
+    if (creator && creator.status !== 'disabled') {
+      await this.container.agentService.disable(creator.id);
+    }
+
+    // Subscribe to zero-polling EventBus updates.
+    this.unsubBus = this.container.eventBus.onAny((evt) => {
+      void this.handleBusEvent(evt);
+    });
+
+    if (this.opts.autoStartWatch !== false) {
+      await this.startWatchOrFallback();
+    }
+  }
+
+  private async startWatchOrFallback(): Promise<void> {
+    if (!this.container) return;
+    try {
+      await this.container.orchestrator.startWatch({ skipAutonomousSeeding: true });
+      this.watchModeActive = true;
+      this.readOnlyFallback = false;
+    } catch (err) {
+      const exitCode = (err as { exitCode?: number })?.exitCode;
+      if (exitCode === 4 || String(err).toLowerCase().includes('lock')) {
+        // Another process (e.g. external `orch tui`) holds orchestry.lock; degrade to fs.watch.
+        this.watchModeActive = false;
+        this.readOnlyFallback = true;
+        this.startFsWatchFallback();
+        return;
+      }
+      throw err;
+    }
+  }
+
+  private startFsWatchFallback(): void {
+    const tasksDir = path.join(this.workspaceRoot, '.orchestry', 'tasks');
+    const indexPath = path.join(tasksDir, '_index.json');
+    fs.mkdirSync(tasksDir, { recursive: true });
+
+    const syncFromIndex = () => {
+      if (this.disposed || !fs.existsSync(indexPath)) return;
+      try {
+        const tasks = JSON.parse(fs.readFileSync(indexPath, 'utf8')) as Task[];
+        for (const task of tasks) {
+          const prev = this.lastKnownStatuses.get(task.id);
+          if (prev !== task.status) {
+            this.lastKnownStatuses.set(task.id, task.status);
+            this.emitTaskStatus(task, task.status);
+          }
+        }
+      } catch {
+        // Ignore transient partial JSON during atomic rename.
+      }
+    };
+
+    syncFromIndex();
+    this.fsWatcher = fs.watch(tasksDir, (_eventType, filename) => {
+      if (!filename || filename === '_index.json' || filename.endsWith('.yml')) {
+        syncFromIndex();
+      }
+    });
+  }
+
+  private async handleBusEvent(event: OrchestratorEvent): Promise<void> {
+    if (event.type !== 'task:status_changed' || !this.container) return;
+    let task: Task;
+    try {
+      task = await this.container.taskService.get(event.taskId);
+    } catch {
+      return;
+    }
+    this.lastKnownStatuses.set(task.id, event.to);
+
+    if (event.to === 'in_progress') {
+      if (task.scope?.length) {
+        this.scopeLocks.tryAcquire(task.id, task.scope);
+      }
+    } else if (event.to === 'review' || event.to === 'done' || event.to === 'failed' || event.to === 'cancelled' || event.to === 'todo') {
+      this.scopeLocks.release(task.id);
+    }
+
+    this.emitTaskStatus(task, event.to);
+  }
+
+  private emitTaskStatus(task: Task, status: TaskStatus): void {
+    const scope = task.scope ?? [];
+    if (status === 'in_progress') {
+      const payload: OrchBridgeTaskEvent = {
+        taskId: task.id,
+        title: task.title,
+        status,
+        scope,
+        cue: 'lamp_breathe',
+      };
+      this.emit('task:in_progress', payload);
+      this.emit('task:status', payload);
+    } else if (status === 'review') {
+      const payload: OrchBridgeTaskEvent = {
+        taskId: task.id,
+        title: task.title,
+        status,
+        scope,
+        cue: 'double_nod',
+        spokenSummary: this.summarizeForVoice(task),
+      };
+      this.emit('task:review_ready', payload);
+      this.emit('task:status', payload);
+    } else if (status === 'done') {
+      const payload: OrchBridgeTaskEvent = {
+        taskId: task.id,
+        title: task.title,
+        status,
+        scope,
+      };
+      this.emit('task:done', payload);
+      this.emit('task:status', payload);
+    } else if (status === 'failed') {
+      const payload: OrchBridgeTaskEvent = {
+        taskId: task.id,
+        title: task.title,
+        status,
+        scope,
+      };
+      this.emit('task:failed', payload);
+      this.emit('task:status', payload);
+    } else if (status === 'todo' && task.feedback) {
+      const payload: OrchBridgeTaskEvent = {
+        taskId: task.id,
+        title: task.title,
+        status,
+        scope,
+        feedback: task.feedback,
+      };
+      this.emit('task:rejected', payload);
+      this.emit('task:status', payload);
+    }
+  }
+
+  public summarizeForVoice(task: Task): string {
+    const summary = task.proof?.agent_summary?.trim().replace(/\s+/g, ' ');
+    const files = task.proof?.files_changed?.length
+      ? `修改了 ${task.proof.files_changed.length} 个文件`
+      : '';
+    const detail = [files, summary].filter(Boolean).join('，');
+    const compactDetail = detail.length > 90 ? detail.slice(0, 90) + '…' : detail;
+    return compactDetail
+      ? `任务「${task.title}」（${task.id}）已完成待审：${compactDetail}。请说确认通过，或说出修改意见。`
+      : `任务「${task.title}」（${task.id}）已进入待审状态，请说确认通过，或说出修改意见。`;
+  }
+
+  public async dispatchTask(input: OrchDispatchInput): Promise<OrchDispatchReceipt> {
+    const container = this.getContainer();
+    const scopes = Array.isArray(input.scope)
+      ? input.scope.map((s) => s.trim()).filter(Boolean)
+      : [input.scope.trim()].filter(Boolean);
+
+    const task = await container.taskService.create({
+      title: input.title,
+      description: input.description,
+      scope: scopes,
+      assignee: input.assignee,
+      priority: input.priority,
+      workspace_mode: 'shared',
+    });
+    this.lastKnownStatuses.set(task.id, task.status);
+
+    const lockCheck = this.scopeLocks.canAcquire(task.id, scopes);
+    const queuedBehindScope = !lockCheck.ok;
+
+    return {
+      accepted: true,
+      task_id: task.id,
+      status: task.status,
+      scope: scopes,
+      queuedBehindScope,
+      message: queuedBehindScope
+        ? `已受理任务 ${task.id}，因作用域锁与 ${lockCheck.conflictTaskId} 重叠，已自动排队等待。`
+        : `已受理任务 ${task.id}，正在后台异步执行。`,
+    };
+  }
+
+  /**
+   * Executes the strict human voice review gate:
+   *  - approve: taskService.updateStatus(id, 'done', workspaceManager)
+   *  - reject:  taskService.reject(id, feedback)
+   */
+  public async reviewAction(input: OrchReviewActionInput): Promise<OrchReviewActionResult> {
+    const container = this.getContainer();
+    const task = await container.taskService.get(input.task_id);
+    if (task.status !== 'review') {
+      return {
+        ok: false,
+        task_id: task.id,
+        status: task.status,
+        message: `任务 ${task.id} 当前状态为 ${task.status}，不在 review 待审状态，无法执行终审。`,
+      };
+    }
+
+    if (input.decision === 'approve') {
+      const updated = await container.taskService.updateStatus(
+        task.id,
+        'done',
+        container.workspaceManager,
+      );
+      return {
+        ok: true,
+        task_id: updated.id,
+        status: updated.status,
+        message: `任务 ${updated.id} 已批准通过，状态已更新为 done。`,
+      };
+    }
+
+    const reason = input.feedback?.trim() || '用户语音驳回，请按意见修改后重新提交审核。';
+    const rejected = await container.taskService.reject(task.id, reason);
+    return {
+      ok: true,
+      task_id: rejected.id,
+      status: rejected.status,
+      message: `任务 ${rejected.id} 已退回修改：${reason}`,
+    };
+  }
+
+  public async listTasks(status?: TaskStatus): Promise<Task[]> {
+    return this.getContainer().taskService.list(status ? { status } : undefined);
+  }
+
+  public async getTask(taskId: string): Promise<Task> {
+    return this.getContainer().taskService.get(taskId);
+  }
+
+  /** Returns the latest event-driven task status without hitting disk. */
+  public getTaskStatus(taskId: string): TaskStatus | undefined {
+    return this.lastKnownStatuses.get(taskId);
+  }
+
+  public async dispose(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.unsubBus?.();
+    this.unsubBus = null;
+    this.fsWatcher?.close();
+    this.fsWatcher = null;
+    if (this.container && this.watchModeActive) {
+      await this.container.orchestrator.stop();
+      this.watchModeActive = false;
+    }
+    this.removeAllListeners();
+  }
+}

@@ -1,0 +1,365 @@
+import { EventEmitter } from 'node:events';
+import path from 'node:path';
+import {
+  LUMA_MOSS_TOOLS,
+  type AudioSourceMode,
+  type DualBrainEvent,
+  type EmbodiedCue,
+  type EmbodiedCueCommand,
+  type RuntimeProfile,
+} from '@luma/contracts';
+import {
+  DeskMemoryStore,
+  MarkdownMemoryEngine,
+  WorkspaceProfileGuard,
+} from '@luma/memory-engine';
+import {
+  OrchBridge,
+  type OrchBridgeOptions,
+  type OrchBridgeTaskEvent,
+} from '@luma/orch-bridge';
+import {
+  AudioRouter,
+  CascadedVoiceProvider,
+  DEFAULT_MOSS_VOICE_NAME,
+  MossLiveVoiceProvider,
+  VoiceHubController,
+  type IVoiceSessionProvider,
+  type VoiceSessionInfo,
+} from '@luma/voice-hub';
+
+export interface EmbodiedActionSink {
+  expressState(cmd: EmbodiedCueCommand): Promise<Record<string, unknown>> | Record<string, unknown>;
+  snapCamera(camera: 'global' | 'wrist'): Promise<{ base64Jpeg?: string; message: string }>;
+  spotlightPoint(args: { x_mm: number; y_mm: number; light_pct: number; ttl_ms: number }): Promise<Record<string, unknown>> | Record<string, unknown>;
+  runSkill(skill: 'tidy_desk' | 'reading_assist' | 'home' | 'stop'): Promise<Record<string, unknown>> | Record<string, unknown>;
+}
+
+export class DryRunEmbodiedSink implements EmbodiedActionSink {
+  public readonly commands: Array<{ tool: string; args: Record<string, unknown> }> = [];
+
+  public expressState(cmd: EmbodiedCueCommand): Record<string, unknown> {
+    this.commands.push({ tool: 'express_state', args: { ...cmd } });
+    return { ok: true, dry_run: true, gesture: cmd.gesture, light_pct: cmd.light_pct };
+  }
+
+  public async snapCamera(camera: 'global' | 'wrist'): Promise<{ message: string }> {
+    this.commands.push({ tool: 'snap_camera', args: { camera } });
+    return { message: `Phase 1 dry-run: 相机 ${camera} 抽帧接口已预留（待 Phase 2 Zenoh 合体接入）。` };
+  }
+
+  public spotlightPoint(args: {
+    x_mm: number;
+    y_mm: number;
+    light_pct: number;
+    ttl_ms: number;
+  }): Record<string, unknown> {
+    this.commands.push({ tool: 'spotlight_point', args: { ...args } });
+    return {
+      accepted: true,
+      dry_run: true,
+      message: `Phase 1 dry-run: 已记录聚光灯指向 (${args.x_mm}, ${args.y_mm}) mm。`,
+    };
+  }
+
+  public runSkill(skill: 'tidy_desk' | 'reading_assist' | 'home' | 'stop'): Record<string, unknown> {
+    this.commands.push({ tool: 'run_skill', args: { skill } });
+    return {
+      accepted: true,
+      dry_run: true,
+      skill,
+      message: `Phase 1 dry-run: 已受理技能 ${skill}（待 Phase 2 板端执行）。`,
+    };
+  }
+}
+
+export interface DualBrainOrchestratorOptions {
+  profile: RuntimeProfile;
+  workspacePath?: string;
+  demoWorkspacePath?: string;
+  redactHomePath?: string;
+  audioMode?: AudioSourceMode;
+  deskDbPath?: string;
+  mossApiKey?: string;
+  mossEndpoints?: readonly string[];
+  voiceName?: string;
+  dryRun?: boolean;
+  /** Optional custom voice provider injection for tests. */
+  voiceProvider?: IVoiceSessionProvider;
+  /** Optional fallback voice provider injection. */
+  fallbackVoiceProvider?: IVoiceSessionProvider;
+  /** Optional custom embodied sink (Phase 2 Zenoh bridge drops in here). */
+  embodiedSink?: EmbodiedActionSink;
+  /** Optional custom ORCH workspace directory (defaults to profile rootDir). */
+  orchWorkspaceRoot?: string;
+  /** Extra OrchBridge options (e.g. MockWorkerExecutor, defaultWorkers). */
+  orchOptions?: Partial<OrchBridgeOptions>;
+  /** Optional AudioRouter override. */
+  audioRouter?: AudioRouter;
+}
+
+export class DualBrainOrchestrator extends EventEmitter {
+  public readonly profileGuard: WorkspaceProfileGuard;
+  public readonly markdownMemory: MarkdownMemoryEngine;
+  public readonly deskMemory: DeskMemoryStore;
+  public readonly orchBridge: OrchBridge;
+  public readonly audioRouter: AudioRouter;
+  public readonly voiceHub: VoiceHubController;
+  public readonly embodiedSink: EmbodiedActionSink;
+  public readonly dryRun: boolean;
+  private readonly voiceName: string;
+  private started = false;
+
+  constructor(opts: DualBrainOrchestratorOptions) {
+    super();
+    this.dryRun = opts.dryRun ?? false;
+    this.voiceName = opts.voiceName ?? DEFAULT_MOSS_VOICE_NAME;
+
+    this.profileGuard = new WorkspaceProfileGuard({
+      profile: opts.profile,
+      workspacePath: opts.workspacePath,
+      demoWorkspacePath: opts.demoWorkspacePath,
+      redactHomePath: opts.redactHomePath,
+    });
+    this.markdownMemory = new MarkdownMemoryEngine(this.profileGuard);
+    this.deskMemory = new DeskMemoryStore({ dbPath: opts.deskDbPath ?? ':memory:' });
+
+    this.audioRouter =
+      opts.audioRouter ??
+      new AudioRouter({
+        initialMode: opts.audioMode ?? (opts.profile === 'stage-demo' ? 'stage-ptt' : 'embodied-farfield'),
+      });
+
+    this.embodiedSink = opts.embodiedSink ?? new DryRunEmbodiedSink();
+
+    const orchRoot = path.resolve(opts.orchWorkspaceRoot ?? this.profileGuard.rootDir);
+    this.orchBridge = new OrchBridge({
+      workspaceRoot: orchRoot,
+      projectName: `luma-${opts.profile}`,
+      ...opts.orchOptions,
+    });
+
+    const primaryProvider =
+      opts.voiceProvider ??
+      (opts.mossApiKey
+        ? new MossLiveVoiceProvider({
+            apiKey: opts.mossApiKey,
+            endpoints: opts.mossEndpoints,
+            voiceName: this.voiceName,
+            audioRouter: this.audioRouter,
+          })
+        : new CascadedVoiceProvider());
+
+    const fallbackProvider = opts.fallbackVoiceProvider ?? new CascadedVoiceProvider();
+
+    this.voiceHub = new VoiceHubController({
+      primary: primaryProvider,
+      fallback: primaryProvider === fallbackProvider ? undefined : fallbackProvider,
+      audioRouter: this.audioRouter,
+    });
+
+    this.registerTools();
+    this.wireEvents();
+  }
+
+  private emitDualEvent(evt: DualBrainEvent): void {
+    this.emit('event', evt);
+  }
+
+  private registerTools(): void {
+    // 1. Desk physical spatiotemporal memory query (sync, read_only: true)
+    this.voiceHub.registerToolHandler('query_desk_memory', (args) => {
+      const query = String(args.query ?? '');
+      const res = this.deskMemory.queryDeskMemory(query, Date.now());
+      return {
+        ok: true,
+        ...res,
+      };
+    });
+
+    // 2. Workspace Markdown note retrieval (sync, read_only: true)
+    this.voiceHub.registerToolHandler('read_workspace_note', (args) => {
+      const query = String(args.query ?? '');
+      const hits = this.markdownMemory.readWorkspaceNote(query, { maxResults: 5 });
+      return {
+        ok: true,
+        query,
+        profile: this.profileGuard.profile,
+        hits,
+      };
+    });
+
+    // 3. Asynchronous ORCH dispatch (async_effect, non-blocking receipt!)
+    this.voiceHub.registerToolHandler('orch_dispatch', async (args) => {
+      const title = String(args.title ?? '').trim() || '未命名后台任务';
+      const description = String(args.description ?? '').trim() || title;
+      const scope = typeof args.scope === 'string' ? args.scope : '';
+      return this.orchBridge.dispatchTask({
+        title,
+        description,
+        scope,
+      });
+    });
+
+    // 4. Voice review gate (sync, read_only: false)
+    this.voiceHub.registerToolHandler('orch_review_action', async (args) => {
+      const task_id = String(args.task_id ?? '');
+      const decision = args.decision === 'reject' ? 'reject' : 'approve';
+      const feedback = typeof args.feedback === 'string' ? args.feedback : undefined;
+      return this.orchBridge.reviewAction({ task_id, decision, feedback });
+    });
+
+    // 5..8. Pluggable Phase 2 embodied tools
+    this.voiceHub.registerToolHandler('express_state', async (args) => {
+      const gesture = String(args.gesture ?? 'look_at_speaker') as EmbodiedCue;
+      const light_pct = typeof args.light_pct === 'number' ? args.light_pct : undefined;
+      this.emitDualEvent({ type: 'embodied.tool_invoked', toolName: 'express_state', args, dryRun: this.dryRun });
+      this.emitDualEvent({ type: 'embodied.cue', gesture, light_pct, reason: 'tool_call' });
+      return this.embodiedSink.expressState({ gesture, light_pct, reason: 'tool_call' });
+    });
+
+    this.voiceHub.registerToolHandler('snap_camera', async (args) => {
+      const camera = args.camera === 'wrist' ? 'wrist' : 'global';
+      this.emitDualEvent({ type: 'embodied.tool_invoked', toolName: 'snap_camera', args, dryRun: this.dryRun });
+      const res = await this.embodiedSink.snapCamera(camera);
+      if (res.base64Jpeg) {
+        this.voiceHub.injectImageJpeg(res.base64Jpeg, `当前${camera === 'wrist' ? '腕眼' : '全局眼'}相机实时画面`);
+      }
+      return { ok: true, camera, has_image: Boolean(res.base64Jpeg), message: res.message };
+    });
+
+    this.voiceHub.registerToolHandler('spotlight_point', async (args) => {
+      const x_mm = Number(args.x_mm ?? 200);
+      const y_mm = Number(args.y_mm ?? 0);
+      const light_pct = Number(args.light_pct ?? 85);
+      const ttl_ms = Number(args.ttl_ms ?? 8000);
+      this.deskMemory.ingestSkillEvent({
+        kind: 'spotlight_point',
+        timestamp_ms: Date.now(),
+        x_mm,
+        y_mm,
+        light_pct,
+        ttl_ms,
+      });
+      this.emitDualEvent({ type: 'embodied.tool_invoked', toolName: 'spotlight_point', args, dryRun: this.dryRun });
+      return this.embodiedSink.spotlightPoint({ x_mm, y_mm, light_pct, ttl_ms });
+    });
+
+    this.voiceHub.registerToolHandler('run_skill', async (args) => {
+      const skill = String(args.skill ?? 'home') as 'tidy_desk' | 'reading_assist' | 'home' | 'stop';
+      this.emitDualEvent({ type: 'embodied.tool_invoked', toolName: 'run_skill', args, dryRun: this.dryRun });
+      return this.embodiedSink.runSkill(skill);
+    });
+  }
+
+  private wireEvents(): void {
+    this.voiceHub.on('ready', (info: VoiceSessionInfo) => {
+      this.emitDualEvent({
+        type: 'voice.session_ready',
+        provider: info.provider,
+        modelId: info.modelId,
+        sessionId: info.sessionId,
+        handshakeMs: info.handshakeMs,
+      });
+    });
+
+    this.voiceHub.on('transcript', (evt) => {
+      this.emitDualEvent({
+        type: 'voice.transcript',
+        role: evt.role,
+        text: this.profileGuard.redactText(evt.text),
+      });
+    });
+
+    this.voiceHub.on('barge_in', (evt) => {
+      this.emitDualEvent({
+        type: 'voice.barge_in',
+        runId: evt.runId,
+        turnId: evt.turnId,
+        playedAudioMs: evt.playedAudioMs,
+      });
+    });
+
+    this.voiceHub.on('audio_mode_changed', (mode: AudioSourceMode) => {
+      this.emitDualEvent({
+        type: 'voice.audio_mode_changed',
+        mode,
+      });
+    });
+
+    this.orchBridge.on('task:status', (evt: OrchBridgeTaskEvent) => {
+      const mappedStatus =
+        evt.status === 'retrying' || evt.status === 'cancelled'
+          ? 'failed'
+          : evt.status === 'todo' && evt.feedback
+            ? 'rejected'
+            : evt.status;
+
+      this.emitDualEvent({
+        type: 'orch.task_status',
+        taskId: evt.taskId,
+        title: evt.title,
+        status: mappedStatus,
+        scope: evt.scope.join(', '),
+        cue: evt.cue,
+        spokenSummary: evt.spokenSummary ? this.profileGuard.redactText(evt.spokenSummary) : undefined,
+      });
+
+      if (evt.cue) {
+        void this.embodiedSink.expressState({
+          gesture: evt.cue,
+          reason: `orch:${evt.taskId}:${evt.status}`,
+        });
+        this.emitDualEvent({
+          type: 'embodied.cue',
+          gesture: evt.cue,
+          reason: `orch:${evt.taskId}:${evt.status}`,
+        });
+      }
+
+      if (evt.status === 'review' && evt.spokenSummary) {
+        this.voiceHub.injectSystemNotification(this.profileGuard.redactText(evt.spokenSummary));
+      }
+    });
+  }
+
+  public async start(): Promise<{ l1Bytes: number; sessionInfo?: VoiceSessionInfo }> {
+    if (this.started) {
+      return { l1Bytes: Buffer.byteLength(this.markdownMemory.extractL1Summary(5120), 'utf8') };
+    }
+    this.started = true;
+
+    await this.orchBridge.init();
+    const l1Summary = this.markdownMemory.extractL1Summary(5120);
+    const l1Bytes = Buffer.byteLength(l1Summary, 'utf8');
+
+    if (this.dryRun) {
+      return { l1Bytes };
+    }
+
+    const sessionInfo = await this.voiceHub.connect({
+      persona: {
+        name: '露玛',
+        aliases: ['Luma', '露玛助手'],
+        prompt: '你是桌面具身智能工作搭档露玛，说话简洁自然、零鸡汤，像清醒的工程搭档。',
+      },
+      instructions: l1Summary,
+      tools: LUMA_MOSS_TOOLS,
+      voiceName: this.voiceName,
+      replyLanguage: 'zh',
+      timeZone: 'Asia/Shanghai',
+      idleTimeoutS: 30,
+    });
+
+    return { l1Bytes, sessionInfo };
+  }
+
+  public async stop(): Promise<void> {
+    if (!this.started) return;
+    this.started = false;
+    await this.voiceHub.disconnect().catch(() => {});
+    await this.orchBridge.dispose();
+    this.deskMemory.close();
+    this.removeAllListeners();
+  }
+}
