@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   buildFullContainer,
+  isBlocked,
   type Container,
   type IAgentAdapter,
   type OrchestratorEvent,
@@ -15,6 +16,13 @@ import {
   LumaAntigravityAdapter,
   type LumaAntigravityAdapterOptions,
 } from './antigravity-adapter.js';
+import {
+  validateAndSortGoalDag,
+  type OrchGoal,
+  type OrchPlanGoalInput,
+  type OrchPlanGoalReceipt,
+  type OrchPlannedTaskEntry,
+} from './goal-planner.js';
 import { ScopeLockManager } from './scope-lock.js';
 import { Win32AdapterWrapper } from './win32-adapter.js';
 import { wrapProcessManagerForWin32 } from './win32-silent-spawn.js';
@@ -217,6 +225,10 @@ export class OrchBridge extends EventEmitter {
       const stateStore = this.container.stateStore;
       const origStateWrite = stateStore.write.bind(stateStore);
       stateStore.write = (state) => retryWin32FsOp(() => origStateWrite(state));
+
+      const goalStore = this.container.goalStore;
+      const origGoalSave = goalStore.save.bind(goalStore);
+      goalStore.save = (goal) => retryWin32FsOp(() => origGoalSave(goal));
     }
 
     // Always wrap container.processManager so every spawned CLI/git subprocess enforces
@@ -358,7 +370,25 @@ export class OrchBridge extends EventEmitter {
       this.scopeLocks.release(task.id);
     }
 
+    if (event.to === 'done' && task.goalId) {
+      await this.tryMarkGoalAchieved(task.goalId);
+    }
+
     this.emitTaskStatus(task, event.to);
+  }
+
+  private async tryMarkGoalAchieved(goalId: string): Promise<void> {
+    if (!this.container) return;
+    try {
+      const goal = await this.container.goalService.get(goalId);
+      if (goal.status !== 'active') return;
+      const goalTasks = await this.container.goalService.listTasksForGoal(goalId);
+      if (goalTasks.length > 0 && goalTasks.every((t) => t.status === 'done')) {
+        await this.container.goalService.updateStatus(goalId, 'achieved');
+      }
+    } catch {
+      // Ignore concurrent or already-transitioned goal updates.
+    }
   }
 
   private emitTaskStatus(task: Task, status: TaskStatus): void {
@@ -532,6 +562,136 @@ export class OrchBridge extends EventEmitter {
       status: rejected.status,
       message: `任务 ${rejected.id} 已退回修改：${reason}`,
     };
+  }
+
+  /**
+   * Decomposes a high-level voice Goal into a validated DAG of `@oxgeneral/orch` Tasks
+   * linked via `goalId` and `depends_on` edges (`orch_plan_goal`).
+   */
+  public async planGoal(input: OrchPlanGoalInput): Promise<OrchPlanGoalReceipt> {
+    const container = this.getContainer();
+    const existingTasks = await container.taskService.list();
+    const existingTaskMap = new Map(existingTasks.map((t) => [t.id, t]));
+    const existingIds = new Set(existingTaskMap.keys());
+
+    const dag = validateAndSortGoalDag(input, existingIds);
+    if (!dag.ok) {
+      return {
+        accepted: false,
+        goal_id: '',
+        tasks: [],
+        ready_task_ids: [],
+        blocked_task_ids: [],
+        error_code: dag.errorCode,
+        cycle_path: dag.cyclePath,
+        missing_dependencies: dag.missingDependencies,
+        message: dag.message ?? '目标依赖图校验未通过。',
+      };
+    }
+
+    const allAgents = await container.agentService.list();
+    const prevalidatedRoutes = new Map<
+      string,
+      ReturnType<typeof selectOnlineWorkerForDispatch>
+    >();
+
+    for (const step of dag.orderedSteps) {
+      const pref = resolveVoiceWorkerPreference({
+        agent: step.agent ?? input.default_agent,
+        preferred_worker: step.preferred_worker,
+        title: step.title,
+        description: step.description,
+      });
+      const route = selectOnlineWorkerForDispatch(allAgents, pref, {
+        priorityOrder: this.opts.workerPriority,
+        allowFailover: !this.opts.strictAgentRouting,
+      });
+      if (!route.ok) {
+        return {
+          accepted: false,
+          goal_id: '',
+          tasks: [],
+          ready_task_ids: [],
+          blocked_task_ids: [],
+          error_code: route.errorCode ?? 'NO_ONLINE_AGENT',
+          message: route.reason ?? '当前没有在线开发代理可执行该目标任务链。',
+        };
+      }
+      prevalidatedRoutes.set(step.id, route);
+    }
+
+    const goal = await container.goalService.create({
+      title: input.goal_title.trim(),
+      description: (input.goal_description ?? input.goal_title).trim(),
+    });
+
+    const stepIdToTaskId = new Map<string, string>();
+    const createdById = new Map<string, Task>(existingTaskMap);
+    const plannedEntries: OrchPlannedTaskEntry[] = [];
+
+    for (const step of dag.orderedSteps) {
+      const scopes = Array.isArray(step.scope)
+        ? step.scope.map((s) => s.trim()).filter(Boolean)
+        : [step.scope.trim()].filter(Boolean);
+      const stepDeps = step.depends_on ?? [];
+      const resolvedTaskDeps = stepDeps.map(
+        (depId) => stepIdToTaskId.get(depId) ?? depId,
+      );
+      const route = prevalidatedRoutes.get(step.id)!;
+
+      const createdTask = await container.taskService.create({
+        title: step.title,
+        description: step.description ?? step.title,
+        scope: scopes,
+        assignee: route.agent?.id,
+        priority: step.priority,
+        depends_on: resolvedTaskDeps,
+        goalId: goal.id,
+        workspace_mode: 'shared',
+      });
+
+      this.lastKnownStatuses.set(createdTask.id, createdTask.status);
+      stepIdToTaskId.set(step.id, createdTask.id);
+      createdById.set(createdTask.id, createdTask);
+
+      const readyImmediately = !isBlocked(createdTask, createdById);
+      plannedEntries.push({
+        step_id: step.id,
+        task_id: createdTask.id,
+        title: createdTask.title,
+        scope: scopes,
+        depends_on_step_ids: stepDeps,
+        depends_on_task_ids: resolvedTaskDeps,
+        routed_worker: route.routedWorker,
+        degraded_from: route.degradedFrom,
+        ready_immediately: readyImmediately,
+      });
+    }
+
+    const readyTaskIds = plannedEntries
+      .filter((e) => e.ready_immediately)
+      .map((e) => e.task_id);
+    const blockedTaskIds = plannedEntries
+      .filter((e) => !e.ready_immediately)
+      .map((e) => e.task_id);
+
+    return {
+      accepted: true,
+      goal_id: goal.id,
+      goal_status: goal.status,
+      tasks: plannedEntries,
+      ready_task_ids: readyTaskIds,
+      blocked_task_ids: blockedTaskIds,
+      message: `已创建目标「${goal.title}」（${goal.id}），共拆解 ${plannedEntries.length} 个任务（立即就绪 ${readyTaskIds.length} 个，等待前置完成 ${blockedTaskIds.length} 个）。`,
+    };
+  }
+
+  public async getGoal(goalId: string): Promise<OrchGoal> {
+    return this.getContainer().goalService.get(goalId);
+  }
+
+  public async listGoals(): Promise<OrchGoal[]> {
+    return this.getContainer().goalService.list();
   }
 
   public async listTasks(status?: TaskStatus): Promise<Task[]> {

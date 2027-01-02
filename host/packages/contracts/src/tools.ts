@@ -17,7 +17,7 @@ export interface MossToolDefinition {
 }
 
 /**
- * Exact 8 controlled tools registered with MOSS-Live (V4.0 manual section 2.1).
+ * Controlled tools registered with MOSS-Live.
  * Invariants:
  *  - async_query MUST have read_only: true
  *  - async_effect MUST have read_only: false
@@ -74,6 +74,49 @@ export const LUMA_MOSS_TOOLS: readonly MossToolDefinition[] = [
         },
       },
       required: ['title', 'description', 'scope'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'orch_plan_goal',
+    description: '将高层开发目标拆解为带 depends_on 前置依赖关系的串并行 DAG 任务链并落库 GoalStore 自动推进',
+    execution_mode: 'async_effect',
+    read_only: false,
+    parameters: {
+      type: 'object',
+      properties: {
+        goal_title: { type: 'string', description: '高层开发目标标题' },
+        goal_description: { type: 'string', description: '目标背景与验收要求' },
+        default_agent: {
+          type: 'string',
+          enum: ['auto', 'antigravity', 'claude', 'antigravity-dev', 'claude-dev'],
+          description: '目标默认执行代理（子步骤未单独指定时继承）',
+        },
+        steps: {
+          type: 'array',
+          description: '有向无环图（DAG）子任务节点列表',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: '本目标内唯一步骤代号，如 impl、test、docs' },
+              title: { type: 'string' },
+              description: { type: 'string' },
+              scope: { type: 'string', description: '文件锁 glob，如 host/packages/**' },
+              depends_on: {
+                type: 'array',
+                items: { type: 'string' },
+                description: '前置依赖的步骤 id 列表（空数组表示立即就绪并行执行）',
+              },
+              agent: {
+                type: 'string',
+                enum: ['auto', 'antigravity', 'claude', 'antigravity-dev', 'claude-dev'],
+              },
+            },
+            required: ['id', 'title', 'scope'],
+          },
+        },
+      },
+      required: ['goal_title', 'steps'],
     },
   },
   {
