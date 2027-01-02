@@ -8,7 +8,10 @@ import type {
   SkydiveAnnotationSurface,
   SkydiveCollaborationMode,
 } from '@luma/contracts';
-import type { FlightRecorder } from '@luma/flight-recorder';
+import {
+  decodeFlightArchiveZst,
+  type FlightRecorder,
+} from '@luma/flight-recorder';
 import { renderStageConsoleHtml } from './render-html.js';
 
 export interface StageConsoleControlCommand {
@@ -66,7 +69,11 @@ export interface StageConsoleServerOptions {
   initialMode?: SkydiveCollaborationMode;
   onControlCommand?: (cmd: StageConsoleControlCommand) => void;
   headsetUpgradeEndpoint?: StageConsoleUpgradeEndpoint;
+  /** Starts server in hard replay quarantine mode (blocks all live outbound control commands). */
+  initialReplayQuarantine?: boolean;
 }
+
+const MAX_REPLAY_UPLOAD_BYTES = 20 * 1024 * 1024;
 
 export class StageConsoleServer extends EventEmitter {
   private readonly host: string;
@@ -79,6 +86,8 @@ export class StageConsoleServer extends EventEmitter {
   private currentMode: SkydiveCollaborationMode;
   private readonly activeAnnotations = new Map<string, SkydiveAnnotationItem>();
   private headsetUpgradeEndpoint?: StageConsoleUpgradeEndpoint;
+  private replayQuarantineActive: boolean;
+  private quarantinedCommandCount = 0;
 
   constructor(opts: StageConsoleServerOptions = {}) {
     super();
@@ -88,6 +97,7 @@ export class StageConsoleServer extends EventEmitter {
     this.currentMode = opts.initialMode ?? 'guidance';
     this.onControlCommand = opts.onControlCommand;
     this.headsetUpgradeEndpoint = opts.headsetUpgradeEndpoint;
+    this.replayQuarantineActive = opts.initialReplayQuarantine ?? false;
 
     this.server = http.createServer((req, res) => {
       const urlPath = (req.url ?? '/').split('?')[0];
@@ -119,6 +129,43 @@ export class StageConsoleServer extends EventEmitter {
             initialMode: this.currentMode,
           }),
         );
+        return;
+      }
+      if (urlPath === '/api/replay/decode-zst' && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        let aborted = false;
+        req.on('data', (chunk: Buffer) => {
+          totalBytes += chunk.byteLength;
+          if (totalBytes > MAX_REPLAY_UPLOAD_BYTES) {
+            aborted = true;
+            res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: 'Archive exceeds 20 MiB upload limit' }));
+            req.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        });
+        req.on('end', () => {
+          if (aborted) return;
+          try {
+            const rawBuf = Buffer.concat(chunks);
+            const trimmedFirst = rawBuf.length > 0 ? rawBuf[0] : 0;
+            const archive =
+              trimmedFirst === 0x7b /* '{' raw JSON lumarec-v1 */
+                ? (JSON.parse(rawBuf.toString('utf8')) as ReturnType<typeof decodeFlightArchiveZst>)
+                : decodeFlightArchiveZst(rawBuf);
+            if (!archive || archive.format !== 'lumarec-v1' || !Array.isArray(archive.events)) {
+              throw new Error('Invalid lumarec-v1 archive payload');
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: true, archive }));
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: message }));
+          }
+        });
         return;
       }
       res.writeHead(404);
@@ -169,6 +216,28 @@ export class StageConsoleServer extends EventEmitter {
         try {
           const text = typeof raw === 'string' ? raw : raw.toString('utf8');
           const parsed = JSON.parse(text) as Record<string, unknown>;
+          if (parsed && parsed.type === 'replay.set_active' && typeof parsed.active === 'boolean') {
+            this.setReplayQuarantine(parsed.active);
+            ws.send(
+              JSON.stringify({
+                type: 'replay.quarantine_state',
+                active: this.replayQuarantineActive,
+              }),
+            );
+            return;
+          }
+          if (this.replayQuarantineActive) {
+            this.quarantinedCommandCount += 1;
+            this.emit('control_quarantined', parsed);
+            ws.send(
+              JSON.stringify({
+                type: 'replay.control_quarantined',
+                reason: 'REPLAY_MODE_CONTROL_QUARANTINED',
+                quarantinedCount: this.quarantinedCommandCount,
+              }),
+            );
+            return;
+          }
           if (
             this.onControlCommand &&
             parsed &&
@@ -192,6 +261,18 @@ export class StageConsoleServer extends EventEmitter {
 
   public get collaborationMode(): SkydiveCollaborationMode {
     return this.currentMode;
+  }
+
+  public get isReplayQuarantined(): boolean {
+    return this.replayQuarantineActive;
+  }
+
+  public get quarantinedControlAttempts(): number {
+    return this.quarantinedCommandCount;
+  }
+
+  public setReplayQuarantine(active: boolean): void {
+    this.replayQuarantineActive = active;
   }
 
   public setCollaborationMode(mode: SkydiveCollaborationMode): void {

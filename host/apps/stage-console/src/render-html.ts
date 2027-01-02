@@ -72,8 +72,17 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
     .latency-strip .badge { margin-left:0; font-size:11px; padding:2px 8px; }
     .slow-turn-entry { color:var(--warn); font-size:11px; margin-bottom:3px; }
     .slow-turn-entry.danger { color:var(--danger); font-weight:600; }
-    footer { display:flex; align-items:center; gap:10px; padding:8px 18px; border-top:1px solid var(--border); background:#0f1520; font-size:12px; color:var(--muted); }
-    footer input[type=range] { flex:1; }
+    footer { display:flex; align-items:center; gap:8px; padding:8px 16px; border-top:1px solid var(--border); background:#0f1520; font-size:12px; color:var(--muted); }
+    .timeline-wrap { flex:1; display:flex; flex-direction:column; gap:3px; min-width:160px; }
+    .timeline-wrap input[type=range] { width:100%; cursor:pointer; }
+    .markers-track { position:relative; height:12px; background:#0b0f17; border:1px solid var(--border); border-radius:4px; overflow:hidden; }
+    .marker-pin { position:absolute; top:1px; bottom:1px; width:4px; min-width:4px; padding:0; border:none; border-radius:2px; transform:translateX(-50%); cursor:pointer; opacity:0.92; }
+    .marker-pin.accent { background:var(--accent); }
+    .marker-pin.warn { background:var(--warn); width:5px; z-index:2; }
+    .marker-pin.danger { background:var(--danger); width:6px; z-index:3; }
+    .speed-group { display:inline-flex; gap:3px; }
+    .speed-btn { padding:3px 7px; font-size:11px; }
+    .speed-btn.active { border-color:var(--accent); color:var(--accent); font-weight:700; }
     button { background:#1c2738; color:var(--text); border:1px solid var(--border); padding:4px 10px; border-radius:6px; cursor:pointer; }
   </style>
 </head>
@@ -140,9 +149,24 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
     </section>
   </main>
   <footer>
-    <button id="playBtn">Play</button>
-    <input id="scrubber" type="range" min="0" max="100" value="0" />
-    <span id="timeLabel">0.0s</span>
+    <input id="replayFileInput" type="file" accept=".lumarec.zst,.json" style="display:none;" />
+    <button id="loadArchiveBtn" type="button">加载归档</button>
+    ${offline ? '' : '<button id="exitReplayBtn" type="button" style="display:none;border-color:#ffb703;color:#ffb703;">退出回放</button>'}
+    <button id="stepBackBtn" type="button" title="单步后退">⏮</button>
+    <button id="playBtn" type="button">▶ Play</button>
+    <button id="stepFwdBtn" type="button" title="单步前进">⏭</button>
+    <div id="replaySpeedGroup" class="speed-group">
+      <button type="button" class="speed-btn" data-replay-speed="0.5">0.5x</button>
+      <button type="button" class="speed-btn active" data-replay-speed="1">1x</button>
+      <button type="button" class="speed-btn" data-replay-speed="2">2x</button>
+      <button type="button" class="speed-btn" data-replay-speed="4">4x</button>
+    </div>
+    <div class="timeline-wrap">
+      <input id="scrubber" type="range" min="0" max="0" value="0" />
+      <div id="replayMarkersTrack" class="markers-track"></div>
+    </div>
+    <button id="nextSafetyMarkerBtn" type="button" title="跳至下一安全海关/急停拦截事件">⚠ 安全锚点 (0)</button>
+    <span id="timeLabel">0.0s / 0.0s</span>
   </footer>
   <script>
     const EMBEDDED_ARCHIVE = ${archiveJson};
@@ -439,24 +463,302 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       }
     }
 
-    if (EMBEDDED_ARCHIVE && Array.isArray(EMBEDDED_ARCHIVE.events)) {
-      const evs = EMBEDDED_ARCHIVE.events;
-      const scrubber = document.getElementById('scrubber');
-      scrubber.max = String(Math.max(0, evs.length - 1));
-      const renderUpTo = (idx) => {
-        state.barge = 0; state.blocks = 0; state.tasks = {}; state.objects = {}; state.annotations = {}; state.latency = null; voiceLog.innerHTML = ''; safetyLog.innerHTML = '';
-        for (let i = 0; i <= idx && i < evs.length; i++) applyEvent(evs[i]);
+    const IS_OFFLINE_BUILD = ${offline ? 'true' : 'false'};
+    const replay = {
+      active: IS_OFFLINE_BUILD || Boolean(EMBEDDED_ARCHIVE),
+      events: [],
+      markers: [],
+      safetyMarkers: [],
+      speed: 1,
+      playing: false,
+      startMs: 0,
+      durationMs: 0,
+      offsetMs: 0,
+      eventIdx: -1,
+    };
+    const modeBadge = document.getElementById('modeBadge');
+    const scrubber = document.getElementById('scrubber');
+    const playBtn = document.getElementById('playBtn');
+    const stepBackBtn = document.getElementById('stepBackBtn');
+    const stepFwdBtn = document.getElementById('stepFwdBtn');
+    const replayMarkersTrack = document.getElementById('replayMarkersTrack');
+    const nextSafetyMarkerBtn = document.getElementById('nextSafetyMarkerBtn');
+    const timeLabel = document.getElementById('timeLabel');
+    const loadArchiveBtn = document.getElementById('loadArchiveBtn');
+    const replayFileInput = document.getElementById('replayFileInput');
+    const exitReplayBtn = document.getElementById('exitReplayBtn');
+    let liveWs = null;
+
+    function sendLiveControl(payload) {
+      // Hard replay outbound quarantine: never emit live physical/ORCH RPCs during replay!
+      if (replay.active || IS_OFFLINE_BUILD) return false;
+      if (liveWs && liveWs.readyState === WebSocket.OPEN) {
+        liveWs.send(JSON.stringify(payload));
+        return true;
+      }
+      return false;
+    }
+
+    function updateReplayModeUi() {
+      if (modeBadge) {
+        if (IS_OFFLINE_BUILD) {
+          modeBadge.textContent = 'OFFLINE REPLAY';
+          modeBadge.className = 'badge warn';
+        } else if (replay.active) {
+          modeBadge.textContent = 'REPLAY QUARANTINED (离线隔离)';
+          modeBadge.className = 'badge warn';
+        } else {
+          modeBadge.textContent = 'LIVE WS';
+          modeBadge.className = 'badge';
+        }
+      }
+      if (exitReplayBtn) {
+        exitReplayBtn.style.display = (!IS_OFFLINE_BUILD && replay.active) ? 'inline-block' : 'none';
+      }
+      if (playBtn) {
+        playBtn.textContent = replay.playing ? '⏸ Pause' : '▶ Play';
+      }
+    }
+
+    function extractArchiveMarkers(evs, startMs, durationMs) {
+      const out = [];
+      for (let i = 0; i < evs.length; i++) {
+        const evt = evs[i];
+        const p = evt.payload || {};
+        const dualType = typeof p.type === 'string' ? p.type : '';
+        const toolName = String(evt.key || p.toolName || p.tool || '');
+        const args = (p.args && typeof p.args === 'object') ? p.args : {};
+        const code = typeof p.code === 'string' ? p.code : '';
+        const offsetMs = Math.max(0, evt.ts_ms - startMs);
+        const ratio = durationMs > 0 ? Math.min(1, Math.max(0, offsetMs / durationMs)) : (evs.length > 1 ? i / (evs.length - 1) : 0);
+
+        if ((toolName === 'run_skill' && (args.skill === 'stop' || p.skill === 'stop')) || code === 'estop' || p.event === 'kws_stop' || p.skill === 'stop') {
+          out.push({ id: 'm_' + evt.seq, eventIndex: i, offsetMs, ratio, category: 'emergency_stop', severity: 'danger', label: 'E-STOP 急停' });
+        } else if (dualType === 'skydive.human_override' || toolName === 'human_override') {
+          out.push({ id: 'm_' + evt.seq, eventIndex: i, offsetMs, ratio, category: 'human_override', severity: 'danger', label: 'HUMAN OVERRIDE' });
+        } else if ((evt.kind === 'safety' && dualType !== 'skydive.human_override_resumed') || dualType === 'skydive.tool_blocked' || (evt.kind === 'tool_rpc' && ((code && code !== 'ok') || p.ok === false))) {
+          out.push({ id: 'm_' + evt.seq, eventIndex: i, offsetMs, ratio, category: 'safety_block', severity: 'warn', label: 'SAFETY INTERCEPT: ' + (toolName || code || 'block') });
+        } else if (evt.kind === 'tool_rpc' || dualType === 'embodied.tool_invoked') {
+          out.push({ id: 'm_' + evt.seq, eventIndex: i, offsetMs, ratio, category: 'tool_rpc', severity: 'accent', label: 'TOOL: ' + (toolName || 'rpc') });
+        }
+      }
+      return out;
+    }
+
+    function resetVisualState() {
+      state.barge = 0;
+      state.blocks = 0;
+      state.tasks = {};
+      state.objects = {};
+      state.annotations = {};
+      state.latency = null;
+      state.visualPushes = 0;
+      state.overrideActive = false;
+      voiceLog.innerHTML = '';
+      safetyLog.innerHTML = '';
+      orchList.innerHTML = '';
+      document.getElementById('bargeBadge').textContent = 'barge-in: 0';
+      document.getElementById('safetyBadge').textContent = 'blocks: 0';
+      document.getElementById('orchCount').textContent = '0 tasks';
+      const vb = document.getElementById('visualPushBadge');
+      if (vb) vb.textContent = 'VLM: 0';
+    }
+
+    function renderReplayAtIndex(targetIdx, customOffsetMs) {
+      const evs = replay.events;
+      const clamped = Math.max(-1, Math.min(evs.length - 1, targetIdx));
+      resetVisualState();
+      for (let i = 0; i <= clamped; i++) {
+        applyEvent(evs[i]);
+      }
+      replay.eventIdx = clamped;
+      if (typeof customOffsetMs === 'number') {
+        replay.offsetMs = Math.max(0, Math.min(replay.durationMs, customOffsetMs));
+      } else {
+        replay.offsetMs = clamped >= 0 ? Math.max(0, evs[clamped].ts_ms - replay.startMs) : 0;
+      }
+      if (scrubber) scrubber.value = String(Math.round(replay.offsetMs));
+      if (timeLabel) {
+        timeLabel.textContent = (replay.offsetMs / 1000).toFixed(1) + 's / ' + (replay.durationMs / 1000).toFixed(1) + 's (' + (clamped + 1) + '/' + evs.length + ')';
+      }
+      renderSkydiveBadge();
+      renderLatencyBadges();
+      drawDesk();
+    }
+
+    function seekReplayOffset(offsetMs) {
+      const evs = replay.events;
+      const clampedOffset = Math.max(0, Math.min(replay.durationMs, offsetMs));
+      const targetTs = replay.startMs + clampedOffset;
+      let lo = 0, hi = evs.length - 1, ans = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (evs[mid].ts_ms <= targetTs) { ans = mid; lo = mid + 1; }
+        else { hi = mid - 1; }
+      }
+      renderReplayAtIndex(ans, clampedOffset);
+    }
+
+    function loadArchiveIntoReplay(archive) {
+      if (!archive || !Array.isArray(archive.events)) return;
+      replay.playing = false;
+      replay.active = true;
+      if (liveWs && liveWs.readyState === WebSocket.OPEN) {
+        liveWs.send(JSON.stringify({ type: 'replay.set_active', active: true }));
+      }
+      const evs = archive.events.slice().sort((a, b) => (a.ts_ms - b.ts_ms) || (a.seq - b.seq));
+      replay.events = evs;
+      replay.startMs = evs.length ? evs[0].ts_ms : (archive.start_ms || 0);
+      const endMs = evs.length ? evs[evs.length - 1].ts_ms : (archive.end_ms || replay.startMs);
+      replay.durationMs = Math.max(0, endMs - replay.startMs);
+      replay.markers = extractArchiveMarkers(evs, replay.startMs, replay.durationMs);
+      replay.safetyMarkers = replay.markers.filter((m) => m.category !== 'tool_rpc');
+
+      if (scrubber) {
+        scrubber.min = '0';
+        scrubber.max = String(Math.max(1, Math.round(replay.durationMs)));
+      }
+      if (nextSafetyMarkerBtn) {
+        nextSafetyMarkerBtn.textContent = '⚠ 安全锚点 (' + replay.safetyMarkers.length + ')';
+      }
+      if (replayMarkersTrack) {
+        replayMarkersTrack.innerHTML = replay.markers.map((m) =>
+          '<button type="button" class="marker-pin ' + m.severity + '" data-marker-idx="' + m.eventIndex + '" style="left:' + (m.ratio * 100).toFixed(2) + '%" title="' + escapeHtml(m.label + ' @ ' + (m.offsetMs / 1000).toFixed(2) + 's') + '"></button>'
+        ).join('');
+        replayMarkersTrack.querySelectorAll('.marker-pin').forEach((pin) => {
+          pin.addEventListener('click', () => {
+            replay.playing = false;
+            updateReplayModeUi();
+            renderReplayAtIndex(Number(pin.getAttribute('data-marker-idx')));
+          });
+        });
+      }
+      updateReplayModeUi();
+      renderReplayAtIndex(evs.length - 1, replay.durationMs);
+    }
+
+    if (scrubber) {
+      scrubber.addEventListener('input', () => {
+        if (!replay.active) return;
+        replay.playing = false;
+        updateReplayModeUi();
+        seekReplayOffset(Number(scrubber.value));
+      });
+    }
+    if (playBtn) {
+      playBtn.addEventListener('click', () => {
+        if (!replay.active || replay.events.length === 0) return;
+        if (!replay.playing && replay.offsetMs >= replay.durationMs && replay.eventIdx >= replay.events.length - 1) {
+          renderReplayAtIndex(-1, 0);
+        }
+        replay.playing = !replay.playing;
+        updateReplayModeUi();
+      });
+    }
+    if (stepBackBtn) {
+      stepBackBtn.addEventListener('click', () => {
+        if (!replay.active) return;
+        replay.playing = false;
+        updateReplayModeUi();
+        renderReplayAtIndex(Math.max(-1, replay.eventIdx - 1));
+      });
+    }
+    if (stepFwdBtn) {
+      stepFwdBtn.addEventListener('click', () => {
+        if (!replay.active || replay.events.length === 0) return;
+        replay.playing = false;
+        updateReplayModeUi();
+        renderReplayAtIndex(Math.min(replay.events.length - 1, replay.eventIdx + 1));
+      });
+    }
+    document.querySelectorAll('[data-replay-speed]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sp = Number(btn.getAttribute('data-replay-speed'));
+        if ([0.5, 1, 2, 4].indexOf(sp) === -1) return;
+        replay.speed = sp;
+        document.querySelectorAll('[data-replay-speed]').forEach((b) => b.classList.toggle('active', b === btn));
+      });
+    });
+    if (nextSafetyMarkerBtn) {
+      nextSafetyMarkerBtn.addEventListener('click', () => {
+        if (!replay.active || replay.safetyMarkers.length === 0) return;
+        replay.playing = false;
+        updateReplayModeUi();
+        const next = replay.safetyMarkers.find((m) => m.eventIndex > replay.eventIdx) || replay.safetyMarkers[0];
+        renderReplayAtIndex(next.eventIndex);
+      });
+    }
+    if (loadArchiveBtn && replayFileInput) {
+      loadArchiveBtn.addEventListener('click', () => replayFileInput.click());
+      replayFileInput.addEventListener('change', async () => {
+        const file = replayFileInput.files && replayFileInput.files[0];
+        if (!file) return;
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        if (bytes.length > 0 && bytes[0] === 0x7b) {
+          const parsed = JSON.parse(new TextDecoder().decode(bytes));
+          loadArchiveIntoReplay(parsed);
+          return;
+        }
+        if (!IS_OFFLINE_BUILD) {
+          const resp = await fetch('/api/replay/decode-zst', { method: 'POST', body: bytes });
+          const json = await resp.json();
+          if (json && json.ok && json.archive) {
+            loadArchiveIntoReplay(json.archive);
+          }
+        }
+      });
+    }
+    if (exitReplayBtn) {
+      exitReplayBtn.addEventListener('click', () => {
+        if (IS_OFFLINE_BUILD) return;
+        replay.playing = false;
+        replay.active = false;
+        if (liveWs && liveWs.readyState === WebSocket.OPEN) {
+          liveWs.send(JSON.stringify({ type: 'replay.set_active', active: false }));
+        }
+        resetVisualState();
+        updateReplayModeUi();
+        renderSkydiveBadge();
         renderLatencyBadges();
         drawDesk();
-      };
-      scrubber.addEventListener('input', () => renderUpTo(Number(scrubber.value)));
-      if (evs.length > 0) renderUpTo(evs.length - 1);
-    } else if (${offline ? 'false' : 'true'}) {
+      });
+    }
+
+    let lastTickMs = performance.now();
+    setInterval(() => {
+      const now = performance.now();
+      const dt = Math.max(0, now - lastTickMs);
+      lastTickMs = now;
+      if (!replay.active || !replay.playing) return;
+      if (replay.durationMs <= 0) {
+        renderReplayAtIndex(replay.events.length - 1, 0);
+        replay.playing = false;
+        updateReplayModeUi();
+        return;
+      }
+      const nextOff = Math.min(replay.durationMs, replay.offsetMs + dt * replay.speed);
+      seekReplayOffset(nextOff);
+      if (nextOff >= replay.durationMs) {
+        replay.playing = false;
+        updateReplayModeUi();
+      }
+    }, 33);
+
+    if (EMBEDDED_ARCHIVE && Array.isArray(EMBEDDED_ARCHIVE.events)) {
+      loadArchiveIntoReplay(EMBEDDED_ARCHIVE);
+    }
+    if (!IS_OFFLINE_BUILD) {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(proto + '//' + location.host + '/ws');
-      ws.onmessage = (m) => { try { applyEvent(JSON.parse(m.data)); } catch {} };
+      liveWs = ws;
+      ws.onmessage = (m) => {
+        if (replay.active) return;
+        try { applyEvent(JSON.parse(m.data)); } catch {}
+      };
 
       setInterval(() => {
+        if (replay.active) return;
         const now = Date.now();
         let expired = false;
         Object.keys(state.annotations).forEach((id) => {
@@ -471,20 +773,18 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       const clearAnnBtn = document.getElementById('clearAnnotationsBtn');
       if (clearAnnBtn) {
         clearAnnBtn.addEventListener('click', () => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'skydive.clear_annotations', reason: 'stage_console_button' }));
-          }
+          sendLiveControl({ type: 'skydive.clear_annotations', reason: 'stage_console_button' });
         });
       }
       const omniboxForm = document.getElementById('omniboxForm');
       const omniboxInput = document.getElementById('omniboxInput');
       const sendOmniboxValue = (rawVal) => {
         const trimmed = String(rawVal || '').trim();
-        if (!trimmed || ws.readyState !== WebSocket.OPEN) return;
+        if (!trimmed) return;
         if (trimmed.startsWith('/')) {
-          ws.send(JSON.stringify({ type: 'omnibox.slash_command', raw: trimmed }));
+          sendLiveControl({ type: 'omnibox.slash_command', raw: trimmed });
         } else {
-          ws.send(JSON.stringify({ type: 'omnibox.text_input', text: trimmed }));
+          sendLiveControl({ type: 'omnibox.text_input', text: trimmed });
         }
       };
       if (omniboxForm && omniboxInput) {
@@ -504,27 +804,22 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       if (toggleSkydiveBtn) {
         toggleSkydiveBtn.addEventListener('click', () => {
           const nextMode = state.skydiveMode === 'guidance' ? 'execution' : 'guidance';
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'skydive.set_mode', mode: nextMode, reason: 'stage_console_button' }));
-          }
+          sendLiveControl({ type: 'skydive.set_mode', mode: nextMode, reason: 'stage_console_button' });
         });
       }
       if (humanOverrideBtn) {
         humanOverrideBtn.addEventListener('click', () => {
-          if (ws.readyState !== WebSocket.OPEN) return;
           if (state.overrideActive) {
-            ws.send(JSON.stringify({ type: 'skydive.resume_override', source: 'ui_button' }));
+            sendLiveControl({ type: 'skydive.resume_override', source: 'ui_button' });
           } else {
-            ws.send(JSON.stringify({ type: 'human_override', source: 'ui_button' }));
+            sendLiveControl({ type: 'human_override', source: 'ui_button' });
           }
         });
       }
       window.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
           e.preventDefault();
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'human_override', source: 'esc_hotkey' }));
-          }
+          sendLiveControl({ type: 'human_override', source: 'esc_hotkey' });
         }
       });
       const toggleBtn = document.getElementById('toggleModeBtn');
@@ -533,19 +828,17 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       let curMode = 'embodied-farfield';
       if (toggleBtn) {
         toggleBtn.addEventListener('click', () => {
+          if (replay.active) return;
           const nextIdx = (audioModes.indexOf(curMode) + 1) % audioModes.length;
           curMode = audioModes[nextIdx];
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ action: 'set_audio_mode', mode: curMode }));
-            ws.send(JSON.stringify({ type: 'voice.set_audio_mode', mode: curMode }));
-          }
+          sendLiveControl({ action: 'set_audio_mode', mode: curMode });
+          sendLiveControl({ type: 'voice.set_audio_mode', mode: curMode });
         });
       }
       const sendPtt = (pressed) => {
+        if (replay.active) return;
         if (pttBtn) pttBtn.style.borderColor = pressed ? '#3ddc97' : '#243146';
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ action: 'set_ptt', pressed }));
-        }
+        sendLiveControl({ action: 'set_ptt', pressed });
       };
       if (pttBtn) {
         pttBtn.addEventListener('mousedown', () => sendPtt(true));
@@ -555,8 +848,9 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       window.addEventListener('keydown', (e) => { if (e.code === 'Space' && !e.repeat) sendPtt(true); });
       window.addEventListener('keyup', (e) => { if (e.code === 'Space') sendPtt(false); });
     }
+    updateReplayModeUi();
     renderSkydiveBadge();
-    drawDesk();
+    if (!replay.active) drawDesk();
   </script>
 </body>
 </html>`;
