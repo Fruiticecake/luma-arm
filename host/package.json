@@ -19,6 +19,7 @@
     "start:demo": "tsx apps/luma-host/src/cli.ts --profile stage-demo",
     "smoke:moss": "tsx apps/luma-host/src/smoke-moss.ts",
     "verify:board": "tsx apps/luma-host/src/verify-board.ts",
+    "rehearse:stage": "tsx apps/luma-host/src/luma-rehearsal.ts",
     "verify:live-voice": "tsx apps/luma-host/src/verify-live-voice.ts"
   },
   "devDependencies": {
