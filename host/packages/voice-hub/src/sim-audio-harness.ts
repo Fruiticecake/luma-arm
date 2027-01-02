@@ -36,7 +36,7 @@ export class SimAudioHarness {
   public readonly sink: SilentNullAudioSink;
   public readonly router: AudioRouter;
   private uplinkTarget?: Pick<IVoiceSessionProvider, 'sendUplinkPcm20ms'>;
-  private readonly pumpUplink: boolean;
+  private pumpUplink: boolean;
 
   private tickCount = 0;
   private realtimeTimer: NodeJS.Timeout | null = null;
@@ -72,6 +72,7 @@ export class SimAudioHarness {
     target: Pick<IVoiceSessionProvider, 'sendUplinkPcm20ms'>,
   ): void {
     this.uplinkTarget = target;
+    this.pumpUplink = true;
   }
 
   public get elapsedMs(): number {
