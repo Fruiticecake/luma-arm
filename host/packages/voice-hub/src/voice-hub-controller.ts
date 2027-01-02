@@ -10,6 +10,16 @@ import type {
 
 export type ToolHandlerFn = (args: Record<string, unknown>, call: VoiceToolCallEvent) => Promise<unknown> | unknown;
 
+export interface ToolGuardVerdict {
+  allowed: boolean;
+  rejection?: unknown;
+  reason?: string;
+}
+
+export type ToolCallGuardFn = (
+  call: VoiceToolCallEvent,
+) => Promise<ToolGuardVerdict> | ToolGuardVerdict;
+
 export interface VoiceHubControllerOptions {
   primary: IVoiceSessionProvider;
   fallback?: IVoiceSessionProvider;
@@ -29,6 +39,7 @@ export class VoiceHubController extends EventEmitter {
   private readonly fallback?: IVoiceSessionProvider;
   private readonly maxPrimaryFailures: number;
   private readonly toolHandlers = new Map<string, ToolHandlerFn>();
+  private toolGuard?: ToolCallGuardFn;
 
   private active: IVoiceSessionProvider;
   private primaryFailures = 0;
@@ -58,6 +69,10 @@ export class VoiceHubController extends EventEmitter {
 
   public registerToolHandler(name: string, handler: ToolHandlerFn): void {
     this.toolHandlers.set(name, handler);
+  }
+
+  public setToolGuard(guard?: ToolCallGuardFn): void {
+    this.toolGuard = guard;
   }
 
   private attachListeners(provider: IVoiceSessionProvider): void {
@@ -94,6 +109,19 @@ export class VoiceHubController extends EventEmitter {
   }
 
   private async dispatchToolCall(call: VoiceToolCallEvent): Promise<void> {
+    if (this.toolGuard) {
+      const verdict = await this.toolGuard(call);
+      if (!verdict.allowed) {
+        const rejection = verdict.rejection ?? {
+          ok: false,
+          error: verdict.reason ?? `Tool "${call.name}" blocked by policy guard`,
+        };
+        this.active.submitToolResult(call.callId, rejection);
+        this.emit('tool_blocked', { call, rejection, reason: verdict.reason });
+        return;
+      }
+    }
+
     const handler = this.toolHandlers.get(call.name);
     if (!handler) {
       this.active.submitToolResult(call.callId, {

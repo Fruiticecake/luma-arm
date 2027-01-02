@@ -6,7 +6,10 @@ import {
   type DualBrainEvent,
   type EmbodiedCue,
   type EmbodiedCueCommand,
+  type MossToolDefinition,
   type RuntimeProfile,
+  type SkydiveCollaborationMode,
+  type SkydiveModeChangeSource,
 } from '@luma/contracts';
 import {
   DeskMemoryStore,
@@ -23,13 +26,14 @@ import {
   CascadedVoiceProvider,
   DEFAULT_MOSS_VOICE_NAME,
   MossLiveVoiceProvider,
+  SkydiveModeController,
   VoiceHubController,
   type IVoiceSessionProvider,
   type VoiceSessionInfo,
 } from '@luma/voice-hub';
 import type { FlightEventKind, FlightRecorder } from '@luma/flight-recorder';
 import type { TelemetrySinkTarget } from '@luma/luma-client';
-import type { StageConsoleServer } from '@luma/stage-console';
+import type { StageConsoleClientCommand, StageConsoleServer } from '@luma/stage-console';
 
 export interface EmbodiedActionSink {
   expressState(cmd: EmbodiedCueCommand): Promise<Record<string, unknown>> | Record<string, unknown>;
@@ -105,6 +109,10 @@ export interface DualBrainOrchestratorOptions {
   orchOptions?: Partial<OrchBridgeOptions>;
   /** Optional AudioRouter override. */
   audioRouter?: AudioRouter;
+  /** Initial Skydive collaboration mode ('guidance' pointer-only vs 'execution' active takeover). */
+  collaborationMode?: SkydiveCollaborationMode;
+  /** Optional externally managed SkydiveModeController instance. */
+  skydiveModeController?: SkydiveModeController;
 }
 
 export class DualBrainOrchestrator extends EventEmitter {
@@ -113,15 +121,18 @@ export class DualBrainOrchestrator extends EventEmitter {
   public readonly deskMemory: DeskMemoryStore;
   public readonly orchBridge: OrchBridge;
   public readonly audioRouter: AudioRouter;
+  public readonly skydiveMode: SkydiveModeController;
   public readonly voiceHub: VoiceHubController;
   public readonly embodiedSink: EmbodiedActionSink;
   public readonly flightRecorder?: FlightRecorder;
   public readonly stageConsole?: StageConsoleServer;
   public readonly dryRun: boolean;
   private readonly voiceName: string;
+  private readonly toolDefMap = new Map<string, MossToolDefinition>();
   private sinkAttachedToMemory = false;
   private started = false;
   private latestPendingReviewTaskId = '';
+  private stageConsoleCommandListener?: (cmd: StageConsoleClientCommand) => void;
 
   constructor(opts: DualBrainOrchestratorOptions) {
     super();
@@ -146,6 +157,16 @@ export class DualBrainOrchestrator extends EventEmitter {
     this.embodiedSink = opts.embodiedSink ?? new DryRunEmbodiedSink();
     this.flightRecorder = opts.flightRecorder;
     this.stageConsole = opts.stageConsole;
+    this.skydiveMode =
+      opts.skydiveModeController ??
+      new SkydiveModeController({
+        initialMode: opts.collaborationMode ?? 'execution',
+      });
+    this.stageConsole?.setCollaborationMode(this.skydiveMode.mode);
+
+    for (const def of LUMA_MOSS_TOOLS) {
+      this.toolDefMap.set(def.name, def);
+    }
 
     if (typeof this.embodiedSink.attachMemoryTarget === 'function') {
       this.embodiedSink.attachMemoryTarget(this.deskMemory);
@@ -187,6 +208,7 @@ export class DualBrainOrchestrator extends EventEmitter {
       let kind: FlightEventKind = 'cue';
       if (evt.type.startsWith('voice.')) kind = 'voice';
       else if (evt.type.startsWith('orch.')) kind = 'orch';
+      else if (evt.type === 'skydive.tool_blocked') kind = 'safety';
       else if (evt.type === 'embodied.tool_invoked') kind = 'tool_rpc';
       else if (evt.type === 'embodied.cue') kind = 'cue';
       this.flightRecorder.record(kind, evt as unknown as Record<string, unknown>);
@@ -336,9 +358,84 @@ export class DualBrainOrchestrator extends EventEmitter {
       this.emitDualEvent({ type: 'embodied.tool_invoked', toolName: 'run_skill', args, dryRun: this.dryRun });
       return this.embodiedSink.runSkill(skill);
     });
+
+    this.voiceHub.registerToolHandler('set_collaboration_mode', (args) => {
+      const requested = args.mode === 'guidance' ? 'guidance' : 'execution';
+      const reason = typeof args.reason === 'string' ? args.reason : 'voice_tool_call';
+      const change = this.setCollaborationMode(requested, 'tool', reason);
+      return {
+        ok: true,
+        mode: change.mode,
+        previous_mode: change.previousMode,
+        changed: change.changed,
+        message:
+          change.mode === 'guidance'
+            ? '已切换至 Skydive 指点引导模式 (guidance)：仅打聚光灯/画面标注/只读查询，不越权抓物或改文件。'
+            : '已切换至 Skydive 主动执行模式 (execution)：已授权机械臂技能执行与后台 ORCH 开发派单。',
+      };
+    });
+
+    this.voiceHub.setToolGuard((call) => {
+      const decision = this.skydiveMode.evaluateToolCall(
+        call.name,
+        call.args,
+        this.toolDefMap.get(call.name),
+      );
+      if (!decision.allowed) {
+        this.emitDualEvent({
+          type: 'skydive.tool_blocked',
+          mode: decision.mode,
+          toolName: call.name,
+          args: call.args,
+          reason: decision.reason ?? 'Blocked in guidance mode',
+          timestampMs: Date.now(),
+        });
+        return {
+          allowed: false,
+          rejection: decision.rejectionPayload,
+          reason: decision.reason,
+        };
+      }
+      return { allowed: true };
+    });
+  }
+
+  public setCollaborationMode(
+    mode: SkydiveCollaborationMode,
+    source: SkydiveModeChangeSource = 'ui',
+    reason?: string,
+  ) {
+    return this.skydiveMode.setMode(mode, { source, reason });
   }
 
   private wireEvents(): void {
+    this.skydiveMode.on('mode_changed', (rec) => {
+      this.emitDualEvent({
+        type: 'skydive.mode_changed',
+        mode: rec.mode,
+        previousMode: rec.previousMode,
+        source: rec.source,
+        reason: rec.reason,
+        timestampMs: rec.timestampMs,
+      });
+    });
+
+    if (this.stageConsole) {
+      this.stageConsoleCommandListener = (cmd: StageConsoleClientCommand) => {
+        if (
+          cmd.type === 'skydive.set_mode' &&
+          (cmd.mode === 'guidance' || cmd.mode === 'execution')
+        ) {
+          this.setCollaborationMode(
+            cmd.mode,
+            'ui',
+            typeof cmd.reason === 'string' ? cmd.reason : 'stage_console_ws',
+          );
+        }
+      };
+      this.stageConsole.on('client_command', this.stageConsoleCommandListener);
+    }
+
     this.voiceHub.on('ready', (info: VoiceSessionInfo) => {
       this.emitDualEvent({
         type: 'voice.session_ready',
@@ -350,6 +447,9 @@ export class DualBrainOrchestrator extends EventEmitter {
     });
 
     this.voiceHub.on('transcript', (evt) => {
+      if (evt.role === 'user') {
+        this.skydiveMode.tryApplyVoiceSwitch(evt.text);
+      }
       this.emitDualEvent({
         type: 'voice.transcript',
         role: evt.role,
@@ -459,6 +559,10 @@ export class DualBrainOrchestrator extends EventEmitter {
   public async stop(): Promise<void> {
     if (!this.started) return;
     this.started = false;
+    if (this.stageConsole && this.stageConsoleCommandListener) {
+      this.stageConsole.off('client_command', this.stageConsoleCommandListener);
+      this.stageConsoleCommandListener = undefined;
+    }
     if (this.sinkAttachedToMemory && typeof this.embodiedSink.detach === 'function') {
       this.embodiedSink.detach();
       this.sinkAttachedToMemory = false;
