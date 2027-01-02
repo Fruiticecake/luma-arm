@@ -237,6 +237,40 @@ export class DualBrainOrchestrator extends EventEmitter {
       });
     });
 
+    // 3b. High-level voice Goal decomposition & DAG task chain (async_effect)
+    this.voiceHub.registerToolHandler('orch_plan_goal', async (args) => {
+      const goal_title = String(args.goal_title ?? '').trim();
+      const goal_description =
+        typeof args.goal_description === 'string' ? args.goal_description : undefined;
+      const default_agent =
+        typeof args.default_agent === 'string' ? args.default_agent : undefined;
+      const rawSteps = Array.isArray(args.steps) ? args.steps : [];
+      const steps = rawSteps.map((raw) => {
+        const s = (raw ?? {}) as Record<string, unknown>;
+        return {
+          id: String(s.id ?? ''),
+          title: String(s.title ?? ''),
+          description: typeof s.description === 'string' ? s.description : undefined,
+          scope: Array.isArray(s.scope)
+            ? s.scope.map((item) => String(item))
+            : String(s.scope ?? ''),
+          depends_on: Array.isArray(s.depends_on)
+            ? s.depends_on.map((dep) => String(dep))
+            : undefined,
+          agent: typeof s.agent === 'string' ? s.agent : undefined,
+          preferred_worker:
+            typeof s.preferred_worker === 'string' ? s.preferred_worker : undefined,
+          priority: typeof s.priority === 'number' ? s.priority : undefined,
+        };
+      });
+      return this.orchBridge.planGoal({
+        goal_title,
+        goal_description,
+        default_agent,
+        steps,
+      });
+    });
+
     // 4. Voice review gate (sync, read_only: false)
     this.voiceHub.registerToolHandler('orch_review_action', async (args) => {
       const rawId = String(args.task_id ?? '').trim();

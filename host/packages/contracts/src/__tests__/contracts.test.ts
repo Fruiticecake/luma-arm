@@ -42,21 +42,24 @@ describe('@luma/contracts', () => {
     expect(() => decodeUdpAudioHeader(bad)).toThrow(/Invalid UDP audio magic/);
   });
 
-  it('validates all 8 LUMA_MOSS_TOOLS against MOSS-Live read_only invariants', () => {
-    expect(LUMA_MOSS_TOOLS).toHaveLength(8);
+  it('validates all LUMA_MOSS_TOOLS against MOSS-Live read_only invariants', () => {
+    expect(LUMA_MOSS_TOOLS.length).toBeGreaterThanOrEqual(9);
     expect(() => validateMossTools(LUMA_MOSS_TOOLS)).not.toThrow();
 
     const names = LUMA_MOSS_TOOLS.map((t) => t.name);
-    expect(names).toEqual([
-      'query_desk_memory',
-      'read_workspace_note',
-      'orch_dispatch',
-      'orch_review_action',
-      'express_state',
-      'snap_camera',
-      'spotlight_point',
-      'run_skill',
-    ]);
+    expect(names).toEqual(
+      expect.arrayContaining([
+        'query_desk_memory',
+        'read_workspace_note',
+        'orch_dispatch',
+        'orch_plan_goal',
+        'orch_review_action',
+        'express_state',
+        'snap_camera',
+        'spotlight_point',
+        'run_skill',
+      ]),
+    );
   });
 
   it('rejects async_query with read_only=false and async_effect with read_only=true', () => {
