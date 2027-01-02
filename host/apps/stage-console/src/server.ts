@@ -28,6 +28,16 @@ export type StageConsoleClientCommand =
       reason?: string;
     }
   | {
+      type: 'omnibox.text_input';
+      text: string;
+      clientMsgId?: string;
+    }
+  | {
+      type: 'omnibox.slash_command';
+      raw: string;
+      clientMsgId?: string;
+    }
+  | {
       type: string;
       [key: string]: unknown;
     };

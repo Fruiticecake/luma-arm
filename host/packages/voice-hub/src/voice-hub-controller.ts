@@ -295,7 +295,23 @@ export class VoiceHubController extends EventEmitter {
   }
 
   public sendUserText(text: string): void {
-    this.active.sendUserText?.(text);
+    const clean = text.trim();
+    if (!clean) return;
+    if (typeof this.active.sendUserText === 'function') {
+      this.active.sendUserText(clean);
+      // CascadedVoiceProvider emits its own user transcript inside handleUserText;
+      // realtime providers (e.g. MOSS-Live) do not echo client-created user text items back as input.transcript.
+      if (this.active.kind !== 'cascaded') {
+        this.emit('transcript', { role: 'user', text: clean });
+      }
+    } else {
+      this.active.injectSystemNotification(`[user_text] ${clean}`);
+      this.emit('transcript', { role: 'user', text: clean });
+    }
+  }
+
+  public flushPlayback(reason = 'barge_in') {
+    return this.active.flushPlayback(reason);
   }
 
   public async disconnect(): Promise<void> {

@@ -7,3 +7,4 @@ export * from './voice-hub-controller.js';
 export * from './pcm-resampler.js';
 export * from './skydive-mode-controller.js';
 export * from './annotation-engine.js';
+export * from './multimodal-omnibox.js';

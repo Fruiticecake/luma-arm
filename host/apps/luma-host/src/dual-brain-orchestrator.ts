@@ -26,10 +26,12 @@ import {
   CascadedVoiceProvider,
   DEFAULT_MOSS_VOICE_NAME,
   MossLiveVoiceProvider,
+  MultimodalOmniboxRouter,
   SkydiveAnnotationEngine,
   SkydiveModeController,
   VoiceHubController,
   type IVoiceSessionProvider,
+  type OmniboxExecutionResult,
   type VoiceSessionInfo,
 } from '@luma/voice-hub';
 import type { FlightEventKind, FlightRecorder } from '@luma/flight-recorder';
@@ -124,6 +126,7 @@ export class DualBrainOrchestrator extends EventEmitter {
   public readonly audioRouter: AudioRouter;
   public readonly skydiveMode: SkydiveModeController;
   public readonly annotationEngine: SkydiveAnnotationEngine;
+  public readonly omnibox: MultimodalOmniboxRouter;
   public readonly voiceHub: VoiceHubController;
   public readonly embodiedSink: EmbodiedActionSink;
   public readonly flightRecorder?: FlightRecorder;
@@ -200,6 +203,53 @@ export class DualBrainOrchestrator extends EventEmitter {
       primary: primaryProvider,
       fallback: primaryProvider === fallbackProvider ? undefined : fallbackProvider,
       audioRouter: this.audioRouter,
+    });
+
+    this.omnibox = new MultimodalOmniboxRouter({
+      sendUserText: (text) => {
+        this.voiceHub.sendUserText(text);
+      },
+      setMode: (mode) => this.setCollaborationMode(mode, 'slash', 'omnibox_slash'),
+      toggleMode: () => this.skydiveMode.toggleMode('slash', 'omnibox_slash'),
+      clearAnnotations: (surface) =>
+        this.annotationEngine.clear({ surface, reason: 'omnibox_slash' }),
+      emergencyStop: async () => {
+        this.voiceHub.flushPlayback('omnibox_stop');
+        await this.embodiedSink.runSkill('stop');
+      },
+      reviewTask: async ({ task_id, decision, feedback }) => {
+        const resolvedId =
+          !task_id || task_id === 'latest' || !task_id.startsWith('tsk_')
+            ? this.latestPendingReviewTaskId || (task_id ?? '')
+            : task_id;
+        return this.orchBridge.reviewAction({
+          task_id: resolvedId,
+          decision,
+          feedback,
+        });
+      },
+      snapCamera: async (camera) => {
+        const res = await this.embodiedSink.snapCamera(camera);
+        if (res.base64Jpeg) {
+          this.voiceHub.injectImageJpeg(
+            res.base64Jpeg,
+            `当前${camera === 'wrist' ? '腕眼' : '全局眼'}相机实时画面`,
+          );
+        }
+        return res;
+      },
+      spotlightPoint: async (args) => {
+        this.deskMemory.ingestSkillEvent({
+          kind: 'spotlight_point',
+          timestamp_ms: Date.now(),
+          x_mm: args.x_mm,
+          y_mm: args.y_mm,
+          light_pct: args.light_pct,
+          ttl_ms: args.ttl_ms,
+        });
+        return this.embodiedSink.spotlightPoint(args);
+      },
+      redactText: (text) => this.profileGuard.redactText(text),
     });
 
     this.registerTools();
@@ -457,6 +507,26 @@ export class DualBrainOrchestrator extends EventEmitter {
     return this.skydiveMode.setMode(mode, { source, reason });
   }
 
+  public async submitOmnibox(rawInput: unknown): Promise<OmniboxExecutionResult> {
+    const res = await this.omnibox.submit(rawInput);
+    if (res.kind !== 'empty') {
+      const safeRaw =
+        typeof rawInput === 'string'
+          ? this.profileGuard.redactText(rawInput.trim())
+          : '';
+      this.emitDualEvent({
+        type: 'omnibox.submitted',
+        kind: res.kind,
+        text: safeRaw,
+        command: res.command,
+        status: res.ok ? 'ok' : 'rejected',
+        detail: this.profileGuard.redactText(res.detail),
+        timestampMs: Date.now(),
+      });
+    }
+    return res;
+  }
+
   private wireEvents(): void {
     this.skydiveMode.on('mode_changed', (rec) => {
       this.emitDualEvent({
@@ -506,6 +576,10 @@ export class DualBrainOrchestrator extends EventEmitter {
             surface,
             reason: typeof cmd.reason === 'string' ? cmd.reason : 'stage_console_ws',
           });
+        } else if (cmd.type === 'omnibox.text_input' && typeof cmd.text === 'string') {
+          void this.submitOmnibox(cmd.text);
+        } else if (cmd.type === 'omnibox.slash_command' && typeof cmd.raw === 'string') {
+          void this.submitOmnibox(cmd.raw);
         }
       };
       this.stageConsole.on('client_command', this.stageConsoleCommandListener);
