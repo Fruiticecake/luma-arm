@@ -41,6 +41,8 @@ export interface OmniboxDependencies {
     light_pct: number;
     ttl_ms: number;
   }) => Promise<unknown> | unknown;
+  humanOverride?: () => Promise<unknown> | unknown;
+  resumeOverride?: () => Promise<unknown> | unknown;
   redactText?: (text: string) => string;
 }
 
@@ -55,6 +57,8 @@ export const OMNIBOX_SUPPORTED_SLASH_COMMANDS = [
   '/reject [task_id] [feedback]',
   '/snap [global|wrist]',
   '/spotlight <x_mm> <y_mm> [light_pct]',
+  '/override',
+  '/resume',
   '/help',
 ] as const;
 
@@ -335,6 +339,33 @@ export class MultimodalOmniboxRouter {
           command: 'help',
           detail: `可用斜杠命令: ${OMNIBOX_SUPPORTED_SLASH_COMMANDS.join(' | ')}`,
           data: { commands: [...OMNIBOX_SUPPORTED_SLASH_COMMANDS] },
+        };
+      }
+
+      case 'override': {
+        if (this.deps.humanOverride) {
+          await this.deps.humanOverride();
+        } else {
+          await this.deps.emergencyStop();
+          this.deps.setMode('guidance');
+        }
+        return {
+          ok: true,
+          kind: 'slash',
+          command: 'override',
+          detail: '已启动零抢夺人工接管挂起 (/override)',
+        };
+      }
+
+      case 'resume': {
+        if (this.deps.resumeOverride) {
+          await this.deps.resumeOverride();
+        }
+        return {
+          ok: true,
+          kind: 'slash',
+          command: 'resume',
+          detail: '已解除人工接管挂起状态 (/resume)',
         };
       }
 

@@ -337,6 +337,24 @@ export const LUMA_MOSS_TOOLS: readonly MossToolDefinition[] = [
       },
     },
   },
+  {
+    type: 'function',
+    name: 'human_override',
+    description: '触发零抢夺瞬时人工接管（<20ms 清空语音播报、释放聚光灯租约、机械臂保爪悬停、挂起 ORCH 派单并退回 guidance 指点模式）',
+    execution_mode: 'sync',
+    read_only: false,
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['trigger', 'resume'],
+          description: 'trigger 启动人工接管挂起（默认），或 resume 解除挂起',
+        },
+        reason: { type: 'string', description: '触发或恢复原因' },
+      },
+    },
+  },
 ];
 
 export function validateMossTools(tools: readonly MossToolDefinition[]): void {
