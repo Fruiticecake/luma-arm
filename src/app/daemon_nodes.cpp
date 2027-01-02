@@ -76,8 +76,10 @@ public:
                     out_ack.state = core::CmdAckState::kRejected;
                     return st;
                 }
+                core::ArmPose settled_pose = cmd.target_pose;
                 if (execute_ && driver_ != nullptr) {
                     const bool verify_gripper_move = (cmd.tcp_type == core::TcpType::kGripper);
+                    bool got_readback = false;
                     auto sendAndCheck = [&](core::ArmStateMsg& out_st,
                                             float& out_dz,
                                             float& out_dp) -> core::Status {
@@ -94,6 +96,7 @@ public:
                         sleepInterruptibleMs(wait_ms);
                         core::ArmStateMsg rd{};
                         if (readStateWithRetry(rd, 2)) {
+                            got_readback = true;
                             out_st = rd;
                             out_dz = std::fabs(rd.gripper_pose.z_mm - cmd.target_pose.z_mm);
                             out_dp =
@@ -124,8 +127,11 @@ public:
                         return core::Status::Error(core::ErrorCode::kHardwareFault,
                                                    "kMovePose gripper readback sag/stall");
                     }
+                    if (got_readback && std::isfinite(rd_st.gripper_pose.claw_deg)) {
+                        settled_pose.claw_deg = rd_st.gripper_pose.claw_deg;
+                    }
                 }
-                pose_ = cmd.target_pose;
+                pose_ = settled_pose;
                 current_id1_pulse_ = algo::DoaYawMapper::yawDegToPulse(
                     safety::SafetyGuard::computeBaseYawDeg(pose_.x_mm, pose_.y_mm));
                 break;
@@ -866,8 +872,10 @@ void MotionDaemon::handleSkillCmd(const core::SkillCmdMsg& cmd) {
         (void)watchdog_.tryClearBrainFault(cmd.action);
     }
 
-    (void)hub_.publishTyped(core::TopicId::kMotionCmdAck, ack);
+    // Publish latest 0x0B arm state BEFORE CmdAck so BrainDaemon's PickPlaceSkill observes
+    // real claw_deg readback when evaluating kClosingClaw / kLifting completion.
     publishArmStateSnapshot(now_ms);
+    (void)hub_.publishTyped(core::TopicId::kMotionCmdAck, ack);
 }
 
 void MotionDaemon::publishArmStateSnapshot(core::SteadyMs now_ms) {

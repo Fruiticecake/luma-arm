@@ -482,6 +482,7 @@ void PickPlaceSkill::enterScanningGlobal(core::SteadyMs now_ms, SkillStepOutput&
     state_entered_ms_ = now_ms;
     pending_cmd_seq_ = 0;
     has_pending_target_pose_ = false;
+    has_claw_readback_ = false;
     scan_parked_ = false;
     active_target_.reset();
 
@@ -498,6 +499,7 @@ void PickPlaceSkill::enterApproachingCoarse(core::SteadyMs now_ms, SkillStepOutp
     }
     state_ = PickPlaceState::kApproachingCoarse;
     state_entered_ms_ = now_ms;
+    has_claw_readback_ = false;
 
     core::ArmPose coarse{};
     coarse.x_mm = active_target_->desk_x_mm;
@@ -571,6 +573,7 @@ void PickPlaceSkill::enterDescending(core::SteadyMs now_ms, SkillStepOutput& out
 void PickPlaceSkill::enterClosingClaw(core::SteadyMs now_ms, SkillStepOutput& out) {
     state_ = PickPlaceState::kClosingClaw;
     state_entered_ms_ = now_ms;
+    has_claw_readback_ = false;
 
     core::ArmPose closed = current_pose_;
     closed.claw_deg = cfg_.claw_close_deg;
@@ -643,6 +646,7 @@ void PickPlaceSkill::enterPlacing(core::SteadyMs now_ms, SkillStepOutput& out) {
 void PickPlaceSkill::enterReleasingClaw(core::SteadyMs now_ms, SkillStepOutput& out) {
     state_ = PickPlaceState::kReleasingClaw;
     state_entered_ms_ = now_ms;
+    has_claw_readback_ = false;
 
     core::ArmPose open = current_pose_;
     open.claw_deg = cfg_.claw_open_deg;
@@ -699,11 +703,95 @@ void PickPlaceSkill::handleAlignmentFailure(core::SteadyMs now_ms, SkillStepOutp
     }
 }
 
+bool PickPlaceSkill::isClawReadbackEmptyOrSlipped() const noexcept {
+    if (!cfg_.enable_claw_closed_loop || !has_claw_readback_) {
+        return false;
+    }
+    if (!std::isfinite(latest_readback_claw_deg_)) {
+        return true;
+    }
+    return latest_readback_claw_deg_ >= cfg_.empty_grasp_claw_min_deg;
+}
+
+void PickPlaceSkill::handleClawEmptyOrSlip(bool during_lift,
+                                           float measured_claw_deg,
+                                           core::SteadyMs now_ms,
+                                           SkillStepOutput& out) {
+    holding_object_ = false;
+    has_claw_readback_ = false;
+    if (std::isfinite(measured_claw_deg)) {
+        current_pose_.claw_deg = measured_claw_deg;
+    }
+
+    if (during_lift) {
+        ++stats_.grasp_slips_detected;
+    } else {
+        ++stats_.empty_grasps_detected;
+    }
+
+    if (!active_target_.has_value()) {
+        enterScanningGlobal(now_ms, out);
+        return;
+    }
+
+    const std::string target_label = active_target_->label;
+    const float target_x = active_target_->desk_x_mm;
+    const float target_y = active_target_->desk_y_mm;
+    const char* phase = during_lift ? "lifting_slip" : "closing_empty";
+
+    std::ostringstream detail;
+    detail << std::fixed << std::setprecision(1)
+           << "phase=" << phase
+           << " label=" << target_label
+           << " claw_deg=" << measured_claw_deg
+           << " thresh_deg=" << cfg_.empty_grasp_claw_min_deg;
+
+    if (active_target_->retry_count < cfg_.max_pick_retries) {
+        ++active_target_->retry_count;
+        ++stats_.pick_retries;
+        detail << " retry=" << active_target_->retry_count << "/" << cfg_.max_pick_retries;
+
+        SkillDomainEvent ev{};
+        ev.type = SkillDomainEventType::kPickPlaceGraspRetry;
+        ev.timestamp_ms = now_ms;
+        ev.source_skill = name();
+        ev.detail = detail.str();
+        out.domain_events.push_back(std::move(ev));
+
+        enterApproachingCoarse(now_ms, out);
+        if (cfg_.speak_feedback) {
+            out.cmds.push_back(makeSpeakCmd(
+                during_lift ? "检测到物品滑脱，已张爪回退重新对准"
+                            : "检测到夹爪抓空，已张爪回退重新对准",
+                now_ms));
+        }
+    } else {
+        detail << " retries_exhausted=" << cfg_.max_pick_retries;
+
+        SkillDomainEvent ev{};
+        ev.type = SkillDomainEventType::kPickPlaceGraspFailed;
+        ev.timestamp_ms = now_ms;
+        ev.source_skill = name();
+        ev.detail = detail.str();
+        out.domain_events.push_back(std::move(ev));
+
+        skipped_targets_.push_back(algo::DeskPoint2f{target_x, target_y});
+        ++stats_.targets_skipped;
+
+        enterScanningGlobal(now_ms, out);
+        if (cfg_.speak_feedback) {
+            out.cmds.push_back(
+                makeSpeakCmd("多次尝试未能稳固抓取该物品，已安全跳过", now_ms));
+        }
+    }
+}
+
 void PickPlaceSkill::resetToIdle() noexcept {
     state_ = PickPlaceState::kIdle;
     pending_cmd_seq_ = 0;
     scan_parked_ = false;
     has_pending_target_pose_ = false;
+    has_claw_readback_ = false;
     active_target_.reset();
     align_stable_count_ = 0;
     align_step_count_ = 0;
@@ -1017,7 +1105,37 @@ bool PickPlaceSkill::canBePreemptedByVoice(VoiceCommandType voice_type) const no
 void PickPlaceSkill::syncArmPose(const core::ArmPose& pose) noexcept {
     if (state_ == PickPlaceState::kIdle) {
         current_pose_ = pose;
+        return;
     }
+    if (state_ == PickPlaceState::kClosingClaw || state_ == PickPlaceState::kLifting) {
+        latest_readback_claw_deg_ = pose.claw_deg;
+        has_claw_readback_ = true;
+    }
+}
+
+SkillStepOutput PickPlaceSkill::onClawFeedback(float actual_claw_deg, core::SteadyMs now_ms) {
+    SkillStepOutput out{};
+    if (state_ == PickPlaceState::kClosingClaw || state_ == PickPlaceState::kLifting) {
+        latest_readback_claw_deg_ = actual_claw_deg;
+        has_claw_readback_ = true;
+    }
+    if (!cfg_.enable_claw_closed_loop) {
+        return out;
+    }
+    // Mid-lift slip detection: immediately abort lifting and open claw to retreat/re-align
+    // before transitioning toward the drop slot.
+    if (state_ == PickPlaceState::kLifting && isClawReadbackEmptyOrSlipped()) {
+        pending_cmd_seq_ = 0;
+        has_pending_target_pose_ = false;
+        handleClawEmptyOrSlip(/*during_lift=*/true, latest_readback_claw_deg_, now_ms, out);
+    }
+    return out;
+}
+
+SkillStepOutput PickPlaceSkill::onArmPoseFeedback(const core::ArmPose& actual_pose,
+                                                  core::SteadyMs now_ms) {
+    syncArmPose(actual_pose);
+    return onClawFeedback(actual_pose.claw_deg, now_ms);
 }
 
 SkillStepOutput PickPlaceSkill::onDeskObjects(const core::DeskObjectsMsg& objects) {
@@ -1109,6 +1227,9 @@ SkillStepOutput PickPlaceSkill::onCmdAck(const core::SkillCmdAckMsg& ack) {
 
     if (has_pending_target_pose_) {
         current_pose_ = pending_target_pose_;
+        if (has_claw_readback_ && std::isfinite(latest_readback_claw_deg_)) {
+            current_pose_.claw_deg = latest_readback_claw_deg_;
+        }
         has_pending_target_pose_ = false;
     }
 
@@ -1131,10 +1252,20 @@ SkillStepOutput PickPlaceSkill::onCmdAck(const core::SkillCmdAckMsg& ack) {
             enterClosingClaw(now_ms, out);
             break;
         case PickPlaceState::kClosingClaw:
+            if (isClawReadbackEmptyOrSlipped()) {
+                handleClawEmptyOrSlip(/*during_lift=*/false, latest_readback_claw_deg_, now_ms,
+                                      out);
+                break;
+            }
             holding_object_ = true;
             enterLifting(now_ms, out);
             break;
         case PickPlaceState::kLifting:
+            if (isClawReadbackEmptyOrSlipped()) {
+                handleClawEmptyOrSlip(/*during_lift=*/true, latest_readback_claw_deg_, now_ms,
+                                      out);
+                break;
+            }
             enterMovingToDrop(now_ms, out);
             break;
         case PickPlaceState::kMovingToDrop:
@@ -1217,7 +1348,13 @@ SkillStepOutput PickPlaceSkill::onTick(core::SteadyMs now_ms) {
         return out;
     }
 
-    // 其余确定性运动态的超时守护
+    // 其余确定性运动态的超时守护（及 kLifting 期间异步 syncArmPose 滑脱检测）
+    if (state_ == PickPlaceState::kLifting && isClawReadbackEmptyOrSlipped()) {
+        pending_cmd_seq_ = 0;
+        has_pending_target_pose_ = false;
+        handleClawEmptyOrSlip(/*during_lift=*/true, latest_readback_claw_deg_, now_ms, out);
+        return out;
+    }
     if (pending_cmd_seq_ != 0 && (now_ms - state_entered_ms_) >= cfg_.motion_ack_timeout_ms) {
         pending_cmd_seq_ = 0;
         has_pending_target_pose_ = false;
