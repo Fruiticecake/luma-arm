@@ -115,6 +115,7 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
         <span>
           <span id="deskCount">0 objects</span>
           <span id="annotationCountBadge" class="badge">AR: 0</span>
+          <span id="visualPushBadge" class="badge">VLM: 0</span>
           ${offline ? '' : '<button id="clearAnnotationsBtn" style="margin-left:6px;padding:2px 7px;font-size:11px;">清空标注</button>'}
         </span>
       </h2>
@@ -136,7 +137,7 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
   <script>
     const EMBEDDED_ARCHIVE = ${archiveJson};
     const COLOR_MAP = { accent: '#4cc9f0', ok: '#3ddc97', warn: '#ffb703', danger: '#ff5c77' };
-    const state = { barge: 0, blocks: 0, tasks: {}, objects: {}, annotations: {}, epoch: 0, skydiveMode: '${initialMode}', overrideActive: false };
+    const state = { barge: 0, blocks: 0, tasks: {}, objects: {}, annotations: {}, epoch: 0, skydiveMode: '${initialMode}', overrideActive: false, visualPushes: 0 };
     const voiceLog = document.getElementById('voiceLog');
     const orchList = document.getElementById('orchList');
     const safetyLog = document.getElementById('safetyLog');
@@ -322,6 +323,11 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       if (p.type === 'skydive.human_override_resumed') {
         state.overrideActive = false;
         renderSkydiveBadge();
+      }
+      if (p.type === 'skydive.visual_keyframe_pushed') {
+        state.visualPushes += 1;
+        const vb = document.getElementById('visualPushBadge');
+        if (vb) vb.textContent = 'VLM: ' + state.visualPushes;
       }
       if (p.type === 'skydive.annotation_upserted' && p.annotation && p.annotation.id) {
         state.annotations[p.annotation.id] = p.annotation;
