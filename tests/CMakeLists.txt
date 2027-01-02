@@ -39,6 +39,7 @@ luma_add_test(test_scene_builder perception/test_scene_builder.cpp luma::percept
 luma_add_test(test_audio_front_end perception/test_audio_front_end.cpp luma::perception luma::execution)
 luma_add_test(test_aec_and_jitter_buffer perception/test_aec_and_jitter_buffer.cpp luma::perception)
 luma_add_test(test_jitter_buffer_plc perception/test_jitter_buffer_plc.cpp luma::perception)
+luma_add_test(test_aec_doubletalk_soak perception/test_aec_doubletalk_soak.cpp luma::perception)
 luma_add_test(test_sim_near_end_injector perception/test_sim_near_end_injector.cpp luma::perception luma::safety)
 luma_add_test(test_linggou_doa perception/test_linggou_doa.cpp luma::perception)
 luma_add_test(test_sim_desk_world sim/test_sim_desk_world.cpp luma::sim luma::algo luma::safety luma::perception)

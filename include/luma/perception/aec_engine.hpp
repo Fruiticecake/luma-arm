@@ -148,10 +148,16 @@ struct EchoGuardConfig {
     // Initial speaker -> mic acoustic coupling estimate and safety margin.
     float initial_coupling = 0.55f;
     float echo_margin_ratio = 2.0f;
-    // Barge-in punch-through requirements when speaker is actively playing.
+    // Barge-in punch-through requirements (DC / envelope fallback path).
     float min_barge_in_rms = 1600.0f;
     float barge_in_over_echo_ratio = 2.2f;
-    uint32_t barge_in_confirm_subframes = 3U;
+    // AC delay-aligned 2-tap projection Double-Talk Detector (DTD) & NLP parameters (F23 / #58):
+    // Achieves 0 false self-triggers over multi-minute single-talk echo + < 80ms (+6dB) DTD opening.
+    float single_talk_lock_coherence = 0.70f;
+    float min_dtd_residual_rms = 340.0f;
+    float dtd_residual_over_echo_ratio = 1.35f;
+    float dtd_unexplained_ratio = 0.58f;
+    uint32_t barge_in_confirm_subframes = 3U;   // 3 * 10ms = 30ms (< 80ms / <= 4 20ms frames)
     uint32_t double_talk_hold_subframes = 75U;  // 750ms hold once barge-in confirmed
 };
 
@@ -160,6 +166,8 @@ struct EchoGuardStats {
     uint64_t suppressed_subframes = 0;
     uint64_t double_talk_subframes = 0;
     float estimated_coupling = 0.0f;
+    std::size_t locked_delay_samples = 0;
+    float last_echo_coherence = 0.0f;
 };
 
 /**
@@ -184,6 +192,8 @@ public:
     EchoGuardStats stats() const noexcept;
 
 private:
+    void updateDelayAlignedFilter(float near_ac_rms);
+
     EchoGuardConfig cfg_;
     FarEndReferenceRing ref_ring_;
     int16_t scratch_ref_[kAecSubFrameSamples10ms] = {};
@@ -194,6 +204,18 @@ private:
     uint32_t double_talk_hold_remaining_ = 0;
     float estimated_coupling_ = 0.55f;
 
+    // Sample-accurate 2-tap AC echo predictor & DTD history (40ms window across 320ms max lag)
+    std::size_t max_delay_samples_ = 5120U;
+    std::vector<float> ref_ac_history_;
+    std::vector<float> near_ac_history_;
+    bool filter_locked_ = false;
+    std::size_t locked_d1_ = 0U;
+    std::size_t locked_d2_ = 0U;
+    float locked_g1_ = 0.0f;
+    float locked_g2_ = 0.0f;
+    float echo_env_rms_ = 0.0f;
+    float last_coherence_ = 0.0f;
+
     std::atomic<bool> reset_requested_{false};
     std::atomic<uint32_t> forced_open_request_{0};
 
@@ -201,6 +223,8 @@ private:
     std::atomic<uint64_t> suppressed_subframes_{0};
     std::atomic<uint64_t> double_talk_subframes_{0};
     std::atomic<float> published_coupling_{0.55f};
+    std::atomic<std::size_t> published_delay_samples_{0};
+    std::atomic<float> published_coherence_{0.0f};
 };
 
 #ifdef LUMA_HAS_SONORA_AEC3
