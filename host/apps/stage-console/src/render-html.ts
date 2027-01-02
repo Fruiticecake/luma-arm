@@ -81,7 +81,7 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       <span id="skydiveModeBadge" class="badge ${initialMode === 'guidance' ? 'warn' : 'ok'}">${initialMode === 'guidance' ? 'MODE: GUIDANCE (指点)' : 'MODE: EXECUTION (接管)'}</span>
       ${offline ? '' : '<button id="toggleSkydiveModeBtn" style="margin-left:6px;">切指点/接管</button><button id="humanOverrideBtn" style="margin-left:6px;border-color:#ff5c77;color:#ff5c77;">紧急接管 (Esc)</button>'}
       <span id="audioBadge" class="badge ok">embodied-farfield</span>
-      ${offline ? '' : '<button id="toggleModeBtn" style="margin-left:8px;">切 PTT 防噪</button><button id="pttHoldBtn" style="margin-left:6px;">按住说话 (Space)</button>'}
+      ${offline ? '' : '<button id="toggleModeBtn" style="margin-left:8px;">切音源 (Far/PTT/Headset)</button><button id="pttHoldBtn" style="margin-left:6px;">按住说话 (Space)</button>'}
       <span id="epochBadge" class="badge">epoch 0</span>
     </div>
   </header>
@@ -450,12 +450,15 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       });
       const toggleBtn = document.getElementById('toggleModeBtn');
       const pttBtn = document.getElementById('pttHoldBtn');
+      const audioModes = ['embodied-farfield', 'stage-ptt', 'stage-headset'];
       let curMode = 'embodied-farfield';
       if (toggleBtn) {
         toggleBtn.addEventListener('click', () => {
-          curMode = curMode === 'stage-ptt' ? 'embodied-farfield' : 'stage-ptt';
+          const nextIdx = (audioModes.indexOf(curMode) + 1) % audioModes.length;
+          curMode = audioModes[nextIdx];
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ action: 'set_audio_mode', mode: curMode }));
+            ws.send(JSON.stringify({ type: 'voice.set_audio_mode', mode: curMode }));
           }
         });
       }

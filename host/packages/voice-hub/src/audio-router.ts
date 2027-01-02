@@ -8,6 +8,8 @@ export const ZERO_SILENCE_FRAME_20MS = new Uint8Array(UPLINK_FRAME_BYTES_20MS);
 
 export interface IAudioSource {
   readFrame20ms(): Uint8Array | null;
+  onActivated?(): void;
+  onDeactivated?(): void;
 }
 
 export interface IAudioSink {
@@ -123,10 +125,14 @@ export class AudioRouter extends EventEmitter {
 
   public switchMode(nextMode: AudioSourceMode): void {
     if (this.mode === nextMode) return;
+    const prevSource = this.sources.get(this.mode);
+    prevSource?.onDeactivated?.();
     this.mode = nextMode;
     if (nextMode !== 'stage-ptt') {
       this.pttPressed = false;
     }
+    const nextSource = this.sources.get(nextMode);
+    nextSource?.onActivated?.();
     this.emit('mode_changed', nextMode);
   }
 

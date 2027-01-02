@@ -10,3 +10,4 @@ export * from './sim-audio-harness.js';
 export * from './annotation-engine.js';
 export * from './multimodal-omnibox.js';
 export * from './visual-context-streamer.js';
+export * from './audio/browser-headset-endpoint.js';
