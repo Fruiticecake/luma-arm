@@ -192,11 +192,14 @@ core::DeskObjectsMsg SceneBuilder::buildDeskObjects(const std::vector<Detection>
     for (std::size_t i = 0; i < top_n; ++i) {
         const Detection& d = *top[i];
         core::DeskObjectEntry& entry = msg.items[i];
+        const float bw = d.x2 - d.x1;
+        const float bh = d.y2 - d.y1;
         const float cx = 0.5f * (d.x1 + d.x2);
-        const float ay = d.y1 + clamped_anchor * (d.y2 - d.y1);
+        const float ay = d.y1 + clamped_anchor * bh;
         entry.u_norm = std::clamp(cx / w_f, 0.0f, 1.0f);
         entry.v_norm = std::clamp(ay / h_f, 0.0f, 1.0f);
         entry.confidence = std::clamp(d.confidence, 0.0f, 1.0f);
+        entry.aspect_ratio = (bh > 1e-3f && bw > 0.0f) ? (bw / bh) : 0.0f;
         const std::size_t n = std::min(d.label.size(), sizeof(entry.label) - 1);
         std::memcpy(entry.label, d.label.data(), n);
         entry.label[n] = '\0';
