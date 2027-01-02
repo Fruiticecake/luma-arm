@@ -59,6 +59,7 @@ describe('@luma/contracts', () => {
         'orch_dispatch',
         'orch_plan_goal',
         'orch_inspect_review',
+        'inspect_dev_status',
         'orch_review_action',
         'orch_control_task',
         'express_state',

@@ -5,6 +5,7 @@ export * from './worker-routing.js';
 export * from './goal-planner.js';
 export * from './diff-review-inspector.js';
 export * from './task-steering.js';
+export * from './dev-context-inspector.js';
 export * from './config-bootstrap.js';
 export * from './scope-lock.js';
 export * from './orch-bridge.js';

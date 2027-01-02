@@ -358,6 +358,12 @@ export class DualBrainOrchestrator extends EventEmitter {
       );
     });
 
+    // 3d. Redacted development workspace context inspector (async_query, read_only: true, allowed in guidance mode)
+    this.voiceHub.registerToolHandler('inspect_dev_status', async (args) => {
+      const subpath = typeof args.subpath === 'string' ? args.subpath : undefined;
+      return this.orchBridge.inspectDevStatus(this.profileGuard, { subpath });
+    });
+
     // 4. Voice review gate (sync, read_only: false)
     this.voiceHub.registerToolHandler('orch_review_action', async (args) => {
       const rawId = String(args.task_id ?? '').trim();

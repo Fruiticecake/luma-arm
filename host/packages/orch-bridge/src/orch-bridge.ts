@@ -33,6 +33,12 @@ import {
   type OrchControlTaskInput,
   type OrchControlTaskResult,
 } from './task-steering.js';
+import {
+  inspectWorkspaceDevContext,
+  type DevContextProfileGuard,
+  type InspectDevStatusInput,
+  type InspectDevStatusResult,
+} from './dev-context-inspector.js';
 import { ScopeLockManager } from './scope-lock.js';
 import { Win32AdapterWrapper } from './win32-adapter.js';
 import { wrapProcessManagerForWin32 } from './win32-silent-spawn.js';
@@ -776,6 +782,17 @@ export class OrchBridge extends EventEmitter {
       isWatchOwner: this.watchModeActive,
       onReleaseScopeLock: (taskId) => this.scopeLocks.release(taskId),
     });
+  }
+
+  /**
+   * Returns a read-only, `WorkspaceProfileGuard`-jailed and secret-redacted snapshot of
+   * the workspace's Git branch, dirty file counts, build/test status, and recent failure digest.
+   */
+  public async inspectDevStatus(
+    guard: DevContextProfileGuard,
+    input: InspectDevStatusInput = {},
+  ): Promise<InspectDevStatusResult> {
+    return inspectWorkspaceDevContext(guard, this.container, input);
   }
 
   public async listTasks(status?: TaskStatus): Promise<Task[]> {
