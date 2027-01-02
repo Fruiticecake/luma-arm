@@ -147,6 +147,22 @@ export const LUMA_MOSS_TOOLS: readonly MossToolDefinition[] = [
   },
   {
     type: 'function',
+    name: 'inspect_dev_status',
+    description: '只读透视当前受控开发工作区的 Git 分支、最近提交摘要、未提交变更文件计数、构建/单测状态与最近失败原因（受 WorkspaceProfileGuard 边界与密钥脱敏保护，guidance 模式下可用）',
+    execution_mode: 'async_query',
+    read_only: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        subpath: {
+          type: 'string',
+          description: '可选工作区内相对子目录（默认 "."；禁止越界路径与 .env*）',
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
     name: 'orch_review_action',
     description: '对处于 review 待审状态的 ORCH 任务执行用户口头终审决定（approve 放行 done，或 reject 退回修改）',
     execution_mode: 'sync',
