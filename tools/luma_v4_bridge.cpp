@@ -1854,7 +1854,10 @@ private:
                     next_tick = now + std::chrono::milliseconds(20);
                 }
                 if (jitter_buf_.popNext(playback_frame, luma::perception::kAecFrameSamples20ms)) {
-                    last_playback_ms_.store(luma::core::steadyNowMs(), std::memory_order_release);
+                    if (computeFrameRms(playback_frame.data(), playback_frame.size()) > 1.0f) {
+                        last_playback_ms_.store(luma::core::steadyNowMs(),
+                                                std::memory_order_release);
+                    }
                     aec_->pushFarEndReference(playback_frame.data(), playback_frame.size());
 #ifdef LUMA_HAS_ALSA
                     {
@@ -2069,6 +2072,7 @@ private:
             const auto now_ms = luma::core::steadyNowMs();
             if (now_ms >= next_stats_ms) {
                 next_stats_ms = now_ms + 2000;
+                const auto jb_stats = jitter_buf_.stats();
                 std::ostringstream oss;
                 oss << std::fixed << std::setprecision(2);
                 oss << "{\"timestamp_ms\":" << now_ms
@@ -2078,6 +2082,14 @@ private:
                     << ",\"packets_sent\":" << packets_sent_.load(std::memory_order_relaxed)
                     << ",\"packets_received\":" << packets_received_.load(std::memory_order_relaxed)
                     << ",\"sim_injected_frames\":" << sim_near_injector_.stats().frames_popped
+                    << ",\"jitter_p50_ms\":" << jb_stats.jitter_p50_ms
+                    << ",\"jitter_p99_ms\":" << jb_stats.jitter_p99_ms
+                    << ",\"plc_frames\":" << jb_stats.plc_frames
+                    << ",\"loss_rate\":" << std::setprecision(4) << jb_stats.loss_rate
+                    << std::setprecision(2)
+                    << ",\"reordered_packets\":" << jb_stats.reordered_packets
+                    << ",\"late_dropped\":" << jb_stats.late_dropped
+                    << ",\"effective_prefetch_frames\":" << jb_stats.effective_prefetch_frames
                     << ",\"capture_hw\":" << (captured_hw ? "true" : "false")
                     << ",\"aec_backend\":\"" << aec_->backendName() << "\"}";
                 publishAudioTelemetry(oss.str());
