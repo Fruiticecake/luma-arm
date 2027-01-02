@@ -6,5 +6,6 @@ export * from './cascaded-provider.js';
 export * from './voice-hub-controller.js';
 export * from './pcm-resampler.js';
 export * from './skydive-mode-controller.js';
+export * from './sim-audio-harness.js';
 export * from './annotation-engine.js';
 export * from './multimodal-omnibox.js';
