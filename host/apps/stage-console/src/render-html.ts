@@ -68,6 +68,10 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
     .omnibox-chip:hover { color:var(--accent); border-color:var(--accent); }
     .omni-entry { color:var(--accent); font-size:12px; margin-bottom:3px; }
     .omni-entry.rejected { color:var(--warn); }
+    .latency-strip { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px; padding-bottom:6px; border-bottom:1px solid var(--border); align-items:center; }
+    .latency-strip .badge { margin-left:0; font-size:11px; padding:2px 8px; }
+    .slow-turn-entry { color:var(--warn); font-size:11px; margin-bottom:3px; }
+    .slow-turn-entry.danger { color:var(--danger); font-weight:600; }
     footer { display:flex; align-items:center; gap:10px; padding:8px 18px; border-top:1px solid var(--border); background:#0f1520; font-size:12px; color:var(--muted); }
     footer input[type=range] { flex:1; }
     button { background:#1c2738; color:var(--text); border:1px solid var(--border); padding:4px 10px; border-radius:6px; cursor:pointer; }
@@ -88,6 +92,12 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
   <main>
     <section>
       <h2><span>1. Full-Duplex Voice &amp; Omnibox (MOSS-Live)</span><span id="bargeBadge">barge-in: 0</span></h2>
+      <div id="latencyStrip" class="latency-strip">
+        <span id="ttfbLatencyBadge" class="badge">TTFB P50/P95: -- / -- ms</span>
+        <span id="toolRttLatencyBadge" class="badge">Tool RTT P50/P95: -- / -- ms</span>
+        <span id="bargeClearLatencyBadge" class="badge">Flush P50/P95: -- / -- ms</span>
+        <span id="slowTurnAlertBadge" class="badge warn" style="display:none;">SLOW TURN</span>
+      </div>
       <div id="voiceLog" class="scroll"></div>
       ${
         offline
@@ -137,8 +147,12 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
   <script>
     const EMBEDDED_ARCHIVE = ${archiveJson};
     const COLOR_MAP = { accent: '#4cc9f0', ok: '#3ddc97', warn: '#ffb703', danger: '#ff5c77' };
-    const state = { barge: 0, blocks: 0, tasks: {}, objects: {}, annotations: {}, epoch: 0, skydiveMode: '${initialMode}', overrideActive: false, visualPushes: 0 };
+    const state = { barge: 0, blocks: 0, tasks: {}, objects: {}, annotations: {}, epoch: 0, skydiveMode: '${initialMode}', overrideActive: false, visualPushes: 0, latency: null };
     const voiceLog = document.getElementById('voiceLog');
+    const ttfbLatencyBadge = document.getElementById('ttfbLatencyBadge');
+    const toolRttLatencyBadge = document.getElementById('toolRttLatencyBadge');
+    const bargeClearLatencyBadge = document.getElementById('bargeClearLatencyBadge');
+    const slowTurnAlertBadge = document.getElementById('slowTurnAlertBadge');
     const orchList = document.getElementById('orchList');
     const safetyLog = document.getElementById('safetyLog');
     const skydiveBadge = document.getElementById('skydiveModeBadge');
@@ -281,9 +295,73 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       renderStepOverlays();
     }
 
+    function fmtLatencyStat(prefix, summary) {
+      if (!summary || !summary.count) return prefix + ' P50/P95: -- / -- ms';
+      return prefix + ' P50/P95: ' + Math.round(summary.p50Ms) + ' / ' + Math.round(summary.p95Ms) + ' ms';
+    }
+
+    function applyLatencyBadgeStyle(el, summary) {
+      if (!el) return;
+      if (!summary || !summary.count) {
+        el.className = 'badge';
+        return;
+      }
+      if (summary.p95Ms > summary.warnThresholdMs * 2 || summary.lastMs > summary.warnThresholdMs * 2) {
+        el.className = 'badge danger';
+      } else if (summary.exceededWarn) {
+        el.className = 'badge warn';
+      } else {
+        el.className = 'badge ok';
+      }
+    }
+
+    function renderLatencyBadges() {
+      const snap = state.latency;
+      if (!snap) {
+        if (ttfbLatencyBadge) { ttfbLatencyBadge.textContent = 'TTFB P50/P95: -- / -- ms'; ttfbLatencyBadge.className = 'badge'; }
+        if (toolRttLatencyBadge) { toolRttLatencyBadge.textContent = 'Tool RTT P50/P95: -- / -- ms'; toolRttLatencyBadge.className = 'badge'; }
+        if (bargeClearLatencyBadge) { bargeClearLatencyBadge.textContent = 'Flush P50/P95: -- / -- ms'; bargeClearLatencyBadge.className = 'badge'; }
+        if (slowTurnAlertBadge) slowTurnAlertBadge.style.display = 'none';
+        return;
+      }
+      if (ttfbLatencyBadge) {
+        ttfbLatencyBadge.textContent = fmtLatencyStat('TTFB', snap.ttfb);
+        applyLatencyBadgeStyle(ttfbLatencyBadge, snap.ttfb);
+      }
+      if (toolRttLatencyBadge) {
+        toolRttLatencyBadge.textContent = fmtLatencyStat('Tool RTT', snap.toolRtt);
+        applyLatencyBadgeStyle(toolRttLatencyBadge, snap.toolRtt);
+      }
+      if (bargeClearLatencyBadge) {
+        bargeClearLatencyBadge.textContent = fmtLatencyStat('Flush', snap.bargeInClear);
+        applyLatencyBadgeStyle(bargeClearLatencyBadge, snap.bargeInClear);
+      }
+      if (slowTurnAlertBadge) {
+        if (snap.lastSlowAlert && snap.health !== 'ok') {
+          const a = snap.lastSlowAlert;
+          slowTurnAlertBadge.style.display = 'inline-block';
+          slowTurnAlertBadge.className = 'badge ' + (snap.health === 'danger' ? 'danger' : 'warn');
+          slowTurnAlertBadge.textContent = 'SLOW ' + a.metric + ': ' + Math.round(a.valueMs) + 'ms (> ' + Math.round(a.thresholdMs) + 'ms)';
+        } else {
+          slowTurnAlertBadge.style.display = 'none';
+        }
+      }
+    }
+
     function applyEvent(evt) {
       if (!evt) return;
       const p = evt.payload || evt;
+      if (p.type === 'voice.latency_metrics' && p.snapshot) {
+        state.latency = p.snapshot;
+        renderLatencyBadges();
+        if (p.slowTurn) {
+          const div = document.createElement('div');
+          div.className = 'slow-turn-entry' + (p.snapshot.health === 'danger' ? ' danger' : '');
+          div.textContent = '[SLOW-TURN ' + p.metricUpdated + '] ' + Math.round(p.sampleMs) + 'ms' + (p.label ? (' (' + p.label + ')') : '');
+          voiceLog.prepend(div);
+        }
+        return;
+      }
       if (evt.kind === 'voice' || p.type === 'voice.transcript') {
         const div = document.createElement('div');
         div.textContent = (p.role || 'voice') + ': ' + (p.text || p.event || '');
@@ -366,8 +444,9 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       const scrubber = document.getElementById('scrubber');
       scrubber.max = String(Math.max(0, evs.length - 1));
       const renderUpTo = (idx) => {
-        state.blocks = 0; state.tasks = {}; state.objects = {}; state.annotations = {}; voiceLog.innerHTML = ''; safetyLog.innerHTML = '';
+        state.barge = 0; state.blocks = 0; state.tasks = {}; state.objects = {}; state.annotations = {}; state.latency = null; voiceLog.innerHTML = ''; safetyLog.innerHTML = '';
         for (let i = 0; i <= idx && i < evs.length; i++) applyEvent(evs[i]);
+        renderLatencyBadges();
         drawDesk();
       };
       scrubber.addEventListener('input', () => renderUpTo(Number(scrubber.value)));

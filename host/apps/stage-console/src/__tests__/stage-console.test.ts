@@ -15,6 +15,10 @@ describe('@luma/stage-console', () => {
     expect(html).not.toMatch(/https?:\/\/(?!127\.0\.0\.1|localhost)/i);
     expect(html).toContain('OFFLINE REPLAY');
     expect(html).toContain('tsk_demo');
+    expect(html).toContain('id="ttfbLatencyBadge"');
+    expect(html).toContain('id="toolRttLatencyBadge"');
+    expect(html).toContain('id="bargeClearLatencyBadge"');
+    expect(html).toContain('id="slowTurnAlertBadge"');
   });
 
   it('serves live HTML and downloadable .lumarec.zst archive over local HTTP server', async () => {

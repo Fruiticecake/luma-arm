@@ -7,6 +7,11 @@ import type {
   VoiceSessionInfo,
   VoiceToolCallEvent,
 } from './provider.js';
+import {
+  VoiceLatencyProfiler,
+  type VoiceLatencyMetricUpdate,
+  type VoiceLatencyProfilerOptions,
+} from './telemetry/voice-latency-profiler.js';
 
 export type ToolHandlerFn = (args: Record<string, unknown>, call: VoiceToolCallEvent) => Promise<unknown> | unknown;
 
@@ -28,6 +33,9 @@ export interface VoiceHubControllerOptions {
   maxPrimaryFailures?: number;
   /** Optional periodic interval (ms) to probe primary recovery while running on fallback. */
   recoveryProbeIntervalMs?: number;
+  /** Optional end-to-end voice latency profiler instance or options. */
+  latencyProfiler?: VoiceLatencyProfiler;
+  latencyProfilerOptions?: VoiceLatencyProfilerOptions;
 }
 
 /**
@@ -37,6 +45,7 @@ export interface VoiceHubControllerOptions {
  */
 export class VoiceHubController extends EventEmitter {
   public readonly audioRouter: AudioRouter;
+  public readonly latencyProfiler: VoiceLatencyProfiler;
   private readonly primary: IVoiceSessionProvider;
   private readonly fallback?: IVoiceSessionProvider;
   private readonly maxPrimaryFailures: number;
@@ -51,15 +60,22 @@ export class VoiceHubController extends EventEmitter {
   private manualDisconnect = false;
   private failoverInFlight: Promise<void> | null = null;
   private recoveryTimer: NodeJS.Timeout | null = null;
+  private measuringDirectFlush = false;
 
   constructor(opts: VoiceHubControllerOptions) {
     super();
     this.primary = opts.primary;
     this.fallback = opts.fallback;
     this.audioRouter = opts.audioRouter;
+    this.latencyProfiler =
+      opts.latencyProfiler ?? new VoiceLatencyProfiler(opts.latencyProfilerOptions);
     this.maxPrimaryFailures = opts.maxPrimaryFailures ?? 1;
     this.recoveryProbeIntervalMs = opts.recoveryProbeIntervalMs ?? 0;
     this.active = opts.primary;
+
+    this.latencyProfiler.on('metrics', (update: VoiceLatencyMetricUpdate) => {
+      this.emit('latency_metrics', update);
+    });
 
     this.attachListeners(this.primary);
     if (this.fallback) {
@@ -91,22 +107,40 @@ export class VoiceHubController extends EventEmitter {
       if (provider === this.active) this.emit('speech_started');
     });
     provider.on('transcript', (evt) => {
-      if (provider === this.active) this.emit('transcript', evt);
+      if (provider !== this.active) return;
+      if (evt.role === 'user') {
+        this.latencyProfiler.markTurnSubmitted('voice_transcript');
+      } else {
+        this.latencyProfiler.markFirstResponsePacket('assistant_transcript');
+      }
+      this.emit('transcript', evt);
     });
     provider.on('audio_chunk', (evt) => {
-      if (provider === this.active) this.emit('audio_chunk', evt);
+      if (provider !== this.active) return;
+      this.latencyProfiler.markFirstResponsePacket('audio_chunk');
+      this.emit('audio_chunk', evt);
     });
     provider.on('audio_done', (evt) => {
       if (provider === this.active) this.emit('audio_done', evt);
     });
     provider.on('barge_in', (evt) => {
-      if (provider === this.active) this.emit('barge_in', evt);
+      if (provider !== this.active) return;
+      if (!this.measuringDirectFlush) {
+        this.latencyProfiler.recordSample(
+          'barge_in_clear_ms',
+          this.audioRouter.lastFlushDurationMs,
+          evt.reason || 'barge_in',
+        );
+      }
+      this.emit('barge_in', evt);
     });
     provider.on('rotated', (info) => {
       if (provider === this.active) this.emit('rotated', info);
     });
     provider.on('tool_call', (call) => {
-      if (provider === this.active) void this.dispatchToolCall(call);
+      if (provider !== this.active) return;
+      this.latencyProfiler.markFirstResponsePacket('tool_call');
+      void this.dispatchToolCall(call);
     });
     provider.on('error', (err) => {
       if (provider === this.primary && !this.usingFallback && !this.manualDisconnect) {
@@ -212,6 +246,7 @@ export class VoiceHubController extends EventEmitter {
   }
 
   private async dispatchToolCall(call: VoiceToolCallEvent): Promise<void> {
+    this.latencyProfiler.markToolStart(call.callId, call.name);
     if (this.toolGuard) {
       const verdict = await this.toolGuard(call);
       if (!verdict.allowed) {
@@ -219,6 +254,7 @@ export class VoiceHubController extends EventEmitter {
           ok: false,
           error: verdict.reason ?? `Tool "${call.name}" blocked by policy guard`,
         };
+        this.latencyProfiler.markToolEnd(call.callId, 'blocked');
         this.active.submitToolResult(call.callId, rejection);
         this.emit('tool_blocked', { call, rejection, reason: verdict.reason });
         return;
@@ -227,6 +263,7 @@ export class VoiceHubController extends EventEmitter {
 
     const handler = this.toolHandlers.get(call.name);
     if (!handler) {
+      this.latencyProfiler.markToolEnd(call.callId, 'error');
       this.active.submitToolResult(call.callId, {
         ok: false,
         error: `No handler registered for tool "${call.name}"`,
@@ -236,9 +273,11 @@ export class VoiceHubController extends EventEmitter {
 
     try {
       const result = await handler(call.args, call);
+      this.latencyProfiler.markToolEnd(call.callId, 'ok');
       this.active.submitToolResult(call.callId, result);
       this.emit('tool_handled', { call, result });
     } catch (err) {
+      this.latencyProfiler.markToolEnd(call.callId, 'error');
       const message = err instanceof Error ? err.message : String(err);
       this.active.submitToolResult(call.callId, { ok: false, error: message });
       this.emit('tool_error', { call, error: message });
@@ -297,6 +336,7 @@ export class VoiceHubController extends EventEmitter {
   public sendUserText(text: string): void {
     const clean = text.trim();
     if (!clean) return;
+    this.latencyProfiler.markTurnSubmitted('user_text');
     if (typeof this.active.sendUserText === 'function') {
       this.active.sendUserText(clean);
       // CascadedVoiceProvider emits its own user transcript inside handleUserText;
@@ -311,7 +351,16 @@ export class VoiceHubController extends EventEmitter {
   }
 
   public flushPlayback(reason = 'barge_in') {
-    return this.active.flushPlayback(reason);
+    this.measuringDirectFlush = true;
+    try {
+      const { result } = this.latencyProfiler.measureFlush(
+        () => this.active.flushPlayback(reason),
+        reason,
+      );
+      return result;
+    } finally {
+      this.measuringDirectFlush = false;
+    }
   }
 
   public async disconnect(): Promise<void> {

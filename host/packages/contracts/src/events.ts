@@ -25,6 +25,37 @@ export type VisualDeltaTriggerReason =
   | 'object_disappeared'
   | 'skill_key_state';
 
+export type VoiceLatencyMetricKind = 'ttfb_ms' | 'tool_rtt_ms' | 'barge_in_clear_ms';
+
+export interface VoiceLatencyPercentileSummary {
+  count: number;
+  lastMs: number | null;
+  p50Ms: number | null;
+  p95Ms: number | null;
+  minMs: number | null;
+  maxMs: number | null;
+  warnThresholdMs: number;
+  exceededWarn: boolean;
+}
+
+export interface VoiceLatencySlowAlert {
+  metric: VoiceLatencyMetricKind;
+  valueMs: number;
+  thresholdMs: number;
+  label?: string;
+  timestampMs: number;
+}
+
+export interface VoiceLatencyMetricsSnapshot {
+  windowSize: number;
+  ttfb: VoiceLatencyPercentileSummary;
+  toolRtt: VoiceLatencyPercentileSummary;
+  bargeInClear: VoiceLatencyPercentileSummary;
+  lastSlowAlert: VoiceLatencySlowAlert | null;
+  health: 'ok' | 'warn' | 'danger';
+  timestampMs: number;
+}
+
 export interface SkydiveAnnotationItem {
   id: string;
   shape: SkydiveAnnotationShape;
@@ -173,4 +204,12 @@ export type DualBrainEvent =
       skillState?: string;
       jpegBytes: number;
       timestampMs: number;
+    }
+  | {
+      type: 'voice.latency_metrics';
+      metricUpdated: VoiceLatencyMetricKind;
+      sampleMs: number;
+      label?: string;
+      slowTurn: boolean;
+      snapshot: VoiceLatencyMetricsSnapshot;
     };

@@ -30,6 +30,7 @@ export interface FlushPlaybackResult {
   turnId: string;
   playedAudioMs: number;
   flushedChunks: number;
+  flushDurationMs?: number;
 }
 
 /**
@@ -88,6 +89,7 @@ export class AudioRouter extends EventEmitter {
   private playedAudioMs = 0;
   private wakeWindowUntilMs = 0;
   private bufferedChunks: Array<{ meta: DownlinkChunkMeta; pcm: Uint8Array }> = [];
+  private latestFlushDurationMs = 0;
 
   constructor(opts: AudioRouterOptions) {
     super();
@@ -226,19 +228,27 @@ export class AudioRouter extends EventEmitter {
     return this.playedAudioMs;
   }
 
+  public get lastFlushDurationMs(): number {
+    return this.latestFlushDurationMs;
+  }
+
   /**
    * Immediately flushes buffered downlink audio (< 20ms) on semantic barge-in or emergency stop.
    */
   public flushPlayback(): FlushPlaybackResult {
+    const t0 = performance.now();
     const flushedChunks = this.bufferedChunks.length;
     this.bufferedChunks.length = 0;
     const sink = this.sinks.get(this.mode) ?? this.defaultSink;
     sink.clear();
+    const flushDurationMs = Math.round(Math.max(0, performance.now() - t0) * 100) / 100;
+    this.latestFlushDurationMs = flushDurationMs;
     const result: FlushPlaybackResult = {
       runId: this.activeRunId,
       turnId: this.activeTurnId,
       playedAudioMs: Math.round(this.playedAudioMs),
       flushedChunks,
+      flushDurationMs,
     };
     this.emit('flushed', result);
     return result;

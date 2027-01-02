@@ -11,3 +11,4 @@ export * from './annotation-engine.js';
 export * from './multimodal-omnibox.js';
 export * from './visual-context-streamer.js';
 export * from './audio/browser-headset-endpoint.js';
+export * from './telemetry/voice-latency-profiler.js';

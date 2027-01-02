@@ -843,6 +843,17 @@ export class DualBrainOrchestrator extends EventEmitter {
       });
     });
 
+    this.voiceHub.on('latency_metrics', (update) => {
+      this.emitDualEvent({
+        type: 'voice.latency_metrics',
+        metricUpdated: update.metricUpdated,
+        sampleMs: update.sampleMs,
+        label: update.label,
+        slowTurn: update.slowTurn,
+        snapshot: update.snapshot,
+      });
+    });
+
     this.orchBridge.on('task:status', (evt: OrchBridgeTaskEvent) => {
       const mappedStatus =
         evt.status === 'retrying' || evt.status === 'cancelled'
