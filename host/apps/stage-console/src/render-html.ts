@@ -130,16 +130,18 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
     </section>
     <section>
       <h2>
-        <span>3. Desk Spatiotemporal Memory &amp; AR HUD</span>
+        <span>3. Desk Twin 2D Radar &amp; AR HUD</span>
         <span>
+          <span id="radarSafetyBadge" class="badge ok">TCP R=180mm Yaw=0° [OK]</span>
           <span id="deskCount">0 objects</span>
+          <span id="keepOutBadge" class="badge">Fence: 0</span>
           <span id="annotationCountBadge" class="badge">AR: 0</span>
           <span id="visualPushBadge" class="badge">VLM: 0</span>
           ${offline ? '' : '<button id="clearAnnotationsBtn" style="margin-left:6px;padding:2px 7px;font-size:11px;">清空标注</button>'}
         </span>
       </h2>
       <div class="hud-stage">
-        <canvas id="deskCanvas" width="480" height="240"></canvas>
+        <canvas id="deskCanvas" width="560" height="300"></canvas>
         <div id="deskStepCards" class="ar-step-layer"></div>
       </div>
     </section>
@@ -171,12 +173,37 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
   <script>
     const EMBEDDED_ARCHIVE = ${archiveJson};
     const COLOR_MAP = { accent: '#4cc9f0', ok: '#3ddc97', warn: '#ffb703', danger: '#ff5c77' };
-    const state = { barge: 0, blocks: 0, tasks: {}, objects: {}, annotations: {}, epoch: 0, skydiveMode: '${initialMode}', overrideActive: false, visualPushes: 0, latency: null };
+    const RADAR_LIMITS = { lowTorqueRadiusMm: 250, maxReachRadiusMm: 420, yawMinDeg: -115, yawMaxDeg: 28, yawWarnMarginDeg: 4, zMinFloorMm: 60, maxTrailPoints: 120, minTrailStepMm: 1.5 };
+    const RADAR_BOUNDS = { viewXMinMm: -135, viewXMaxMm: 445, viewYMinMm: -300, viewYMaxMm: 380, paddingPx: 16 };
+    const DROP_SLOTS = [
+      { id: 'slot_0', label: 'Slot A', x_mm: 300, y_mm: -20, radius_mm: 35 },
+      { id: 'slot_1', label: 'Slot B', x_mm: 300, y_mm: 70, radius_mm: 35 },
+    ];
+    const state = {
+      barge: 0,
+      blocks: 0,
+      tasks: {},
+      objects: {},
+      annotations: {},
+      keepOutZones: {},
+      gripperPose: { x_mm: 180, y_mm: 0, z_mm: 180, pitch_deg: -45, roll_deg: 0, claw_deg: 25 },
+      lampPose: { x_mm: 120, y_mm: 0, z_mm: 240, pitch_deg: -45, roll_deg: 0, claw_deg: 25 },
+      holdingObject: false,
+      spotlight: { active: false, x_mm: 220, y_mm: 0, light_pct: 0, cone_radius_mm: 70 },
+      tcpTrail: [],
+      epoch: 0,
+      skydiveMode: '${initialMode}',
+      overrideActive: false,
+      visualPushes: 0,
+      latency: null,
+    };
     const voiceLog = document.getElementById('voiceLog');
     const ttfbLatencyBadge = document.getElementById('ttfbLatencyBadge');
     const toolRttLatencyBadge = document.getElementById('toolRttLatencyBadge');
     const bargeClearLatencyBadge = document.getElementById('bargeClearLatencyBadge');
     const slowTurnAlertBadge = document.getElementById('slowTurnAlertBadge');
+    const radarSafetyBadge = document.getElementById('radarSafetyBadge');
+    const keepOutBadge = document.getElementById('keepOutBadge');
     const orchList = document.getElementById('orchList');
     const safetyLog = document.getElementById('safetyLog');
     const skydiveBadge = document.getElementById('skydiveModeBadge');
@@ -257,45 +284,327 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       }).join('');
     }
 
-    function drawDesk() {
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.lineWidth = 1;
-      ctx.strokeStyle = '#243146';
-      ctx.strokeRect(20, 20, canvas.width - 40, canvas.height - 40);
+    function computeRadarViewport() {
+      const xSpan = RADAR_BOUNDS.viewXMaxMm - RADAR_BOUNDS.viewXMinMm;
+      const ySpan = RADAR_BOUNDS.viewYMaxMm - RADAR_BOUNDS.viewYMinMm;
+      const usableW = Math.max(32, canvas.width - RADAR_BOUNDS.paddingPx * 2);
+      const usableH = Math.max(32, canvas.height - RADAR_BOUNDS.paddingPx * 2);
+      const pxPerMm = Math.min(usableW / ySpan, usableH / xSpan);
+      const leftMargin = (canvas.width - ySpan * pxPerMm) * 0.5;
+      const topMargin = (canvas.height - xSpan * pxPerMm) * 0.5;
+      return {
+        pxPerMm,
+        originX: leftMargin + RADAR_BOUNDS.viewYMaxMm * pxPerMm,
+        originY: topMargin + RADAR_BOUNDS.viewXMaxMm * pxPerMm,
+      };
+    }
 
-      Object.values(state.objects).forEach((o) => {
-        const px = 40 + ((o.x_mm - 80) / 340) * (canvas.width - 80);
-        const py = canvas.height / 2 - (o.y_mm / 260) * (canvas.height / 2 - 28);
-        ctx.fillStyle = o.present === false ? '#ffb703' : '#4cc9f0';
-        ctx.beginPath(); ctx.arc(px, py, 8, 0, Math.PI * 2); ctx.fill();
-        ctx.fillStyle = '#e6edf7'; ctx.font = '12px sans-serif';
-        ctx.fillText(o.label + ' (' + Math.round(o.x_mm) + ',' + Math.round(o.y_mm) + ')', px + 12, py + 4);
+    function mmToRadarPx(vp, xMm, yMm) {
+      return {
+        x: vp.originX - Number(yMm || 0) * vp.pxPerMm,
+        y: vp.originY - Number(xMm || 0) * vp.pxPerMm,
+      };
+    }
+
+    function yawDegToRad(yawDeg) {
+      return (yawDeg * Math.PI) / 180 - Math.PI * 0.5;
+    }
+
+    function computeYawDeg(xMm, yMm) {
+      if (Math.abs(xMm) < 1e-6 && Math.abs(yMm) < 1e-6) return 0;
+      return (Math.atan2(-yMm, xMm) * 180) / Math.PI;
+    }
+
+    function evaluateTcpSafety(gp) {
+      const rMm = Math.hypot(gp.x_mm, gp.y_mm);
+      const yawDeg = computeYawDeg(gp.x_mm, gp.y_mm);
+      let level = 'ok';
+      const promote = (lv) => { if (lv === 'danger') level = 'danger'; else if (level === 'ok') level = 'warn'; };
+      if (rMm > RADAR_LIMITS.maxReachRadiusMm) promote('danger');
+      else if (rMm > RADAR_LIMITS.lowTorqueRadiusMm) promote('warn');
+      if (rMm > 1e-3) {
+        if (yawDeg > RADAR_LIMITS.yawMaxDeg || yawDeg < RADAR_LIMITS.yawMinDeg) promote('danger');
+        else if (yawDeg >= RADAR_LIMITS.yawMaxDeg - RADAR_LIMITS.yawWarnMarginDeg || yawDeg <= RADAR_LIMITS.yawMinDeg + RADAR_LIMITS.yawWarnMarginDeg) promote('warn');
+      }
+      if (gp.z_mm < RADAR_LIMITS.zMinFloorMm) promote('danger');
+      else if (gp.z_mm < RADAR_LIMITS.zMinFloorMm + 15) promote('warn');
+
+      const zones = Object.values(state.keepOutZones);
+      for (let i = 0; i < zones.length; i++) {
+        const z = zones[i];
+        if (z.kind === 'circle' && Math.hypot(gp.x_mm - z.x_mm, gp.y_mm - z.y_mm) <= z.radius_mm) {
+          promote('danger');
+          break;
+        }
+        if (z.kind === 'rect' && gp.x_mm >= Math.min(z.x_min_mm, z.x_max_mm) && gp.x_mm <= Math.max(z.x_min_mm, z.x_max_mm) && gp.y_mm >= Math.min(z.y_min_mm, z.y_max_mm) && gp.y_mm <= Math.max(z.y_min_mm, z.y_max_mm)) {
+          promote('danger');
+          break;
+        }
+      }
+      return { level, rMm, yawDeg };
+    }
+
+    function pushTcpTrail(gp, tsMs) {
+      const n = state.tcpTrail.length;
+      if (n > 0) {
+        const prev = state.tcpTrail[n - 1];
+        const dist = Math.hypot(gp.x_mm - prev.x_mm, gp.y_mm - prev.y_mm, gp.z_mm - prev.z_mm);
+        if (dist < RADAR_LIMITS.minTrailStepMm && prev.holding === state.holdingObject) return;
+      }
+      state.tcpTrail.push({ x_mm: gp.x_mm, y_mm: gp.y_mm, z_mm: gp.z_mm, ts_ms: tsMs || Date.now(), holding: state.holdingObject });
+      if (state.tcpTrail.length > RADAR_LIMITS.maxTrailPoints) {
+        state.tcpTrail.shift();
+      }
+    }
+
+    function applyZoneMutation(rawArgs) {
+      if (!rawArgs || typeof rawArgs !== 'object') return;
+      const action = String(rawArgs.action || 'add').toLowerCase();
+      if (action === 'clear' || action === 'clear_all') { state.keepOutZones = {}; return; }
+      const id = String(rawArgs.zone_id || rawArgs.id || rawArgs.name || ('zone_' + (Object.keys(state.keepOutZones).length + 1)));
+      if (action === 'remove' || action === 'delete') { delete state.keepOutZones[id]; return; }
+      const shape = String(rawArgs.shape || rawArgs.kind || '').toLowerCase();
+      const label = typeof rawArgs.label === 'string' ? rawArgs.label : id;
+      if (shape === 'rect' || shape === 'rectangle' || typeof rawArgs.x_min_mm === 'number' || typeof rawArgs.width_mm === 'number') {
+        if (typeof rawArgs.x_min_mm === 'number' && typeof rawArgs.x_max_mm === 'number') {
+          state.keepOutZones[id] = { id, kind: 'rect', x_min_mm: Number(rawArgs.x_min_mm), x_max_mm: Number(rawArgs.x_max_mm), y_min_mm: Number(rawArgs.y_min_mm ?? -50), y_max_mm: Number(rawArgs.y_max_mm ?? 50), label };
+        } else {
+          const cx = Number(rawArgs.x_mm ?? rawArgs.center_x_mm ?? 240);
+          const cy = Number(rawArgs.y_mm ?? rawArgs.center_y_mm ?? 0);
+          const hw = Math.abs(Number(rawArgs.width_mm ?? 80)) * 0.5;
+          const hh = Math.abs(Number(rawArgs.height_mm ?? 80)) * 0.5;
+          state.keepOutZones[id] = { id, kind: 'rect', x_min_mm: cx - hw, x_max_mm: cx + hw, y_min_mm: cy - hh, y_max_mm: cy + hh, label };
+        }
+      } else {
+        state.keepOutZones[id] = { id, kind: 'circle', x_mm: Number(rawArgs.x_mm ?? rawArgs.center_x_mm ?? 240), y_mm: Number(rawArgs.y_mm ?? rawArgs.center_y_mm ?? 0), radius_mm: Math.max(5, Number(rawArgs.radius_mm ?? 45)), label };
+      }
+    }
+
+    function annotationAnchorPx(vp, a) {
+      if (typeof a.x_mm === 'number' && typeof a.y_mm === 'number') {
+        return mmToRadarPx(vp, a.x_mm, a.y_mm);
+      }
+      return normToCanvas(a.u_norm, a.v_norm);
+    }
+
+    function drawDesk() {
+      const vp = computeRadarViewport();
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      const safety = evaluateTcpSafety(state.gripperPose);
+      if (radarSafetyBadge) {
+        const tag = safety.level === 'danger' ? 'VIOLATION' : (safety.level === 'warn' ? 'WARN' : 'OK');
+        radarSafetyBadge.textContent = 'TCP R=' + Math.round(safety.rMm) + 'mm Yaw=' + Math.round(safety.yawDeg) + '° [' + tag + ']';
+        radarSafetyBadge.className = 'badge ' + safety.level;
+      }
+      const zonesList = Object.values(state.keepOutZones);
+      if (keepOutBadge) {
+        keepOutBadge.textContent = 'Fence: ' + zonesList.length;
+        keepOutBadge.className = zonesList.length > 0 ? 'badge warn' : 'badge';
+      }
+
+      const startRad = yawDegToRad(RADAR_LIMITS.yawMinDeg);
+      const endRad = yawDegToRad(RADAR_LIMITS.yawMaxDeg);
+      const rLowPx = RADAR_LIMITS.lowTorqueRadiusMm * vp.pxPerMm;
+      const rMaxPx = RADAR_LIMITS.maxReachRadiusMm * vp.pxPerMm;
+
+      // 1. Forbidden yaw dead-zone shading outside [-115°, +28°]
+      ctx.save();
+      ctx.fillStyle = 'rgba(255, 92, 119, 0.07)';
+      ctx.beginPath();
+      ctx.moveTo(vp.originX, vp.originY);
+      ctx.arc(vp.originX, vp.originY, rMaxPx, endRad, startRad, false);
+      ctx.closePath();
+      ctx.fill();
+
+      // 2. Allowed max-reach workspace sector (R <= 420mm, [-115°, +28°])
+      ctx.fillStyle = 'rgba(76, 201, 240, 0.04)';
+      ctx.strokeStyle = '#263850';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(vp.originX, vp.originY);
+      ctx.arc(vp.originX, vp.originY, rMaxPx, startRad, endRad, false);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // 3. Concentric millimeter range rings (150mm, 250mm low-torque comfort ring, 350mm)
+      [150, 350].forEach((rMm) => {
+        ctx.strokeStyle = 'rgba(36, 49, 70, 0.65)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(vp.originX, vp.originY, rMm * vp.pxPerMm, startRad, endRad, false);
+        ctx.stroke();
       });
 
-      // Draw spatial AR annotations (circle / arrow / bbox)
+      // R <= 250mm low-torque comfort ring
+      ctx.strokeStyle = 'rgba(61, 220, 151, 0.72)';
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.arc(vp.originX, vp.originY, rLowPx, startRad, endRad, false);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Coordinate crosshairs (+X forward up, +Y left / -Y right)
+      ctx.strokeStyle = 'rgba(36, 49, 70, 0.8)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(vp.originX, vp.originY + 35 * vp.pxPerMm);
+      ctx.lineTo(vp.originX, vp.originY - rMaxPx);
+      ctx.moveTo(vp.originX - rMaxPx * 0.9, vp.originY);
+      ctx.lineTo(vp.originX + rMaxPx * 0.7, vp.originY);
+      ctx.stroke();
+
+      // 4. [-115°, +28°] Base Yaw Safety Walls
+      const yawViolated = safety.rMm > 1e-3 && (safety.yawDeg > RADAR_LIMITS.yawMaxDeg || safety.yawDeg < RADAR_LIMITS.yawMinDeg);
+      const minWallPt = {
+        x: vp.originX + Math.cos(startRad) * rMaxPx,
+        y: vp.originY + Math.sin(startRad) * rMaxPx,
+      };
+      const maxWallPt = {
+        x: vp.originX + Math.cos(endRad) * rMaxPx,
+        y: vp.originY + Math.sin(endRad) * rMaxPx,
+      };
+      ctx.strokeStyle = yawViolated ? '#ff5c77' : 'rgba(255, 183, 3, 0.85)';
+      ctx.lineWidth = yawViolated ? 2.6 : 1.8;
+      ctx.beginPath();
+      ctx.moveTo(vp.originX, vp.originY);
+      ctx.lineTo(minWallPt.x, minWallPt.y);
+      ctx.moveTo(vp.originX, vp.originY);
+      ctx.lineTo(maxWallPt.x, maxWallPt.y);
+      ctx.stroke();
+
+      ctx.font = '10px sans-serif';
+      ctx.fillStyle = '#8fa3be';
+      ctx.fillText('+X 420mm', vp.originX + 5, Math.max(12, vp.originY - rMaxPx + 10));
+      ctx.fillStyle = '#3ddc97';
+      ctx.fillText('R<=250mm 低力矩圈', vp.originX - 92, vp.originY - rLowPx - 4);
+      ctx.fillStyle = yawViolated ? '#ff5c77' : '#ffb703';
+      ctx.fillText('+28° Wall', maxWallPt.x + 4, maxWallPt.y + 10);
+      ctx.fillText('-115° Wall', Math.max(6, minWallPt.x - 52), Math.min(canvas.height - 6, minWallPt.y + 12));
+
+      // 5. Drop-zone slots
+      DROP_SLOTS.forEach((slot) => {
+        const sp = mmToRadarPx(vp, slot.x_mm, slot.y_mm);
+        const sr = slot.radius_mm * vp.pxPerMm;
+        ctx.strokeStyle = 'rgba(143, 163, 190, 0.45)';
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, sr, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = 'rgba(143, 163, 190, 0.7)';
+        ctx.font = '9px sans-serif';
+        ctx.fillText(slot.label, sp.x - 14, sp.y - sr - 3);
+      });
+
+      // 6. Dynamic Virtual Keep-Out Zones (F29 define_desk_zone)
+      zonesList.forEach((z) => {
+        ctx.fillStyle = 'rgba(255, 92, 119, 0.18)';
+        ctx.strokeStyle = '#ff5c77';
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash([4, 3]);
+        if (z.kind === 'circle') {
+          const zp = mmToRadarPx(vp, z.x_mm, z.y_mm);
+          const zr = z.radius_mm * vp.pxPerMm;
+          ctx.beginPath();
+          ctx.arc(zp.x, zp.y, zr, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = '#ff5c77';
+          ctx.font = 'bold 10px sans-serif';
+          ctx.fillText('⛔ ' + (z.label || z.id), zp.x - zr, zp.y - zr - 4);
+        } else {
+          const pTopLeft = mmToRadarPx(vp, Math.max(z.x_min_mm, z.x_max_mm), Math.max(z.y_min_mm, z.y_max_mm));
+          const pBotRight = mmToRadarPx(vp, Math.min(z.x_min_mm, z.x_max_mm), Math.min(z.y_min_mm, z.y_max_mm));
+          const rw = Math.max(4, pBotRight.x - pTopLeft.x);
+          const rh = Math.max(4, pBotRight.y - pTopLeft.y);
+          ctx.fillRect(pTopLeft.x, pTopLeft.y, rw, rh);
+          ctx.strokeRect(pTopLeft.x, pTopLeft.y, rw, rh);
+          ctx.setLineDash([]);
+          ctx.fillStyle = '#ff5c77';
+          ctx.font = 'bold 10px sans-serif';
+          ctx.fillText('⛔ ' + (z.label || z.id), pTopLeft.x + 2, Math.max(12, pTopLeft.y - 4));
+        }
+      });
+
+      // 7. Virtual Spotlight Projection Cone
+      if (state.spotlight.active && state.spotlight.light_pct > 0) {
+        const srcPx = mmToRadarPx(vp, state.lampPose.x_mm || 0, state.lampPose.y_mm || 0);
+        const tgtPx = mmToRadarPx(vp, state.spotlight.x_mm, state.spotlight.y_mm);
+        const coneR = Math.max(8, (state.spotlight.cone_radius_mm || 70) * vp.pxPerMm);
+        const ang = Math.atan2(tgtPx.y - srcPx.y, tgtPx.x - srcPx.x) + Math.PI * 0.5;
+        const alpha = Math.min(0.32, 0.1 + (state.spotlight.light_pct / 100) * 0.22);
+        ctx.fillStyle = 'rgba(255, 209, 102, ' + alpha.toFixed(2) + ')';
+        ctx.beginPath();
+        ctx.moveTo(srcPx.x, srcPx.y);
+        ctx.lineTo(tgtPx.x + Math.cos(ang) * coneR, tgtPx.y + Math.sin(ang) * coneR);
+        ctx.lineTo(tgtPx.x - Math.cos(ang) * coneR, tgtPx.y - Math.sin(ang) * coneR);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255, 209, 102, 0.75)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(tgtPx.x, tgtPx.y, coneR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      // 8. Desktop Objects (Orange & Blue Bottles, Toppled / Missing Indicators)
+      Object.values(state.objects).forEach((o) => {
+        const op = mmToRadarPx(vp, o.x_mm, o.y_mm);
+        const isOrange = String(o.label || '').toLowerCase().indexOf('orange') !== -1;
+        const baseColor = o.present === false ? '#8fa3be' : (isOrange ? '#ff8c42' : '#4cc9f0');
+        const rPx = Math.max(6, (o.radius_mm || 28) * vp.pxPerMm * 0.45);
+        ctx.strokeStyle = baseColor;
+        ctx.fillStyle = baseColor;
+        ctx.lineWidth = 2;
+        if (o.present === false) {
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath(); ctx.arc(op.x, op.y, rPx, 0, Math.PI * 2); ctx.stroke();
+          ctx.setLineDash([]);
+        } else if (o.toppled) {
+          ctx.beginPath();
+          ctx.ellipse(op.x, op.y, rPx * 1.9, rPx * 0.85, 0, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          ctx.beginPath(); ctx.arc(op.x, op.y, rPx, 0, Math.PI * 2); ctx.fill();
+        }
+        ctx.fillStyle = '#e6edf7';
+        ctx.font = '11px sans-serif';
+        const suffix = o.present === false ? ' [gone]' : (o.toppled ? ' [toppled]' : '');
+        ctx.fillText(o.label + ' (' + Math.round(o.x_mm) + ',' + Math.round(o.y_mm) + ')' + suffix, op.x + rPx + 5, op.y + 4);
+      });
+
+      // 9. Spatial AR Annotations (circle / arrow / bbox)
       Object.values(state.annotations).forEach((a) => {
         if (a.surface === 'code') return;
         const col = COLOR_MAP[a.color] || COLOR_MAP.accent;
-        const p1 = normToCanvas(a.u_norm, a.v_norm);
+        const p1 = annotationAnchorPx(vp, a);
         ctx.save();
         if (a.shape === 'circle') {
           const rPx = Math.max(12, (a.radius_norm || 0.075) * canvas.height);
           ctx.strokeStyle = col;
-          ctx.lineWidth = 2.5;
+          ctx.lineWidth = 2.4;
           ctx.beginPath();
           ctx.arc(p1.x, p1.y, rPx, 0, Math.PI * 2);
           ctx.stroke();
           if (a.label) {
             ctx.fillStyle = col;
-            ctx.font = 'bold 12px sans-serif';
-            ctx.fillText(a.label, p1.x + rPx + 6, p1.y + 4);
+            ctx.font = 'bold 11px sans-serif';
+            ctx.fillText(a.label, p1.x + rPx + 5, p1.y + 4);
           }
         } else if (a.shape === 'arrow') {
-          const p2 = normToCanvas(a.to_u_norm ?? (a.u_norm + 0.12), a.to_v_norm ?? (a.v_norm - 0.08));
+          const p2 = (typeof a.to_x_mm === 'number' && typeof a.to_y_mm === 'number')
+            ? mmToRadarPx(vp, a.to_x_mm, a.to_y_mm)
+            : normToCanvas(a.to_u_norm ?? (a.u_norm + 0.12), a.to_v_norm ?? (a.v_norm - 0.08));
           drawArrow(p1.x, p1.y, p2.x, p2.y, col);
           if (a.label) {
             ctx.fillStyle = col;
-            ctx.font = 'bold 12px sans-serif';
+            ctx.font = 'bold 11px sans-serif';
             ctx.fillText(a.label, p1.x + 6, p1.y - 6);
           }
         } else if (a.shape === 'bbox') {
@@ -315,6 +624,58 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
         ctx.restore();
       });
 
+      // 10. Bounded TCP Historical Trajectory Trail
+      if (state.tcpTrail.length > 1) {
+        for (let i = 1; i < state.tcpTrail.length; i++) {
+          const pt0 = mmToRadarPx(vp, state.tcpTrail[i - 1].x_mm, state.tcpTrail[i - 1].y_mm);
+          const pt1 = mmToRadarPx(vp, state.tcpTrail[i].x_mm, state.tcpTrail[i].y_mm);
+          const alpha = 0.18 + (i / state.tcpTrail.length) * 0.72;
+          ctx.strokeStyle = state.tcpTrail[i].holding
+            ? ('rgba(61, 220, 151, ' + alpha.toFixed(2) + ')')
+            : ('rgba(76, 201, 240, ' + alpha.toFixed(2) + ')');
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(pt0.x, pt0.y);
+          ctx.lineTo(pt1.x, pt1.y);
+          ctx.stroke();
+        }
+      }
+
+      // 11. Base Origin (0, 0) & Current Gripper TCP Reticle
+      ctx.fillStyle = '#1c2738';
+      ctx.strokeStyle = '#8fa3be';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(vp.originX, vp.originY, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#8fa3be';
+      ctx.font = 'bold 10px sans-serif';
+      ctx.fillText('BASE (0,0)', vp.originX - 26, vp.originY + 19);
+
+      const tcpPx = mmToRadarPx(vp, state.gripperPose.x_mm, state.gripperPose.y_mm);
+      const tcpColor = safety.level === 'danger' ? '#ff5c77' : (state.holdingObject ? '#3ddc97' : (safety.level === 'warn' ? '#ffb703' : '#4cc9f0'));
+      ctx.strokeStyle = 'rgba(230, 237, 247, 0.35)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(vp.originX, vp.originY);
+      ctx.lineTo(tcpPx.x, tcpPx.y);
+      ctx.stroke();
+
+      ctx.strokeStyle = tcpColor;
+      ctx.fillStyle = tcpColor;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(tcpPx.x, tcpPx.y, 6, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(tcpPx.x - 9, tcpPx.y); ctx.lineTo(tcpPx.x + 9, tcpPx.y);
+      ctx.moveTo(tcpPx.x, tcpPx.y - 9); ctx.lineTo(tcpPx.x, tcpPx.y + 9);
+      ctx.stroke();
+      ctx.font = 'bold 10px sans-serif';
+      ctx.fillText('TCP Z=' + Math.round(state.gripperPose.z_mm) + (state.holdingObject ? ' [HOLD]' : ''), tcpPx.x + 10, tcpPx.y - 6);
+
+      ctx.restore();
       document.getElementById('deskCount').textContent = Object.keys(state.objects).length + ' objects';
       renderStepOverlays();
     }
@@ -405,8 +766,70 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
         ).join('');
         document.getElementById('orchCount').textContent = Object.keys(state.tasks).length + ' tasks';
       }
-      if (evt.kind === 'telemetry' && evt.payload && Array.isArray(evt.payload.items)) {
-        evt.payload.items.forEach((o) => { state.objects[o.label] = o; });
+      if (evt.kind === 'telemetry' && evt.payload) {
+        let needsRadarRedraw = false;
+        if (Array.isArray(evt.payload.items)) {
+          evt.payload.items.forEach((o) => { state.objects[o.label] = o; });
+          needsRadarRedraw = true;
+        }
+        if (typeof evt.payload.holding_object === 'boolean') {
+          state.holdingObject = evt.payload.holding_object;
+          needsRadarRedraw = true;
+        }
+        if (evt.payload.gripper_pose && typeof evt.payload.gripper_pose === 'object') {
+          state.gripperPose = Object.assign({}, state.gripperPose, evt.payload.gripper_pose);
+          pushTcpTrail(state.gripperPose, evt.ts_ms);
+          needsRadarRedraw = true;
+        }
+        if (evt.payload.lamp_pose && typeof evt.payload.lamp_pose === 'object') {
+          state.lampPose = Object.assign({}, state.lampPose, evt.payload.lamp_pose);
+          needsRadarRedraw = true;
+        }
+        if (typeof evt.payload.light_percent === 'number') {
+          state.spotlight.light_pct = evt.payload.light_percent;
+          state.spotlight.active = evt.payload.light_percent > 0;
+          needsRadarRedraw = true;
+        }
+        if (evt.payload.kind === 'spotlight_point') {
+          state.spotlight = {
+            active: Number(evt.payload.light_pct ?? 85) > 0,
+            x_mm: Number(evt.payload.x_mm ?? state.spotlight.x_mm),
+            y_mm: Number(evt.payload.y_mm ?? state.spotlight.y_mm),
+            light_pct: Number(evt.payload.light_pct ?? 85),
+            cone_radius_mm: 70,
+          };
+          needsRadarRedraw = true;
+        }
+        if (Array.isArray(evt.payload.keep_out_zones)) {
+          state.keepOutZones = {};
+          evt.payload.keep_out_zones.forEach((z) => applyZoneMutation(Object.assign({ action: 'add' }, z)));
+          needsRadarRedraw = true;
+        }
+        if (typeof evt.payload.epoch === 'number') {
+          state.epoch = evt.payload.epoch;
+          const eb = document.getElementById('epochBadge');
+          if (eb) eb.textContent = 'epoch ' + state.epoch;
+        }
+        if (needsRadarRedraw) drawDesk();
+      }
+      const invokedTool = String(evt.key || p.toolName || '');
+      const invokedArgs = (p.args && typeof p.args === 'object') ? p.args : p;
+      if (invokedTool === 'spotlight_point') {
+        const pct = Number(invokedArgs.light_pct ?? 85);
+        state.spotlight = {
+          active: pct > 0,
+          x_mm: Number(invokedArgs.x_mm ?? state.spotlight.x_mm),
+          y_mm: Number(invokedArgs.y_mm ?? state.spotlight.y_mm),
+          light_pct: pct,
+          cone_radius_mm: Number(invokedArgs.cone_radius_mm ?? 70),
+        };
+        drawDesk();
+      } else if (invokedTool === 'define_desk_zone') {
+        applyZoneMutation(invokedArgs);
+        drawDesk();
+      } else if (p.type === 'embodied.cue' && p.gesture === 'lamp_set' && typeof p.light_pct === 'number') {
+        state.spotlight.light_pct = p.light_pct;
+        state.spotlight.active = p.light_pct > 0;
         drawDesk();
       }
       if (p.type === 'skydive.mode_changed' && (p.mode === 'guidance' || p.mode === 'execution')) {
@@ -417,7 +840,10 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       if (p.type === 'skydive.human_override') {
         state.overrideActive = true;
         state.skydiveMode = 'guidance';
+        state.spotlight.light_pct = 0;
+        state.spotlight.active = false;
         renderSkydiveBadge();
+        drawDesk();
         const div = document.createElement('div');
         div.textContent = 'HUMAN-OVERRIDE [' + (p.source || 'esc') + ']: ' + (p.elapsedMs ?? 0) + 'ms | claw_preserved=' + Boolean(p.preserveClaw);
         safetyLog.prepend(div);
@@ -551,6 +977,12 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       state.tasks = {};
       state.objects = {};
       state.annotations = {};
+      state.keepOutZones = {};
+      state.gripperPose = { x_mm: 180, y_mm: 0, z_mm: 180, pitch_deg: -45, roll_deg: 0, claw_deg: 25 };
+      state.lampPose = { x_mm: 120, y_mm: 0, z_mm: 240, pitch_deg: -45, roll_deg: 0, claw_deg: 25 };
+      state.holdingObject = false;
+      state.spotlight = { active: false, x_mm: 220, y_mm: 0, light_pct: 0, cone_radius_mm: 70 };
+      state.tcpTrail = [];
       state.latency = null;
       state.visualPushes = 0;
       state.overrideActive = false;

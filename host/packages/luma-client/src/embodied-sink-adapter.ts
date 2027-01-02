@@ -1,5 +1,6 @@
 import {
   ZENOH_KEYS,
+  type ArmStateMsg,
   type DeskObjectsMsg,
   type EmbodiedCueCommand,
   type SceneStateMsg,
@@ -11,6 +12,7 @@ export interface TelemetrySinkTarget {
   ingestDeskObjects(msg: DeskObjectsMsg): void;
   ingestSceneState(msg: SceneStateMsg): void;
   ingestSkillEvent?(evt: SkillDomainEvent): void;
+  ingestArmState?(msg: ArmStateMsg): void;
 }
 
 /**
@@ -40,6 +42,13 @@ export class LumaClientEmbodiedSink {
       this.unsubs.push(
         this.client.subscribeJsonTelemetry<SkillDomainEvent>(ZENOH_KEYS.skillEvent, (evt) => {
           target.ingestSkillEvent?.(evt);
+        }),
+      );
+    }
+    if (typeof target.ingestArmState === 'function') {
+      this.unsubs.push(
+        this.client.subscribeJsonTelemetry<ArmStateMsg>(ZENOH_KEYS.armState, (msg) => {
+          target.ingestArmState?.(msg);
         }),
       );
     }
