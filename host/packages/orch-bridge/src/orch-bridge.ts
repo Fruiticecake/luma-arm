@@ -18,12 +18,23 @@ import {
 import { ScopeLockManager } from './scope-lock.js';
 import { Win32AdapterWrapper } from './win32-adapter.js';
 import { wrapProcessManagerForWin32 } from './win32-silent-spawn.js';
+import {
+  probeAndSeedDevWorkers,
+  resolveVoiceWorkerPreference,
+  selectOnlineWorkerForDispatch,
+  type DevWorkerCandidateSpec,
+  type WorkerHealthReport,
+} from './worker-routing.js';
 
 export interface OrchDispatchInput {
   title: string;
   description: string;
   scope: string | string[];
   assignee?: string;
+  /** Optional voice/tool agent alias (e.g. 'antigravity', 'claude', 'auto'). */
+  agent?: string;
+  /** Optional explicit worker name or voice alias (e.g. 'antigravity-dev', 'claude-dev'). */
+  preferred_worker?: string;
   priority?: number;
 }
 
@@ -32,6 +43,10 @@ export interface OrchDispatchReceipt {
   task_id: string;
   status: TaskStatus;
   scope: string[];
+  routed_worker?: string;
+  requested_worker?: string;
+  degraded_from?: string;
+  error_code?: 'NO_ONLINE_AGENT' | 'TARGET_AGENT_OFFLINE';
   queuedBehindScope?: boolean;
   message: string;
 }
@@ -76,6 +91,20 @@ export interface OrchBridgeOptions extends OrchBootstrapOptions {
   wrapWin32Adapters?: boolean;
   /** Optional configuration for the dual-mode LumaAntigravityAdapter (`antigravity`). */
   antigravityOptions?: LumaAntigravityAdapterOptions;
+  /**
+   * Automatically health-probe local dev adapters (`antigravity`, `claude`) during `init()`
+   * and seed `antigravity-dev` / `claude-dev` workers. Defaults to `true` when `defaultWorkers`
+   * is not explicitly provided.
+   */
+  autoProbeWorkers?: boolean;
+  /** Custom dev worker candidate specs for `autoProbeWorkers`. */
+  workerCandidates?: readonly DevWorkerCandidateSpec[];
+  /** Seed a safe offline `mock-dev` worker when all probed real dev adapters are offline. */
+  offlineMockFallback?: boolean;
+  /** Priority order for auto-routing across online dev workers (default: `['antigravity-dev', 'claude-dev']`). */
+  workerPriority?: readonly string[];
+  /** Disable automatic failover when a voice-named agent is offline (default: `false`). */
+  strictAgentRouting?: boolean;
 }
 
 const RETRYABLE_WIN32_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
@@ -110,6 +139,7 @@ export class OrchBridge extends EventEmitter {
   private watchModeActive = false;
   private readOnlyFallback = false;
   private lastKnownStatuses = new Map<string, TaskStatus>();
+  private workerHealthReport: WorkerHealthReport | null = null;
   private disposed = false;
 
   constructor(opts: OrchBridgeOptions) {
@@ -141,6 +171,11 @@ export class OrchBridge extends EventEmitter {
   /** Retrieves a registered agent adapter plugin by kind. */
   public getAdapter(kind: string): IAgentAdapter | undefined {
     return this.getContainer().adapterRegistry.get(kind);
+  }
+
+  /** Returns the latest worker health-probe report from `init()` (if auto-probing ran). */
+  public getWorkerHealthReport(): WorkerHealthReport | null {
+    return this.workerHealthReport;
   }
 
   public async init(): Promise<void> {
@@ -230,6 +265,15 @@ export class OrchBridge extends EventEmitter {
           await this.container.agentStore.save(found);
         }
       }
+    }
+
+    const shouldAutoProbe =
+      this.opts.autoProbeWorkers ?? !this.opts.defaultWorkers?.length;
+    if (shouldAutoProbe) {
+      this.workerHealthReport = await probeAndSeedDevWorkers(this.container, {
+        candidates: this.opts.workerCandidates,
+        offlineMockFallback: this.opts.offlineMockFallback,
+      });
     }
 
     // Disable agt_creator if it was somehow persisted before.
@@ -389,11 +433,37 @@ export class OrchBridge extends EventEmitter {
       ? input.scope.map((s) => s.trim()).filter(Boolean)
       : [input.scope.trim()].filter(Boolean);
 
+    const preference = resolveVoiceWorkerPreference({
+      assignee: input.assignee,
+      agent: input.agent,
+      preferred_worker: input.preferred_worker,
+      title: input.title,
+      description: input.description,
+    });
+
+    const allAgents = await container.agentService.list();
+    const route = selectOnlineWorkerForDispatch(allAgents, preference, {
+      priorityOrder: this.opts.workerPriority,
+      allowFailover: !this.opts.strictAgentRouting,
+    });
+
+    if (!route.ok) {
+      return {
+        accepted: false,
+        task_id: '',
+        status: 'failed',
+        scope: scopes,
+        requested_worker: route.requestedWorker,
+        error_code: route.errorCode,
+        message: route.reason ?? '当前没有可用的开发代理，任务未受理。',
+      };
+    }
+
     const task = await container.taskService.create({
       title: input.title,
       description: input.description,
       scope: scopes,
-      assignee: input.assignee,
+      assignee: route.agent?.id,
       priority: input.priority,
       workspace_mode: 'shared',
     });
@@ -402,15 +472,24 @@ export class OrchBridge extends EventEmitter {
     const lockCheck = this.scopeLocks.canAcquire(task.id, scopes);
     const queuedBehindScope = !lockCheck.ok;
 
+    const routeNote = route.degradedFrom
+      ? `（原指派 ${route.degradedFrom} 当前离线，已自动降级交由 ${route.routedWorker} 执行）`
+      : route.routedWorker
+        ? `（已路由至 ${route.routedWorker}）`
+        : '';
+
     return {
       accepted: true,
       task_id: task.id,
       status: task.status,
       scope: scopes,
+      routed_worker: route.routedWorker,
+      requested_worker: route.requestedWorker,
+      degraded_from: route.degradedFrom,
       queuedBehindScope,
       message: queuedBehindScope
-        ? `已受理任务 ${task.id}，因作用域锁与 ${lockCheck.conflictTaskId} 重叠，已自动排队等待。`
-        : `已受理任务 ${task.id}，正在后台异步执行。`,
+        ? `已受理任务 ${task.id}${routeNote}，因作用域锁与 ${lockCheck.conflictTaskId} 重叠，已自动排队等待。`
+        : `已受理任务 ${task.id}${routeNote}，正在后台异步执行。`,
     };
   }
 

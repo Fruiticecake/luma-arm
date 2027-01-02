@@ -54,7 +54,7 @@ export const LUMA_MOSS_TOOLS: readonly MossToolDefinition[] = [
   {
     type: 'function',
     name: 'orch_dispatch',
-    description: '向后台 ORCH 编排器异步派发文档整理或代码/测试任务，立即返回受理号，不阻塞当前聊天',
+    description: '向后台 ORCH 编排器异步派发文档整理或代码/测试任务（支持语音点名指派 Antigravity 或 Claude 代理），立即返回受理号，不阻塞当前聊天',
     execution_mode: 'async_effect',
     read_only: false,
     parameters: {
@@ -62,7 +62,16 @@ export const LUMA_MOSS_TOOLS: readonly MossToolDefinition[] = [
       properties: {
         title: { type: 'string' },
         description: { type: 'string' },
-        scope: { type: 'string', description: '文件锁 glob，如 07_面试与复盘/**' },
+        scope: { type: 'string', description: '文件锁 glob，如 07_面试与复盘/** 或 host/packages/**' },
+        agent: {
+          type: 'string',
+          enum: ['auto', 'antigravity', 'claude', 'antigravity-dev', 'claude-dev'],
+          description: '可选指派开发代理：antigravity（本机 Antigravity）、claude（Claude Code）或 auto（自动选在线代理）',
+        },
+        preferred_worker: {
+          type: 'string',
+          description: '可选目标 Worker 名称或语音别名（如 antigravity-dev、claude-dev、AGY、Claude）',
+        },
       },
       required: ['title', 'description', 'scope'],
     },
