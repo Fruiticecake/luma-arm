@@ -15,6 +15,21 @@ luma_add_test(test_udp_audio_protocol core/test_udp_audio_protocol.cpp luma::cor
 luma_add_test(test_transport_bridge core/test_transport_bridge.cpp luma::core luma::safety)
 luma_add_test(test_tcp_json_bridge core/test_tcp_json_bridge.cpp luma::core luma::safety luma::app)
 luma_add_test(test_safety_guard safety/test_safety_guard.cpp luma::safety)
+luma_add_test(test_night_guard safety/test_night_guard.cpp luma::safety luma::hal luma::app)
+if(LUMA_BUILD_TOOLS)
+    target_compile_definitions(test_night_guard PRIVATE
+        LUMA_V4_BRIDGE_BIN="$<TARGET_FILE:luma_v4_bridge>"
+        LUMA_MOVE_DEMO_BIN="$<TARGET_FILE:luma_move_demo>"
+    )
+    add_dependencies(test_night_guard luma_v4_bridge luma_move_demo)
+endif()
+if(LUMA_BUILD_DAEMONS)
+    target_compile_definitions(test_night_guard PRIVATE
+        LUMA_MOTIOND_BIN="$<TARGET_FILE:luma-motiond>"
+        LUMA_AUDIOD_BIN="$<TARGET_FILE:luma-audiod>"
+    )
+    add_dependencies(test_night_guard luma-motiond luma-audiod)
+endif()
 luma_add_test(test_nexarm_protocol execution/test_nexarm_protocol.cpp luma::execution)
 luma_add_test(test_async_tts_speaker execution/test_async_tts_speaker.cpp luma::execution)
 luma_add_test(test_algo algo/test_algo.cpp luma::algo)

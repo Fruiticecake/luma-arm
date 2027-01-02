@@ -1,6 +1,7 @@
 #include "luma/core/types.hpp"
 #include "luma/execution/tts_engine.hpp"
 #include "luma/hal/audio_device.hpp"
+#include "luma/safety/night_guard.hpp"
 
 #ifdef LUMA_HAS_SHERPA_ONNX
 #include "luma/execution/sherpa_tts_engine.hpp"
@@ -31,6 +32,11 @@ void printUsage(const char* prog) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool silent_night = false;
+    if (const int ng_rc = luma::safety::NightGuard::enforceCliEntry(argc, argv, &silent_night);
+        ng_rc != 0) {
+        return ng_rc;
+    }
     std::string model_dir;
     std::string text = "你好，我是 Luma，我帮你把伴读灯调亮一点";
     std::string device = "hw:CARD=rockchipes8388,DEV=0";
@@ -57,6 +63,7 @@ int main(int argc, char** argv) {
         else if (arg == "--threads") threads = std::stoi(needVal("--threads"));
         else if (arg == "--sid") sid = std::stoi(needVal("--sid"));
         else if (arg == "--no-i2c-fix") i2c_fix = false;
+        else if (arg == "--sim-silent") silent_night = true;
         else if (arg == "--help" || arg == "-h") {
             printUsage(argv[0]);
             return 0;
@@ -98,7 +105,16 @@ int main(int argc, char** argv) {
         std::cout << "[INIT] Using ToneFallbackTtsEngine (no --model-dir)\n";
     }
 
-    auto audio_dev = std::make_shared<luma::hal::AlsaAudioDevice>();
+    std::shared_ptr<luma::hal::IAudioDevice> audio_dev;
+    std::shared_ptr<luma::hal::AlsaAudioDevice> alsa_dev;
+    if (silent_night || luma::safety::NightGuard::isActive()) {
+        std::cout << "[NIGHT-GUARD] Silent mode active: routing luma_tts_probe to MockAudioDevice\n";
+        audio_dev = std::make_shared<luma::hal::MockAudioDevice>(2);
+        i2c_fix = false;
+    } else {
+        alsa_dev = std::make_shared<luma::hal::AlsaAudioDevice>();
+        audio_dev = alsa_dev;
+    }
     luma::execution::AsyncTtsConfig tcfg{};
     tcfg.audio_cfg.device_name = device;
     tcfg.audio_cfg.enable_es8388_i2c_fix = i2c_fix;
@@ -142,7 +158,7 @@ int main(int argc, char** argv) {
     std::cout << "[STATS] spoken=" << s.spoken_count << " synth_err=" << s.synth_errors
               << " audio_err=" << s.audio_errors << " synth_ms=" << s.last_synth_ms
               << " audio_ms=" << s.last_audio_duration_ms << " rtf=" << rtf
-              << " i2c_fix_count=" << audio_dev->i2cFixCount() << "\n";
+              << " i2c_fix_count=" << (alsa_dev ? alsa_dev->i2cFixCount() : 0ULL) << "\n";
 
     speaker.stop();
     return (s.spoken_count == 1 && s.audio_errors == 0 && s.synth_errors == 0) ? 0 : 1;

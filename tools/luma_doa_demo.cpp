@@ -25,6 +25,7 @@
 #include "luma/hal/posix_serial_transport.hpp"
 #include "luma/perception/linggou_doa_protocol.hpp"
 #include "luma/perception/linggou_doa_source.hpp"
+#include "luma/safety/night_guard.hpp"
 #include "luma/safety/safety_guard.hpp"
 
 #ifdef LUMA_HAS_SHERPA_ONNX
@@ -264,6 +265,11 @@ std::string resolveAutoDoaConfigPath() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool silent_night = false;
+    if (const int ng_rc = luma::safety::NightGuard::enforceCliEntry(argc, argv, &silent_night);
+        ng_rc != 0) {
+        return ng_rc;
+    }
     std::string mode = "track";
     bool execute = false;
     bool return_origin = false;
@@ -318,7 +324,12 @@ int main(int argc, char** argv) {
         };
 
         if (arg == "--mode") mode = needVal("--mode");
-        else if (arg == "--dry-run") execute = false;
+        else if (arg == "--dry-run" || arg == "--sim-silent") {
+            execute = false;
+            if (arg == "--sim-silent") {
+                no_arm = true;
+            }
+        }
         else if (arg == "--execute") execute = true;
         else if (arg == "--return-origin") return_origin = true;
         else if (arg == "--hold-ms") hold_ms = std::stoi(needVal("--hold-ms"));

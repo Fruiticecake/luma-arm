@@ -12,6 +12,7 @@
 #include "luma/execution/nexarm_protocol.hpp"
 #include "luma/hal/posix_serial_transport.hpp"
 #include "luma/hal/tcp_transport.hpp"
+#include "luma/safety/night_guard.hpp"
 #include "luma/safety/safety_guard.hpp"
 
 namespace {
@@ -50,6 +51,11 @@ void printUsage(const char* prog) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool silent_night = false;
+    if (const int ng_rc = luma::safety::NightGuard::enforceCliEntry(argc, argv, &silent_night);
+        ng_rc != 0) {
+        return ng_rc;
+    }
     if (argc < 3) {
         printUsage(argv[0]);
         return 2;
@@ -61,7 +67,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         if (arg == "--execute") {
             execute = true;
-        } else if (arg == "--dry-run") {
+        } else if (arg == "--dry-run" || arg == "--sim-silent") {
             execute = false;
         } else {
             pos_args.push_back(arg);

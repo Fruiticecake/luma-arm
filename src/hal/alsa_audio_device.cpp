@@ -1,5 +1,6 @@
 #include "luma/hal/audio_device.hpp"
 #include "luma/hal/i2c_bus_lock.hpp"
+#include "luma/safety/night_guard.hpp"
 
 #include <alsa/asoundlib.h>
 #include <fcntl.h>
@@ -102,6 +103,10 @@ void setMixerEnum(snd_ctl_t* ctl, const char* name, unsigned int item_idx) noexc
 bool openEs8388I2c(const std::string& dev, uint8_t addr, int max_attempts, int& out_fd,
                    int& out_last_err) noexcept {
     out_fd = -1;
+    if (!safety::NightGuard::validateDeviceOpen(dev).ok()) {
+        out_last_err = EPERM;
+        return false;
+    }
     for (int attempt = 0; attempt < max_attempts; ++attempt) {
         const int fd = ::open(dev.c_str(), O_RDWR | O_CLOEXEC);
         if (fd >= 0) {
@@ -178,6 +183,11 @@ AlsaAudioDevice::~AlsaAudioDevice() {
 }
 
 core::Status AlsaAudioDevice::applyEs8388I2cFix() noexcept {
+    if (safety::NightGuard::isActive()) {
+        return core::Status::Error(
+            core::ErrorCode::kSafetyViolation,
+            "[NIGHT-GUARD] ES8388 ALSA/I2C access blocked in silent-night mode");
+    }
     // 1. Re-assert ALSA mixer switches using exact low-level snd_ctl names ONLY for ES8388 cards.
     //    USB speakers/mics (e.g. C-Media 'Device', Linggou 'L6Microphone') must not have their
     //    mixer controls altered by ES8388 board workarounds.
@@ -231,6 +241,9 @@ core::Status AlsaAudioDevice::applyEs8388I2cFix() noexcept {
 
     if (!cfg_.enable_es8388_i2c_fix || cfg_.bits_per_sample != 16 || cfg_.es8388_i2c_dev.empty()) {
         return core::Status::Ok();
+    }
+    if (const auto ng = safety::NightGuard::validateDeviceOpen(cfg_.es8388_i2c_dev); !ng.ok()) {
+        return ng;
     }
 
     // 2. Self-heal ES8388 I2C registers with readback verification.
@@ -328,6 +341,10 @@ core::Status AlsaAudioDevice::open(const AudioConfig& cfg) {
     if (cfg.device_name.empty() || cfg.sample_rate_hz == 0 || cfg.channels == 0 ||
         cfg.bits_per_sample != 16) {
         return core::Status::Error(core::ErrorCode::kInvalidArg, "invalid AudioConfig");
+    }
+
+    if (const auto ng = safety::NightGuard::validateDeviceOpen(cfg.device_name); !ng.ok()) {
+        return ng;
     }
 
     close();

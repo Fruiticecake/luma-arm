@@ -18,11 +18,18 @@ void onSignal(int) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool silent_night = false;
+    if (const int ng_rc = luma::safety::NightGuard::enforceCliEntry(argc, argv, &silent_night);
+        ng_rc != 0) {
+        return ng_rc;
+    }
+
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
     std::signal(SIGPIPE, SIG_IGN);
 
     luma::app::VisionDaemonConfig cfg;
+    cfg.sim_silent = silent_night;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--socket" && i + 1 < argc) {
@@ -39,7 +46,14 @@ int main(int argc, char** argv) {
             cfg.mock_scenario = argv[++i];
         } else if (arg == "--mock") {
             cfg.mock_mode = true;
+        } else if (arg == "--sim-silent") {
+            cfg.sim_silent = true;
+            cfg.mock_mode = true;
         }
+    }
+    if (cfg.sim_silent || luma::safety::NightGuard::isActive()) {
+        cfg.sim_silent = true;
+        cfg.mock_mode = true;
     }
 
     luma::app::VisionDaemon daemon(cfg);

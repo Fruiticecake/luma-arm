@@ -7,6 +7,7 @@
 #include "luma/perception/mjpeg_stream_server.hpp"
 #include "luma/perception/rknn_yolov5_detector.hpp"
 #include "luma/perception/vision_types.hpp"
+#include "luma/safety/night_guard.hpp"
 #include "luma/safety/safety_guard.hpp"
 
 #include <algorithm>
@@ -47,6 +48,9 @@ void applyRotation(cv::Mat& img, int deg) {
 
 bool openCamera(cv::VideoCapture& cap, const std::string& dev, int width, int height,
                 std::string& out_backend) {
+    if (!luma::safety::NightGuard::validateDeviceOpen(dev).ok()) {
+        return false;
+    }
     // 1. 优先尝试标准 V4L2（适合腕部 USB UVC 摄像头，如 /dev/video81）
     if (cap.open(dev, cv::CAP_V4L2)) {
         cap.set(cv::CAP_PROP_FRAME_WIDTH, static_cast<double>(width));
@@ -198,6 +202,11 @@ void printUsage(const char* prog) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool silent_night = false;
+    if (const int ng_rc = luma::safety::NightGuard::enforceCliEntry(argc, argv, &silent_night);
+        ng_rc != 0) {
+        return ng_rc;
+    }
     std::string model_path = "/root/luma-arm/assets/yolov5s-640-640.rknn";
     std::string camera_dev = "/dev/video81";
     std::string serial_dev = "/dev/ttyUSB0";
@@ -244,7 +253,12 @@ int main(int argc, char** argv) {
         else if (arg == "--hold-ms") hold_ms = std::stoll(needVal("--hold-ms"));
         else if (arg == "--rotate") rotate_deg = std::stoi(needVal("--rotate"));
         else if (arg == "--mjpeg-port") mjpeg_port = static_cast<uint16_t>(std::stoul(needVal("--mjpeg-port")));
-        else if (arg == "--dry-run") execute = false;
+        else if (arg == "--dry-run" || arg == "--sim-silent") {
+            execute = false;
+            if (arg == "--sim-silent") {
+                no_arm = true;
+            }
+        }
         else if (arg == "--execute") execute = true;
         else if (arg == "--no-arm") no_arm = true;
         else if (arg == "--help" || arg == "-h") {

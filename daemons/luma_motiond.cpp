@@ -18,11 +18,18 @@ void onSignal(int) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool silent_night = false;
+    if (const int ng_rc = luma::safety::NightGuard::enforceCliEntry(argc, argv, &silent_night);
+        ng_rc != 0) {
+        return ng_rc;
+    }
+
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
     std::signal(SIGPIPE, SIG_IGN);
 
     luma::app::MotionDaemonConfig cfg;
+    cfg.sim_silent = silent_night;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--socket" && i + 1 < argc) {
@@ -32,6 +39,10 @@ int main(int argc, char** argv) {
         } else if (arg == "--arm-state-ms" && i + 1 < argc) {
             cfg.arm_state_interval_ms = std::atoll(argv[++i]);
         } else if (arg == "--mock") {
+            cfg.mock_mode = true;
+            cfg.execute = false;
+        } else if (arg == "--sim-silent") {
+            cfg.sim_silent = true;
             cfg.mock_mode = true;
             cfg.execute = false;
         } else if (arg == "--dry-run") {
@@ -45,6 +56,14 @@ int main(int argc, char** argv) {
         } else if (arg == "--relay" && i + 1 < argc) {
             cfg.relay_port = argv[++i];
         }
+    }
+    if (cfg.sim_silent || luma::safety::NightGuard::isActive()) {
+        if (cfg.execute) {
+            std::cerr << "[NIGHT-GUARD] Refusing luma-motiond --execute in silent-night mode.\n";
+            return luma::safety::NightGuard::kRefusalExitCode;
+        }
+        cfg.sim_silent = true;
+        cfg.mock_mode = true;
     }
 
     luma::app::MotionDaemon daemon(cfg);

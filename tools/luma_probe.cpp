@@ -5,10 +5,14 @@
 #include "luma/execution/nexarm_driver.hpp"
 #include "luma/hal/posix_serial_transport.hpp"
 #include "luma/hal/tcp_transport.hpp"
+#include "luma/safety/night_guard.hpp"
 #include "luma/safety/safety_guard.hpp"
 
 // 零运动只读实机握手工具：仅查询固件版本、供电电压与当前 6 轴位姿，绝不下发任何运动指令
 int main(int argc, char** argv) {
+    if (const int ng_rc = luma::safety::NightGuard::enforceCliEntry(argc, argv); ng_rc != 0) {
+        return ng_rc;
+    }
     if (argc < 3) {
         std::cerr << "Usage:\n"
                   << "  " << argv[0] << " --serial <device> [baud=1000000]\n"

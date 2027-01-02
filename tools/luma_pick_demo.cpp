@@ -6,6 +6,7 @@
 #include "luma/perception/mjpeg_stream_server.hpp"
 #include "luma/perception/rknn_yolov5_detector.hpp"
 #include "luma/perception/vision_types.hpp"
+#include "luma/safety/night_guard.hpp"
 #include "luma/safety/safety_guard.hpp"
 #include "luma/skills/pick_place_skill.hpp"
 
@@ -46,6 +47,9 @@ bool openCamera(cv::VideoCapture& cap,
                 std::string& out_backend,
                 bool& out_is_gst) {
     out_is_gst = false;
+    if (!luma::safety::NightGuard::validateDeviceOpen(dev).ok()) {
+        return false;
+    }
     if (cap.open(dev, cv::CAP_V4L2)) {
         cap.set(cv::CAP_PROP_BUFFERSIZE, 1);
         // Prefer MJPG on UVC devices that support it so two USB 2.0 cameras on the same hub
@@ -645,6 +649,7 @@ void printUsage(const char* prog) {
         << "  --frames <int>        Frames to inspect in inspect mode (default 5)\n"
         << "  --duration-sec <int>  Max run duration for dry-run/execute (default 60)\n"
         << "  --step-pause          Pause for Enter confirmation before each physical phase\n"
+        << "  --sim-silent          Zero-hardware silent simulation mode (NightGuard quarantine)\n"
         << "  --execute             Explicit unlock flag for real arm motion\n"
         << "  --hover-z <mm>        IBVS hover height (default 230)\n"
         << "  --hover-pitch <deg>   IBVS hover pitch (default -45)\n"
@@ -673,8 +678,16 @@ void printUsage(const char* prog) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool silent_night = false;
+    if (const int ng_rc = luma::safety::NightGuard::enforceCliEntry(argc, argv, &silent_night);
+        ng_rc != 0) {
+        return ng_rc;
+    }
+
     std::signal(SIGINT, onSigInt);
     std::signal(SIGTERM, onSigInt);
+
+    bool sim_silent = silent_night;
 
     std::string mode = "inspect";
     std::string model_path = "/root/luma-arm/assets/yolov8.rknn";
@@ -745,6 +758,10 @@ int main(int argc, char** argv) {
             serial_baud = std::atoi(needVal("--baud"));
         } else if (arg == "--no-arm") {
             no_arm = true;
+        } else if (arg == "--sim-silent") {
+            sim_silent = true;
+            no_arm = true;
+            luma::safety::NightGuard::setSimSilentActive(true);
         } else if (arg == "--execute") {
             execute_flag = true;
         } else if (arg == "--step-pause") {
@@ -881,6 +898,14 @@ int main(int argc, char** argv) {
     if (custom_drop_slot && layout_path.empty() && pick_cfg.max_objects_per_session == 1 &&
         pick_cfg.drop_slots.size() > 1) {
         pick_cfg.drop_slots.resize(1);
+    }
+
+    if (sim_silent || luma::safety::NightGuard::isActive()) {
+        if (execute_flag || mode == "execute" || mode == "goto") {
+            std::cerr << "[NIGHT-GUARD] Refusing luma_pick_demo physical execution in silent-night mode.\n";
+            return luma::safety::NightGuard::kRefusalExitCode;
+        }
+        no_arm = true;
     }
 
     if ((mode == "execute" || mode == "goto") && !execute_flag) {

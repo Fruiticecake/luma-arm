@@ -18,11 +18,18 @@ void onSignal(int) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool silent_night = false;
+    if (const int ng_rc = luma::safety::NightGuard::enforceCliEntry(argc, argv, &silent_night);
+        ng_rc != 0) {
+        return ng_rc;
+    }
+
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
     std::signal(SIGPIPE, SIG_IGN);
 
     luma::app::BrainDaemonConfig cfg;
+    cfg.sim_silent = silent_night;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--socket" && i + 1 < argc) {
@@ -87,8 +94,11 @@ int main(int argc, char** argv) {
             cfg.pick_place_cfg.detect_preoccupied_drop_slots = true;
         } else if (arg == "--no-clear-latch") {
             cfg.clear_latch_on_start = false;
-        } else if (arg == "--mock") {
-            // BrainDaemon is hardware-agnostic by design; accept --mock for uniform CLI.
+        } else if (arg == "--mock" || arg == "--sim-silent") {
+            // BrainDaemon is hardware-agnostic by design; accept --mock / --sim-silent for uniform CLI.
+            if (arg == "--sim-silent") {
+                cfg.sim_silent = true;
+            }
         }
     }
 
