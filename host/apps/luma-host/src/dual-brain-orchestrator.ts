@@ -194,15 +194,24 @@ export class DualBrainOrchestrator extends EventEmitter {
     this.markdownMemory = new MarkdownMemoryEngine(this.profileGuard);
     this.deskMemory = new DeskMemoryStore({ dbPath: opts.deskDbPath ?? ':memory:' });
 
+    this.headsetEndpoint =
+      opts.headsetEndpoint ?? new BrowserHeadsetAudioEndpoint(opts.headsetOptions);
     this.audioRouter =
       opts.audioRouter ??
       new AudioRouter({
-        initialMode: opts.audioMode ?? (opts.profile === 'stage-demo' ? 'stage-ptt' : 'embodied-farfield'),
+        initialMode:
+          opts.audioMode ?? (opts.profile === 'stage-demo' ? 'stage-ptt' : 'embodied-farfield'),
+        sources: { 'stage-headset': this.headsetEndpoint },
+        sinks: { 'stage-headset': this.headsetEndpoint },
       });
-    this.headsetEndpoint =
-      opts.headsetEndpoint ?? new BrowserHeadsetAudioEndpoint(opts.headsetOptions);
-    this.audioRouter.setSource('stage-headset', this.headsetEndpoint);
-    this.audioRouter.setSink('stage-headset', this.headsetEndpoint);
+    if (opts.audioRouter) {
+      if (opts.headsetEndpoint !== undefined || !this.audioRouter.hasSource('stage-headset')) {
+        this.audioRouter.setSource('stage-headset', this.headsetEndpoint);
+      }
+      if (opts.headsetEndpoint !== undefined) {
+        this.audioRouter.setSink('stage-headset', this.headsetEndpoint);
+      }
+    }
 
     this.embodiedSink = opts.embodiedSink ?? new DryRunEmbodiedSink();
     this.flightRecorder = opts.flightRecorder;

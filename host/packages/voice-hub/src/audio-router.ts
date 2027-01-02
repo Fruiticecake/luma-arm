@@ -115,6 +115,14 @@ export class AudioRouter extends EventEmitter {
     return this.pttPressed;
   }
 
+  public hasSource(mode: AudioSourceMode): boolean {
+    return this.sources.has(mode);
+  }
+
+  public hasSink(mode: AudioSourceMode): boolean {
+    return this.sinks.has(mode);
+  }
+
   public setSource(mode: AudioSourceMode, source: IAudioSource): void {
     this.sources.set(mode, source);
   }
