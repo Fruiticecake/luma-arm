@@ -84,6 +84,7 @@ export class AudioRouter extends EventEmitter {
   private activeRunId = '';
   private activeTurnId = '';
   private playedAudioMs = 0;
+  private wakeWindowUntilMs = 0;
   private bufferedChunks: Array<{ meta: DownlinkChunkMeta; pcm: Uint8Array }> = [];
 
   constructor(opts: AudioRouterOptions) {
@@ -135,11 +136,33 @@ export class AudioRouter extends EventEmitter {
   }
 
   /**
+   * Temporarily opens the stage-ptt uplink gate for `durationMs` (e.g. when R1 hardware
+   * wake-word "你好露玛" triggers), returning to zero-PCM silence automatically once expired.
+   */
+  public openWakeWindow(durationMs: number): void {
+    if (durationMs <= 0) {
+      this.wakeWindowUntilMs = 0;
+      return;
+    }
+    const wasOpen = this.isUplinkGateOpen;
+    this.wakeWindowUntilMs = Math.max(this.wakeWindowUntilMs, Date.now() + durationMs);
+    this.emit('wake_window_opened', durationMs, wasOpen);
+  }
+
+  public get isWakeWindowOpen(): boolean {
+    return this.wakeWindowUntilMs > Date.now();
+  }
+
+  public get isUplinkGateOpen(): boolean {
+    return this.mode !== 'stage-ptt' || this.pttPressed || this.isWakeWindowOpen;
+  }
+
+  /**
    * ALWAYS returns exactly 640 bytes (16kHz mono S16LE @ 20ms).
-   * Returns zero-PCM silence during idle pauses or when stage-ptt is released.
+   * Returns zero-PCM silence during idle pauses or when stage-ptt is released and no wake window is active.
    */
   public readUplinkFrame20ms(): Uint8Array {
-    if (this.mode === 'stage-ptt' && !this.pttPressed) {
+    if (!this.isUplinkGateOpen) {
       return ZERO_SILENCE_FRAME_20MS;
     }
     const source = this.sources.get(this.mode);
@@ -173,6 +196,7 @@ export class AudioRouter extends EventEmitter {
     if (!next) return null;
     this.playedAudioMs += next.meta.durationMs;
     this.onChunkPlayed?.(next.meta);
+    this.emit('chunk_played', next.meta);
     return next.meta;
   }
 

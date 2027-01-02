@@ -77,6 +77,9 @@ public:
     // Returns true if a lease expired during this tick.
     bool tick(core::SteadyMs now_ms);
 
+    // Immediately cancels any active spotlight lease (used by board-local offline emergency stop).
+    void cancelSpotlightLease() noexcept;
+
     SpotlightLeaseState spotlightLease() const;
 
 private:

@@ -206,9 +206,9 @@ describe('@luma/host Phase 1 integration', () => {
 
       const proactiveSys = await waitFor(() =>
         receivedActions.find((a) => {
-          if (a.action !== 'conversation.item.create') return false;
-          const item = a.item as { role?: string; content?: Array<{ text?: string }> };
-          return item?.role === 'system' && item.content?.some((c) => c.text?.includes('待审'));
+          if (a.action !== 'session.update') return false;
+          const sess = a.session as { instructions?: string };
+          return Boolean(sess?.instructions?.includes('待审'));
         }),
       );
       expect(proactiveSys).toBeDefined();

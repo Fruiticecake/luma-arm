@@ -9,13 +9,16 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -32,12 +35,20 @@
 #include "luma/core/types.hpp"
 #include "luma/core/udp_audio_protocol.hpp"
 #include "luma/execution/nexarm_driver.hpp"
+#include "luma/hal/audio_device.hpp"
 #include "luma/hal/lcus_relay_light.hpp"
 #include "luma/hal/posix_serial_transport.hpp"
 #include "luma/perception/aec_engine.hpp"
+#include "luma/perception/kws_engine.hpp"
+#include "luma/perception/linggou_doa_protocol.hpp"
+#include "luma/perception/linggou_doa_source.hpp"
 #include "luma/safety/safety_guard.hpp"
 #include "luma/skills/pick_place_skill.hpp"
 #include "luma/skills/skill_registry.hpp"
+
+#ifdef LUMA_HAS_SHERPA_ONNX
+#include "luma/perception/sherpa_kws_engine.hpp"
+#endif
 
 #ifdef LUMA_HAS_ZENOH
 #include "luma/core/zenoh_transport_bridge.hpp"
@@ -87,9 +98,20 @@ struct BridgeCliOptions {
     std::string global_cam = "/dev/video83";
     std::string wrist_cam = "/dev/video81";
     std::string homography_path = "/root/luma-arm/config/desk_homography.cfg";
+    std::string capture_alsa = "hw:CARD=L6Microphone,DEV=0";
+    std::string playback_alsa = "plughw:CARD=Device,DEV=0";
+    std::string doa_serial = "/dev/luma_doa";
+    std::string doa_config_path = "/root/luma-arm/config/doa_calibration.cfg";
+    std::string kws_model_dir = "/opt/luma/models/kws-zh-en-chunk8";
+    std::string kws_keywords_path = "/opt/luma/models/kws-zh-en-chunk8/luma_keywords.txt";
+    std::string aec_mode = "echo-guard";
+    int init_beam = -1;          // -1 = 360-deg omnidirectional wake search (auto-locks speaker beam)
+    float kws_gain = 1.0f;
     std::string record_frames_dir;
     bool execute = false;        // STRICTLY --dry-run by default!
     bool mock_hardware = false;
+    bool disable_audio_hw = false;
+    bool allow_self_wake = false;
     bool use_zenoh = false;
     int duration_sec = 0;        // 0 = run until SIGINT/SIGTERM
     int telemetry_period_ms = 250;
@@ -107,6 +129,17 @@ void printUsage(const char* argv0) {
         << "  --global-cam <dev>          Global UVC camera (default /dev/video83)\n"
         << "  --wrist-cam <dev>           Wrist UVC camera (default /dev/video81)\n"
         << "  --homography <path>         Desk homography cfg (default /root/luma-arm/config/desk_homography.cfg)\n"
+        << "  --capture-alsa <dev>        R1 6-mic ALSA capture device (default hw:CARD=L6Microphone,DEV=0)\n"
+        << "  --playback-alsa <dev>       Speaker ALSA playback device (default plughw:CARD=Device,DEV=0)\n"
+        << "  --doa-serial <dev>          Linggou R1 DOA serial device (default /dev/luma_doa)\n"
+        << "  --doa-config <path>         DOA calibration cfg (default /root/luma-arm/config/doa_calibration.cfg)\n"
+        << "  --kws-model-dir <dir>       Offline sherpa-onnx KWS dir for local emergency stop\n"
+        << "  --kws-keywords <path>       Offline KWS keywords file\n"
+        << "  --kws-gain <float>          KWS input gain multiplier (default 1.0)\n"
+        << "  --init-beam <-1|0..5>       Force manual R1 beam on startup (-1=360-deg wake auto-beam, default -1)\n"
+        << "  --aec-mode <mode>           echo-guard (default) | passthrough\n"
+        << "  --no-audio-hw               Disable ALSA/DOA/KWS hardware opening (use synthetic zero-PCM)\n"
+        << "  --allow-self-wake           Allow R1 DOA wake while playback speaker is active\n"
         << "  --dry-run                   Zero-motion mode (DEFAULT)\n"
         << "  --execute                   Unlock physical motion (requires supply_mv>=10500)\n"
         << "  --record-frames-dir <dir>   Save lightweight JPEG frames (NO in-process MP4 encode)\n"
@@ -181,6 +214,46 @@ bool parseArgs(int argc, char** argv, BridgeCliOptions& opts) {
             const char* v = needNext("--homography");
             if (v == nullptr) return false;
             opts.homography_path = v;
+        } else if (arg == "--capture-alsa") {
+            const char* v = needNext("--capture-alsa");
+            if (v == nullptr) return false;
+            opts.capture_alsa = v;
+        } else if (arg == "--playback-alsa") {
+            const char* v = needNext("--playback-alsa");
+            if (v == nullptr) return false;
+            opts.playback_alsa = v;
+        } else if (arg == "--doa-serial") {
+            const char* v = needNext("--doa-serial");
+            if (v == nullptr) return false;
+            opts.doa_serial = v;
+        } else if (arg == "--doa-config") {
+            const char* v = needNext("--doa-config");
+            if (v == nullptr) return false;
+            opts.doa_config_path = v;
+        } else if (arg == "--kws-model-dir") {
+            const char* v = needNext("--kws-model-dir");
+            if (v == nullptr) return false;
+            opts.kws_model_dir = v;
+        } else if (arg == "--kws-keywords") {
+            const char* v = needNext("--kws-keywords");
+            if (v == nullptr) return false;
+            opts.kws_keywords_path = v;
+        } else if (arg == "--kws-gain") {
+            const char* v = needNext("--kws-gain");
+            if (v == nullptr) return false;
+            opts.kws_gain = std::max(0.1f, static_cast<float>(std::atof(v)));
+        } else if (arg == "--init-beam") {
+            const char* v = needNext("--init-beam");
+            if (v == nullptr) return false;
+            opts.init_beam = std::clamp(std::atoi(v), -1, 5);
+        } else if (arg == "--aec-mode") {
+            const char* v = needNext("--aec-mode");
+            if (v == nullptr) return false;
+            opts.aec_mode = v;
+        } else if (arg == "--no-audio-hw") {
+            opts.disable_audio_hw = true;
+        } else if (arg == "--allow-self-wake") {
+            opts.allow_self_wake = true;
         } else if (arg == "--record-frames-dir") {
             const char* v = needNext("--record-frames-dir");
             if (v == nullptr) return false;
@@ -453,6 +526,13 @@ public:
             std::cout << "[WARN] Relay " << opts_.relay_dev
                       << " unavailable; lamp state will be simulated\n";
         }
+
+#ifdef LUMA_ENABLE_RKNPU
+        if (!opts_.mock_hardware && !opts_.global_cam.empty()) {
+            cam_stop_.store(false, std::memory_order_release);
+            cam_thread_ = std::thread([this]() { runGlobalCamLoop(); });
+        }
+#endif
         return luma::core::Status::Ok();
     }
 
@@ -460,6 +540,18 @@ public:
         if (torn_down_.exchange(true, std::memory_order_acq_rel)) {
             return;
         }
+#ifdef LUMA_ENABLE_RKNPU
+        cam_stop_.store(true, std::memory_order_release);
+        if (cam_thread_.joinable()) {
+            cam_thread_.join();
+        }
+        {
+            std::lock_guard<std::mutex> cam_lock(cam_mu_);
+            if (global_cap_.isOpened()) {
+                global_cap_.release();
+            }
+        }
+#endif
         std::lock_guard<std::mutex> lock(hw_mu_);
         if (opts_.execute && !opts_.mock_hardware) {
             if (relay_) {
@@ -467,8 +559,7 @@ public:
                 state_.light_percent = 0;
             }
             if (driver_ && driver_->isConnected()) {
-                const luma::core::ArmPose safe_park =
-                    guard_.validatePose(park_pose_, 1200).ok() ? park_pose_ : kSafeLowTorqueParkPose;
+                const luma::core::ArmPose safe_park = resolveSafeParkPoseLocked();
                 std::cout << "[TEARDOWN] Smoothly parking arm to low-torque pose ("
                           << safe_park.x_mm << ", " << safe_park.y_mm << ", " << safe_park.z_mm
                           << ")\n";
@@ -626,21 +717,28 @@ public:
     void spotlightRelease() {
         std::lock_guard<std::mutex> lock(hw_mu_);
         (void)setLightLocked(0);
-        (void)movePoseLocked(park_pose_, 1000U, "spotlight_release_park");
+        (void)movePoseLocked(resolveSafeParkPoseLocked(), 1000U, "spotlight_release_park");
+    }
+
+    float currentYawDeg() const {
+        std::lock_guard<std::mutex> lock(hw_mu_);
+        return luma::algo::DoaYawMapper::pulseToYawDeg(state_.servo_pulses[0]);
+    }
+
+    // Drop-proof emergency stop: NEVER disables servo torque while elevated (ISS-015).
+    // Immediately turns off lamp and smoothly parks to the calibrated low-torque pose.
+    luma::core::Status emergencyStop(const char* tag) {
+        std::lock_guard<std::mutex> lock(hw_mu_);
+        return emergencyStopLocked(tag);
     }
 
     luma::core::Status runSkill(const std::string& skill) {
         std::lock_guard<std::mutex> lock(hw_mu_);
         if (skill == "stop") {
-            (void)setLightLocked(0);
-            if (opts_.execute && !opts_.mock_hardware && driver_ && driver_->isConnected()) {
-                (void)driver_->setTorque(false);
-                torque_enabled_ = false;
-            }
-            return luma::core::Status::Ok();
+            return emergencyStopLocked("run_skill_stop");
         }
         if (skill == "home") {
-            return movePoseLocked(park_pose_, 1200U, "run_skill_home");
+            return movePoseLocked(resolveSafeParkPoseLocked(), 1200U, "run_skill_home");
         }
         if (skill == "tidy_desk" || skill == "reading_assist") {
             std::cout << "[SKILL] Accepted status/dry-run request for skill=" << skill << "\n";
@@ -650,30 +748,45 @@ public:
                                          "Unknown skill: " + skill);
     }
 
-    // Per ISS-016: opens UVC camera on demand, grabs 1 frame, encodes JPEG, and
-    // IMMEDIATELY releases the UVC device before returning so serial motion never
-    // shares the USB Hub with an active UVC stream.
+    // Decoupled from hw_mu_ so V4L2 camera I/O never blocks emergencyStop or arm telemetry.
+    // Enforces DualCameraMux (ISS-014): releases persistent global UVC stream before wrist snap.
     std::string snapCameraBase64(const std::string& camera) {
-        std::lock_guard<std::mutex> lock(hw_mu_);
         std::vector<uint8_t> jpeg_bytes;
 
 #ifdef LUMA_ENABLE_RKNPU
         if (!opts_.mock_hardware) {
-            const std::string& dev = (camera == "wrist") ? opts_.wrist_cam : opts_.global_cam;
-            cv::VideoCapture cap;
-            if (cap.open(dev, cv::CAP_V4L2)) {
-                cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'));
-                cap.set(cv::CAP_PROP_BUFFERSIZE, 1.0);
-                cap.set(cv::CAP_PROP_FRAME_WIDTH, 1280.0);
-                cap.set(cv::CAP_PROP_FRAME_HEIGHT, 720.0);
-                cv::Mat frame;
-                for (int warmup = 0; warmup < 3; ++warmup) {
-                    (void)cap.read(frame);
+            if (camera == "wrist") {
+                std::lock_guard<std::mutex> cam_lock(cam_mu_);
+                if (global_cap_.isOpened()) {
+                    global_cap_.release();
                 }
-                cap.release();  // Immediately release UVC before any arm motion (ISS-016)
-                if (!frame.empty()) {
+                cv::VideoCapture cap;
+                if (cap.open(opts_.wrist_cam, cv::CAP_V4L2)) {
+                    cap.set(cv::CAP_PROP_BUFFERSIZE, 1.0);
+                    cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'));
+                    cap.set(cv::CAP_PROP_FRAME_WIDTH, 640.0);
+                    cap.set(cv::CAP_PROP_FRAME_HEIGHT, 480.0);
+                    cv::Mat frame;
+                    for (int warmup = 0; warmup < 3; ++warmup) {
+                        (void)cap.read(frame);
+                    }
+                    cap.release();
+                    if (!frame.empty()) {
+                        const std::vector<int> params{cv::IMWRITE_JPEG_QUALITY, 80};
+                        (void)cv::imencode(".jpg", frame, jpeg_bytes, params);
+                    }
+                }
+            } else {
+                cv::Mat cached;
+                {
+                    std::lock_guard<std::mutex> dlock(desk_items_mu_);
+                    if (!latest_global_frame_.empty()) {
+                        cached = latest_global_frame_.clone();
+                    }
+                }
+                if (!cached.empty()) {
                     const std::vector<int> params{cv::IMWRITE_JPEG_QUALITY, 80};
-                    (void)cv::imencode(".jpg", frame, jpeg_bytes, params);
+                    (void)cv::imencode(".jpg", cached, jpeg_bytes, params);
                 }
             }
         }
@@ -690,63 +803,139 @@ public:
         return base64Encode(jpeg_bytes.data(), jpeg_bytes.size());
     }
 
-    std::vector<DetectedDeskItem> detectDeskObjects() {
-        std::vector<DetectedDeskItem> items;
-        std::lock_guard<std::mutex> lock(hw_mu_);
+    std::vector<DetectedDeskItem> detectDeskObjects(bool /*run_detection*/ = true) {
         if (opts_.mock_hardware) {
-            return items;
+            return {};
         }
 #ifdef LUMA_ENABLE_RKNPU
-        if (!homography_.isValid()) {
-            return items;
-        }
-        cv::VideoCapture cap;
-        if (!cap.open(opts_.global_cam, cv::CAP_V4L2)) {
-            return items;
-        }
-        cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'));
-        cap.set(cv::CAP_PROP_BUFFERSIZE, 1.0);
-        cap.set(cv::CAP_PROP_FRAME_WIDTH, 1280.0);
-        cap.set(cv::CAP_PROP_FRAME_HEIGHT, 720.0);
-        cv::Mat frame;
-        const bool ok = cap.read(frame) && !frame.empty();
-        cap.release();  // Always release immediately (ISS-016)
-        if (!ok) {
-            return items;
-        }
-
-        if (!opts_.record_frames_dir.empty()) {
-            std::vector<uint8_t> jpg;
-            const std::vector<int> params{cv::IMWRITE_JPEG_QUALITY, 75};
-            if (cv::imencode(".jpg", frame, jpg, params)) {
-                saveJpegFrameIfEnabled(opts_.record_frames_dir, "global", jpg.data(), jpg.size(),
-                                       frame_save_seq_);
-            }
-        }
-
-        const std::vector<luma::perception::Detection> empty_yolo;
-        const auto dets = bottle_detector_.detectGlobal(frame, homography_, empty_yolo);
-        const float inv_w = 1.0f / static_cast<float>(std::max(1, frame.cols));
-        const float inv_h = 1.0f / static_cast<float>(std::max(1, frame.rows));
-        for (const auto& d : dets) {
-            DetectedDeskItem item{};
-            item.u_norm = (d.x1 + d.x2) * 0.5f * inv_w;
-            item.v_norm = (d.y1 + 0.92f * (d.y2 - d.y1)) * inv_h;
-            item.confidence = d.confidence;
-            item.label = d.label;
-            if (const auto pt = homography_.mapNormalizedToDesk(item.u_norm, item.v_norm)) {
-                item.has_desk_xy = true;
-                item.x_mm = pt->x;
-                item.y_mm = pt->y;
-                item.z_mm = 0.0f;
-            }
-            items.push_back(std::move(item));
-        }
+        std::lock_guard<std::mutex> dlock(desk_items_mu_);
+        return latest_desk_items_;
+#else
+        return {};
 #endif
-        return items;
     }
 
 private:
+#ifdef LUMA_ENABLE_RKNPU
+    bool ensureGlobalCamOpenLocked() {
+        if (torn_down_.load(std::memory_order_acquire) ||
+            cam_stop_.load(std::memory_order_acquire) || opts_.global_cam.empty()) {
+            return false;
+        }
+        if (global_cap_.isOpened()) {
+            return true;
+        }
+        std::error_code ec;
+        std::string dev = opts_.global_cam;
+        if (!std::filesystem::exists(dev, ec) && std::filesystem::exists("/dev/video62", ec)) {
+            dev = "/dev/video62";
+        }
+        if (!std::filesystem::exists(dev, ec)) {
+            return false;
+        }
+
+        // 1. Try standard V4L2 UVC MJPG (with immediate 1-frame probe per luma_pick_demo).
+        if (dev != "/dev/video62" && global_cap_.open(dev, cv::CAP_V4L2)) {
+            global_cap_.set(cv::CAP_PROP_BUFFERSIZE, 1.0);
+            global_cap_.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'));
+            global_cap_.set(cv::CAP_PROP_FRAME_WIDTH, 640.0);
+            global_cap_.set(cv::CAP_PROP_FRAME_HEIGHT, 480.0);
+            cv::Mat probe;
+            if (global_cap_.read(probe) && !probe.empty()) {
+                return true;
+            }
+            global_cap_.release();
+        }
+
+        // 2. Fallback to RK3588 MIPI CSI rkisp1 GStreamer NV12 pipeline (zero USB Hub load, ISS-006).
+        const std::string gst_pipe =
+            "v4l2src device=" + dev +
+            " io-mode=4 ! video/x-raw,format=NV12,width=1280,height=720"
+            " ! videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false";
+        if (global_cap_.open(gst_pipe, cv::CAP_GSTREAMER)) {
+            std::cout << "[CAM] Opened global camera " << dev << " via GStreamer NV12 1280x720\n";
+            return true;
+        }
+        return false;
+    }
+
+    void runGlobalCamLoop() {
+        luma::core::SteadyMs next_det_ms = 0;
+        luma::core::SteadyMs next_rec_ms = 0;
+        while (!cam_stop_.load(std::memory_order_acquire)) {
+            cv::Mat frame;
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> cam_lock(cam_mu_);
+                if (ensureGlobalCamOpenLocked()) {
+                    ok = global_cap_.read(frame) && !frame.empty();
+                    if (!ok && ++cam_read_failures_ >= 3U) {
+                        global_cap_.release();
+                        cam_read_failures_ = 0U;
+                    }
+                }
+            }
+            if (!ok) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(120));
+                continue;
+            }
+            cam_read_failures_ = 0U;
+
+            const auto now_ms = luma::core::steadyNowMs();
+            if (!opts_.record_frames_dir.empty() && now_ms >= next_rec_ms) {
+                next_rec_ms = now_ms + 200;
+                std::vector<uint8_t> jpg;
+                const std::vector<int> params{cv::IMWRITE_JPEG_QUALITY, 78};
+                if (cv::imencode(".jpg", frame, jpg, params)) {
+                    saveJpegFrameIfEnabled(opts_.record_frames_dir, "global", jpg.data(),
+                                           jpg.size(), frame_save_seq_);
+                }
+            }
+
+            if (now_ms >= next_det_ms) {
+                next_det_ms = now_ms + 1200;
+                std::vector<DetectedDeskItem> items;
+                if (homography_.isValid()) {
+                    const std::vector<luma::perception::Detection> empty_yolo;
+                    const auto dets = bottle_detector_.detectGlobal(frame, homography_, empty_yolo);
+                    const float inv_w = 1.0f / static_cast<float>(std::max(1, frame.cols));
+                    const float inv_h = 1.0f / static_cast<float>(std::max(1, frame.rows));
+                    for (const auto& d : dets) {
+                        DetectedDeskItem item{};
+                        item.u_norm = (d.x1 + d.x2) * 0.5f * inv_w;
+                        item.v_norm = (d.y1 + 0.92f * (d.y2 - d.y1)) * inv_h;
+                        item.confidence = d.confidence;
+                        item.label = d.label;
+                        if (const auto pt =
+                                homography_.mapNormalizedToDesk(item.u_norm, item.v_norm)) {
+                            item.has_desk_xy = true;
+                            item.x_mm = pt->x;
+                            item.y_mm = pt->y;
+                            item.z_mm = 0.0f;
+                        }
+                        items.push_back(std::move(item));
+                    }
+                }
+                std::lock_guard<std::mutex> dlock(desk_items_mu_);
+                latest_global_frame_ = frame;
+                latest_desk_items_ = std::move(items);
+            } else {
+                std::lock_guard<std::mutex> dlock(desk_items_mu_);
+                latest_global_frame_ = frame;
+            }
+        }
+    }
+#endif
+
+    luma::core::ArmPose resolveSafeParkPoseLocked() const {
+        return guard_.validatePose(park_pose_, 900U).ok() ? park_pose_ : kSafeLowTorqueParkPose;
+    }
+
+    luma::core::Status emergencyStopLocked(const char* tag) {
+        (void)setLightLocked(0);
+        return movePoseLocked(resolveSafeParkPoseLocked(), 900U, tag);
+    }
+
     luma::core::Status setLightLocked(uint8_t pct) {
         const uint8_t clamped = std::min<uint8_t>(pct, 100U);
         if (opts_.execute && !opts_.mock_hardware && relay_) {
@@ -795,9 +984,17 @@ private:
         torque_enabled_ = true;
         std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(safe_dur) + 200));
 
-        // Mandatory 0x0B closed-loop readback check (ISS-014)
+        // Mandatory 0x0B closed-loop readback check with 1x USB-hub contention retry (ISS-016)
         luma::core::ArmStateMsg rd{};
-        const auto rbst = driver_->verifyPoseReadback(target, rd, 1000);
+        auto rbst = driver_->verifyPoseReadback(target, rd, 1000);
+        if (!rbst.ok()) {
+            std::cerr << "[WARN] " << tag << " 0x0B readback retry once (" << rbst.message << ")\n";
+            if (driver_->moveToPose(target, safe_dur).ok()) {
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(static_cast<int>(safe_dur) + 220));
+                rbst = driver_->verifyPoseReadback(target, rd, 1000);
+            }
+        }
         state_.is_moving = 0;
         if (rbst.ok()) {
             rd.supply_mv = state_.supply_mv;
@@ -813,14 +1010,22 @@ private:
     BridgeCliOptions opts_;
     luma::safety::SafetyGuard guard_;
     luma::algo::HomographyMapper homography_;
+    mutable std::mutex cam_mu_;
 #ifdef LUMA_ENABLE_RKNPU
     luma::perception::DeskBottleDetector bottle_detector_;
+    cv::VideoCapture global_cap_;
+    uint32_t cam_read_failures_ = 0U;
+    std::atomic<bool> cam_stop_{false};
+    std::thread cam_thread_;
+    mutable std::mutex desk_items_mu_;
+    cv::Mat latest_global_frame_;
+    std::vector<DetectedDeskItem> latest_desk_items_;
 #endif
     std::unique_ptr<luma::hal::PosixSerialTransport> arm_transport_;
     std::unique_ptr<luma::execution::NexArmDriver> driver_;
     std::unique_ptr<luma::hal::LcusRelayLight> relay_;
 
-    std::mutex hw_mu_;
+    mutable std::mutex hw_mu_;
     luma::core::ArmPose park_pose_;
     luma::core::ArmStateMsg state_{};
     luma::core::SteadyMs last_voltage_poll_ms_ = 0;
@@ -830,16 +1035,111 @@ private:
 };
 
 // ============================================================================
-// Non-blocking 20ms "LUAU" UDP Audio Receiver/Echo Loop (:17448)
-// Uses udp_audio_protocol.hpp + PassthroughAecEngine (2x10ms split) +
-// AdaptiveJitterBuffer (instant <20ms kBargeInFlush -> luma/v3/telemetry/audio).
+// Async Hardware Action Worker (keeps 900ms 0x0B serial readbacks completely OFF
+// the 20ms ALSA capture/playback audio threads to prevent XRUNs).
+// ============================================================================
+class AsyncActionWorker final {
+public:
+    AsyncActionWorker() = default;
+    ~AsyncActionWorker() { stop(); }
+
+    void start() {
+        stop_flag_.store(false, std::memory_order_release);
+        worker_ = std::thread([this]() { run(); });
+    }
+
+    void stop() noexcept {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stop_flag_.store(true, std::memory_order_release);
+            queue_.clear();
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+    }
+
+    void enqueue(std::function<void()> fn, bool high_priority = false) {
+        if (!fn) return;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (stop_flag_.load(std::memory_order_acquire)) return;
+            if (high_priority) {
+                queue_.clear();
+                queue_.push_front(std::move(fn));
+            } else if (queue_.size() < 4U) {
+                queue_.push_back(std::move(fn));
+            }
+        }
+        cv_.notify_one();
+    }
+
+private:
+    void run() {
+        while (true) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_.wait(lock, [this]() {
+                    return stop_flag_.load(std::memory_order_acquire) || !queue_.empty();
+                });
+                if (stop_flag_.load(std::memory_order_acquire) && queue_.empty()) {
+                    return;
+                }
+                task = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            task();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> queue_;
+    std::atomic<bool> stop_flag_{false};
+    std::thread worker_;
+};
+
+float computeFrameRms(const int16_t* samples, std::size_t count) noexcept {
+    if (samples == nullptr || count == 0U) return 0.0f;
+    double sum_sq = 0.0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const double v = static_cast<double>(samples[i]);
+        sum_sq += v * v;
+    }
+    return static_cast<float>(std::sqrt(sum_sq / static_cast<double>(count)));
+}
+
+// ============================================================================
+// Full-Duplex 20ms "LUAU" UDP Audio + Linggou R1 6-Mic ALSA/DOA + Local KWS Loop
+//   - Auto-unlocks ListenGo R1 UAC beamformer on startup via setBeam(0) (ISS-022).
+//   - Dual fan-out from 16kHz R1 capture:
+//       1) Board-local Sherpa-ONNX KWS ("停下来" -> zero-network instant stop)
+//       2) EchoGuardAecEngine / SonoraAec3 -> 20ms UDP LUAU uplink (:17448)
+//   - Downlink AdaptiveJitterBuffer -> USB speaker ALSA playback + <20ms barge-in drop.
 // ============================================================================
 class UdpAudioBridgeLoop final {
 public:
-    UdpAudioBridgeLoop(const std::string& bind_address,
-                       uint16_t udp_port,
-                       luma::core::ITransportBridge& bridge)
-        : bind_address_(bind_address), udp_port_(udp_port), bridge_(bridge), jitter_buf_(2U, 16U) {}
+    UdpAudioBridgeLoop(const BridgeCliOptions& opts,
+                       luma::core::ITransportBridge& bridge,
+                       HardwareController& hw,
+                       luma::app::EmbodiedToolRouter& router)
+        : opts_(opts),
+          bridge_(bridge),
+          hw_(hw),
+          router_(router),
+          jitter_buf_(2U, 24U) {
+#ifdef LUMA_HAS_SONORA_AEC3
+        aec_ = std::make_unique<luma::perception::SonoraAec3Engine>();
+#else
+        if (opts_.aec_mode == "passthrough") {
+            aec_ = std::make_unique<luma::perception::PassthroughAecEngine>();
+        } else {
+            aec_ = std::make_unique<luma::perception::EchoGuardAecEngine>();
+        }
+#endif
+    }
 
     ~UdpAudioBridgeLoop() {
         stop();
@@ -860,10 +1160,10 @@ public:
 
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
-        addr.sin_port = htons(udp_port_);
-        if (bind_address_.empty() || bind_address_ == "0.0.0.0") {
+        addr.sin_port = htons(opts_.udp_port);
+        if (opts_.bind_address.empty() || opts_.bind_address == "0.0.0.0") {
             addr.sin_addr.s_addr = htonl(INADDR_ANY);
-        } else if (::inet_pton(AF_INET, bind_address_.c_str(), &addr.sin_addr) != 1) {
+        } else if (::inet_pton(AF_INET, opts_.bind_address.c_str(), &addr.sin_addr) != 1) {
             ::close(sock_fd_);
             sock_fd_ = -1;
             return luma::core::Status::Error(luma::core::ErrorCode::kInvalidArg,
@@ -877,16 +1177,40 @@ public:
                                              "UDP audio bind() failed");
         }
 
+        action_worker_.start();
+        initOptionalAudioHardware();
+
         stop_flag_.store(false, std::memory_order_release);
-        thread_ = std::thread([this]() { runLoop(); });
+        rx_play_thread_ = std::thread([this]() { runRxAndPlaybackLoop(); });
+        tx_cap_thread_ = std::thread([this]() { runCaptureAndTxLoop(); });
         return luma::core::Status::Ok();
     }
 
     void stop() noexcept {
         stop_flag_.store(true, std::memory_order_release);
-        if (thread_.joinable()) {
-            thread_.join();
+        if (doa_source_) {
+            doa_source_->stop();
         }
+        if (rx_play_thread_.joinable()) {
+            rx_play_thread_.join();
+        }
+        if (tx_cap_thread_.joinable()) {
+            tx_cap_thread_.join();
+        }
+        action_worker_.stop();
+#ifdef LUMA_HAS_ALSA
+        {
+            std::lock_guard<std::mutex> lock(playback_mu_);
+            if (playback_dev_) {
+                playback_dev_->close();
+                playback_dev_.reset();
+            }
+        }
+        if (capture_dev_) {
+            capture_dev_->close();
+            capture_dev_.reset();
+        }
+#endif
         if (sock_fd_ >= 0) {
             ::close(sock_fd_);
             sock_fd_ = -1;
@@ -894,14 +1218,237 @@ public:
     }
 
 private:
-    void runLoop() {
+    void publishAudioTelemetry(const std::string& json) {
+        luma::core::TelemetryEnvelope env{};
+        env.key_expr = "luma/v3/telemetry/audio";
+        env.qos = luma::core::TransportQos::kBlockRealtime;
+        env.timestamp_ms = luma::core::steadyNowMs();
+        env.payload.assign(json.begin(), json.end());
+        (void)bridge_.publishTelemetry(env);
+    }
+
+    bool isSpeakerRecentlyActive(luma::core::SteadyMs now_ms) const noexcept {
+        const luma::core::SteadyMs last_ms = last_playback_ms_.load(std::memory_order_acquire);
+        return last_ms > 0 && (now_ms - last_ms) <= 450;
+    }
+
+    void initOptionalAudioHardware() {
+        if (opts_.mock_hardware || opts_.disable_audio_hw) {
+            std::cout << "[AUDIO] Hardware audio disabled (mock=" << opts_.mock_hardware
+                      << ", no_audio_hw=" << opts_.disable_audio_hw
+                      << ", aec=" << aec_->backendName() << ")\n";
+            return;
+        }
+
+        // 1. Load DOA calibration config & start Linggou R1 DOA serial (/dev/luma_doa)
+        luma::algo::DoaYawConfig doa_cfg{};
+        if (!opts_.doa_config_path.empty()) {
+            if (luma::algo::DoaYawMapper::loadConfigFromFile(opts_.doa_config_path, doa_cfg).ok()) {
+                std::cout << "[AUDIO] Loaded DOA config from " << opts_.doa_config_path
+                          << " (zero_offset=" << doa_cfg.zero_offset_deg
+                          << ", sign=" << doa_cfg.angle_sign << ")\n";
+            }
+        }
+        const luma::safety::SafetyLimits hard_lim{};
+        doa_cfg.min_yaw_deg = std::max(doa_cfg.min_yaw_deg, hard_lim.id1_min_deg);
+        doa_cfg.max_yaw_deg = std::min(doa_cfg.max_yaw_deg, hard_lim.id1_max_deg);
+        doa_mapper_ = luma::algo::DoaYawMapper(doa_cfg);
+
+        if (!opts_.doa_serial.empty()) {
+            auto doa_transport =
+                std::make_shared<luma::hal::PosixSerialTransport>(opts_.doa_serial, 115200U);
+            luma::perception::LinggouDoaSourceConfig src_cfg{};
+            src_cfg.cooldown_ms = 900;
+            doa_source_ =
+                std::make_unique<luma::perception::LinggouDoaSource>(doa_transport, src_cfg);
+            if (!opts_.allow_self_wake) {
+                (void)doa_source_->setMuteGate(
+                    [this](luma::core::SteadyMs now_ms) { return isSpeakerRecentlyActive(now_ms); });
+            }
+            const auto dst = doa_source_->start(
+                [this](const luma::perception::linggou::WakeupEvent& ev) { onDoaWakeup(ev); });
+            if (dst.ok()) {
+                std::cout << "[AUDIO] Linggou R1 DOA active on " << opts_.doa_serial << "\n";
+                // ISS-022: Keep R1 in 360-deg omnidirectional wake search by default (init_beam=-1)
+                // so "你好露玛" wakes from any desk angle and auto-locks the speaker's directional
+                // beam. Manual setBeam(0..5) locks a single beam and suppresses other angles.
+                if (opts_.init_beam >= 0 && opts_.init_beam <= 5) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                    std::string beam_ack;
+                    const auto bst = doa_source_->setBeam(opts_.init_beam, beam_ack, 1500);
+                    if (bst.ok()) {
+                        std::cout << "[AUDIO] Manual R1 startup setBeam(" << opts_.init_beam
+                                  << ") (ack=" << beam_ack << ")\n";
+                    } else {
+                        std::cout << "[AUDIO] setBeam(" << opts_.init_beam
+                                  << ") attempt: " << bst.message << "\n";
+                    }
+                }
+            } else {
+                std::cout << "[WARN] DOA serial " << opts_.doa_serial
+                          << " unavailable: " << dst.message << "\n";
+                doa_source_.reset();
+            }
+        }
+
+#ifdef LUMA_HAS_ALSA
+        // 2. Open R1 UAC 16kHz mono capture (hw:CARD=L6Microphone,DEV=0)
+        if (!opts_.capture_alsa.empty()) {
+            auto cap = std::make_unique<luma::hal::AlsaAudioDevice>();
+            luma::hal::AudioConfig cap_cfg{};
+            cap_cfg.device_name = opts_.capture_alsa;
+            cap_cfg.direction = luma::hal::AudioDirection::kCapture;
+            cap_cfg.sample_rate_hz = 16000U;
+            cap_cfg.channels = 1U;
+            cap_cfg.bits_per_sample = 16U;
+            cap_cfg.period_frames = 320U;   // 20ms @ 16kHz
+            cap_cfg.buffer_frames = 1600U;  // 100ms
+            cap_cfg.enable_es8388_i2c_fix = false;
+            const auto cst = cap->open(cap_cfg);
+            if (cst.ok()) {
+                std::cout << "[AUDIO] Opened R1 capture ALSA " << opts_.capture_alsa << " ("
+                          << cap->config().sample_rate_hz << "Hz, " << cap->config().channels
+                          << "ch)\n";
+                capture_dev_ = std::move(cap);
+            } else {
+                std::cout << "[WARN] Capture ALSA " << opts_.capture_alsa
+                          << " unavailable (" << cst.message << "); falling back to silence\n";
+            }
+        }
+
+        // 3. Open USB speaker 16kHz playback (plughw:CARD=Device,DEV=0)
+        if (!opts_.playback_alsa.empty()) {
+            auto play = std::make_unique<luma::hal::AlsaAudioDevice>();
+            luma::hal::AudioConfig play_cfg{};
+            play_cfg.device_name = opts_.playback_alsa;
+            play_cfg.direction = luma::hal::AudioDirection::kPlayback;
+            play_cfg.sample_rate_hz = 16000U;
+            play_cfg.channels = 1U;
+            play_cfg.bits_per_sample = 16U;
+            play_cfg.period_frames = 320U;   // 20ms @ 16kHz
+            play_cfg.buffer_frames = 2560U;  // 160ms jitter cushion, instant drop() on barge-in
+            play_cfg.enable_es8388_i2c_fix = false;
+            const auto pst = play->open(play_cfg);
+            if (pst.ok()) {
+                std::cout << "[AUDIO] Opened speaker playback ALSA " << opts_.playback_alsa << " ("
+                          << play->config().sample_rate_hz << "Hz, " << play->config().channels
+                          << "ch)\n";
+                playback_dev_ = std::move(play);
+            } else {
+                std::cout << "[WARN] Playback ALSA " << opts_.playback_alsa
+                          << " unavailable (" << pst.message << ")\n";
+            }
+        }
+#endif
+
+#ifdef LUMA_HAS_SHERPA_ONNX
+        // 4. Open board-local offline Sherpa-ONNX KWS ("停下来" zero-network emergency stop)
+        std::error_code ec;
+        if (!opts_.kws_model_dir.empty() && std::filesystem::exists(opts_.kws_model_dir, ec)) {
+            auto kws = std::make_unique<luma::perception::SherpaKwsEngine>();
+            luma::perception::SherpaKwsConfig kcfg{};
+            kcfg.model_dir = opts_.kws_model_dir;
+            // Inline multi-tone keywords buffer covers both accented ("l ái / x ià") and
+            // room-air neutral-tone ("x ia") pronunciation of "停下来" for reliable offline stop.
+            kcfg.keywords_buf =
+                "n ǐ h ǎo l ù m ǎ @你好露玛\n"
+                "g uān b ì t ái d ēng @关闭台灯\n"
+                "t íng x ià l ái @停下来\n"
+                "t íng x ia l ái @停下来\n"
+                "h uī f ù b àn d ú @恢复伴读\n";
+            kcfg.sample_rate_hz = 16000U;
+            kcfg.num_threads = 2;
+            kcfg.keywords_score = 3.5f;
+            kcfg.keywords_threshold = 0.06f;
+            const auto kst = kws->init(kcfg);
+            if (kst.ok()) {
+                std::cout << "[AUDIO] Offline emergency-stop KWS ready (" << opts_.kws_model_dir
+                          << ")\n";
+                kws_engine_ = std::move(kws);
+            } else {
+                std::cout << "[WARN] Offline KWS init skipped: " << kst.message << "\n";
+            }
+        }
+#endif
+    }
+
+    void onDoaWakeup(const luma::perception::linggou::WakeupEvent& ev) {
+        last_doa_wakeup_ms_.store(luma::core::steadyNowMs(), std::memory_order_release);
+        if (ev.beam >= 0 && ev.beam <= 5) {
+            active_beam_.store(ev.beam, std::memory_order_release);
+        }
+        aec_->forceDoubleTalkOpen(100U);  // Open 1.0s punch-through window on wake word
+        const float cur_yaw = hw_.currentYawDeg();
+        const auto plan = doa_mapper_.planTurn(ev.angle_deg, cur_yaw);
+
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(2);
+        oss << "{\"timestamp_ms\":" << luma::core::steadyNowMs()
+            << ",\"event\":\"doa_wakeup\""
+            << ",\"keyword\":\"" << luma::core::TcpJsonBridge::escapeJsonString(ev.keyword) << "\""
+            << ",\"raw_angle_deg\":" << ev.angle_deg
+            << ",\"current_yaw_deg\":" << cur_yaw
+            << ",\"target_yaw_deg\":" << plan.target_yaw_deg
+            << ",\"should_move\":" << (plan.should_move ? "true" : "false")
+            << ",\"clamped\":" << (plan.clamped ? "true" : "false")
+            << ",\"plan_status\":\"" << luma::algo::doaPlanStatusName(plan.status) << "\""
+            << ",\"beam\":" << ev.beam
+            << ",\"score\":" << ev.score << "}";
+        publishAudioTelemetry(oss.str());
+
+        std::cout << "[DOA] Wake kw=\"" << ev.keyword << "\" raw=" << ev.angle_deg
+                  << "deg -> target_yaw=" << plan.target_yaw_deg
+                  << "deg status=" << luma::algo::doaPlanStatusName(plan.status) << "\n"
+                  << std::flush;
+
+        if (plan.should_move) {
+            const float target_yaw = plan.target_yaw_deg;
+            action_worker_.enqueue([this, target_yaw]() {
+                (void)hw_.expressState("look_at_speaker", 0U, true, target_yaw);
+            });
+        }
+    }
+
+    void triggerLocalEmergencyStop(const std::string& keyword, float score) {
+        const auto now_ms = luma::core::steadyNowMs();
+        const auto prev_ms = last_emergency_stop_ms_.load(std::memory_order_acquire);
+        if (prev_ms > 0 && (now_ms - prev_ms) < 1200) {
+            return;
+        }
+        last_emergency_stop_ms_.store(now_ms, std::memory_order_release);
+
+        const std::size_t flushed = jitter_buf_.flush();
+        aec_->requestReset();
+#ifdef LUMA_HAS_ALSA
+        {
+            std::lock_guard<std::mutex> lock(playback_mu_);
+            if (playback_dev_ && playback_dev_->isOpen()) {
+                (void)playback_dev_->drop();
+            }
+        }
+#endif
+        router_.cancelSpotlightLease();
+
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(2);
+        oss << "{\"timestamp_ms\":" << now_ms
+            << ",\"event\":\"local_emergency_stop\""
+            << ",\"keyword\":\"" << luma::core::TcpJsonBridge::escapeJsonString(keyword) << "\""
+            << ",\"score\":" << score
+            << ",\"flushed_frames\":" << flushed << "}";
+        publishAudioTelemetry(oss.str());
+
+        std::cout << "[LOCAL-KWS-STOP] Emergency stop triggered by \"" << keyword
+                  << "\" (score=" << score << ")\n"
+                  << std::flush;
+
+        action_worker_.enqueue([this]() { (void)hw_.emergencyStop("local_kws_emergency_stop"); },
+                               /*high_priority=*/true);
+    }
+
+    void runRxAndPlaybackLoop() {
         uint8_t rx_buf[2048];
         std::vector<int16_t> playback_frame;
-        std::vector<int16_t> near_frame(luma::perception::kAecFrameSamples20ms, 0);
-        std::vector<int16_t> clean_frame(luma::perception::kAecFrameSamples20ms, 0);
-        uint32_t tx_seq = 1U;
-        sockaddr_in last_peer{};
-        bool has_peer = false;
         auto next_tick = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
 
         while (!stop_flag_.load(std::memory_order_acquire)) {
@@ -922,13 +1469,26 @@ private:
                                                           hdr)) {
                         continue;
                     }
-                    last_peer = peer;
-                    has_peer = true;
-                    ++packets_received_;
+                    {
+                        std::lock_guard<std::mutex> lock(peer_mu_);
+                        last_peer_ = peer;
+                        has_peer_ = true;
+                    }
+                    const uint64_t rx_cnt =
+                        packets_received_.fetch_add(1U, std::memory_order_relaxed) + 1U;
 
                     if ((hdr.flags & luma::core::kUdpAudioFlagBargeInFlush) != 0U) {
                         const auto t0 = std::chrono::steady_clock::now();
                         const std::size_t flushed = jitter_buf_.flush();
+                        aec_->requestReset();
+#ifdef LUMA_HAS_ALSA
+                        {
+                            std::lock_guard<std::mutex> lock(playback_mu_);
+                            if (playback_dev_ && playback_dev_->isOpen()) {
+                                (void)playback_dev_->drop();
+                            }
+                        }
+#endif
                         const auto t1 = std::chrono::steady_clock::now();
                         const double flush_ms =
                             std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -941,16 +1501,15 @@ private:
                             << ",\"flush_latency_ms\":" << flush_ms
                             << ",\"flushed_frames\":" << flushed
                             << ",\"total_flushes\":" << jb_stats.flushes
-                            << ",\"packets_received\":" << packets_received_
-                            << ",\"aec_backend\":\"" << aec_.backendName() << "\"}";
-                        const std::string json = oss.str();
+                            << ",\"packets_received\":" << rx_cnt
+                            << ",\"aec_backend\":\"" << aec_->backendName() << "\"}";
+                        publishAudioTelemetry(oss.str());
+                        continue;
+                    }
 
-                        luma::core::TelemetryEnvelope env{};
-                        env.key_expr = "luma/v3/telemetry/audio";
-                        env.qos = luma::core::TransportQos::kBlockRealtime;
-                        env.timestamp_ms = luma::core::steadyNowMs();
-                        env.payload.assign(json.begin(), json.end());
-                        (void)bridge_.publishTelemetry(env);
+                    // Empty keepalive/peer-registration packet (payload_bytes == 0): do not push to JB.
+                    if (hdr.payload_bytes == 0U ||
+                        static_cast<std::size_t>(n) <= luma::core::kUdpAudioHeaderBytes) {
                         continue;
                     }
 
@@ -972,49 +1531,267 @@ private:
 
             const auto now = std::chrono::steady_clock::now();
             if (now >= next_tick) {
-                next_tick = now + std::chrono::milliseconds(20);
+                next_tick += std::chrono::milliseconds(20);
+                if (now > next_tick + std::chrono::milliseconds(60)) {
+                    next_tick = now + std::chrono::milliseconds(20);
+                }
                 if (jitter_buf_.popNext(playback_frame, luma::perception::kAecFrameSamples20ms)) {
-                    aec_.pushFarEndReference(playback_frame.data(), playback_frame.size());
-                    (void)aec_.process20ms(near_frame.data(), clean_frame.data(),
-                                           clean_frame.size());
-
-                    if (has_peer) {
-                        constexpr std::size_t kPcmBytes =
-                            luma::perception::kAecFrameSamples20ms * 2U;
-                        uint8_t tx_buf[luma::core::kUdpAudioHeaderBytes + kPcmBytes];
-                        luma::core::UdpAudioFrameHeader tx_hdr{};
-                        tx_hdr.flags = luma::core::kUdpAudioFlagSilence;
-                        tx_hdr.channels = 1U;
-                        tx_hdr.seq = tx_seq++;
-                        tx_hdr.sample_rate = 16000U;
-                        tx_hdr.timestamp_ms = static_cast<uint64_t>(luma::core::steadyNowMs());
-                        tx_hdr.payload_bytes = static_cast<uint16_t>(kPcmBytes);
-                        if (luma::core::encodeUdpAudioHeader(tx_hdr, tx_buf, sizeof(tx_buf))) {
-                            uint8_t* dst = tx_buf + luma::core::kUdpAudioHeaderBytes;
-                            for (std::size_t i = 0; i < clean_frame.size(); ++i) {
-                                luma::core::writeLe16(dst + i * 2U,
-                                                      static_cast<uint16_t>(clean_frame[i]));
-                            }
-                            const ssize_t ignored = ::sendto(
-                                sock_fd_, tx_buf, sizeof(tx_buf), MSG_NOSIGNAL,
-                                reinterpret_cast<const sockaddr*>(&last_peer), sizeof(last_peer));
-                            (void)ignored;
+                    last_playback_ms_.store(luma::core::steadyNowMs(), std::memory_order_release);
+                    aec_->pushFarEndReference(playback_frame.data(), playback_frame.size());
+#ifdef LUMA_HAS_ALSA
+                    {
+                        std::lock_guard<std::mutex> lock(playback_mu_);
+                        if (playback_dev_ && playback_dev_->isOpen()) {
+                            std::size_t written = 0;
+                            (void)playback_dev_->writeFrames(playback_frame.data(),
+                                                             playback_frame.size(), 60U, written);
                         }
                     }
+#endif
                 }
             }
         }
     }
 
-    std::string bind_address_;
-    uint16_t udp_port_;
+    void runCaptureAndTxLoop() {
+        std::vector<int16_t> near_frame(luma::perception::kAecFrameSamples20ms, 0);
+        std::vector<int16_t> clean_frame(luma::perception::kAecFrameSamples20ms, 0);
+#ifdef LUMA_HAS_SHERPA_ONNX
+        std::vector<float> kws_float_buf(luma::perception::kAecFrameSamples20ms, 0.0f);
+#endif
+        uint32_t tx_seq = 1U;
+        auto next_synth_tick = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+        auto next_tx_floor = std::chrono::steady_clock::now();
+        luma::core::SteadyMs next_stats_ms = luma::core::steadyNowMs() + 2000;
+#ifdef LUMA_HAS_ALSA
+        uint32_t consecutive_cap_failures = 0U;
+#endif
+        float max_near_rms_window = 0.0f;
+        float max_clean_rms_window = 0.0f;
+
+        while (!stop_flag_.load(std::memory_order_acquire)) {
+            bool captured_hw = false;
+#ifdef LUMA_HAS_ALSA
+            if (capture_dev_ && capture_dev_->isOpen()) {
+                std::size_t total_got = 0;
+                int retry_reads = 0;
+                while (total_got < near_frame.size() &&
+                       !stop_flag_.load(std::memory_order_acquire) && retry_reads < 16) {
+                    std::size_t got = 0;
+                    const auto rst = capture_dev_->readFrames(
+                        near_frame.data() + total_got, near_frame.size() - total_got, 250U, got);
+                    if (rst.ok()) {
+                        if (got > 0U) {
+                            total_got += got;
+                        } else {
+                            ++retry_reads;
+                            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        }
+                        continue;
+                    }
+                    if (rst.code == luma::core::ErrorCode::kTimeout) {
+                        // ALSA period size (~213 frames on USB UAC) returned partial chunk then -EAGAIN;
+                        // wait briefly for remaining samples instead of zero-padding mid-frame!
+                        ++retry_reads;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        continue;
+                    }
+                    break;
+                }
+                if (total_got == near_frame.size()) {
+                    captured_hw = true;
+                    consecutive_cap_failures = 0U;
+                } else if (total_got > 0U) {
+                    std::fill(near_frame.begin() + static_cast<std::ptrdiff_t>(total_got),
+                              near_frame.end(), 0);
+                    captured_hw = true;
+                    consecutive_cap_failures = 0U;
+                } else {
+                    ++consecutive_cap_failures;
+                    if (consecutive_cap_failures >= 8U) {
+                        // Self-heal UAC capture handle after transient USB Hub stall.
+                        const auto cfg = capture_dev_->config();
+                        capture_dev_->close();
+                        (void)capture_dev_->open(cfg);
+                        consecutive_cap_failures = 0U;
+                    }
+                }
+            }
+#endif
+            if (!captured_hw) {
+                std::this_thread::sleep_until(next_synth_tick);
+                next_synth_tick += std::chrono::milliseconds(20);
+                std::fill(near_frame.begin(), near_frame.end(), 0);
+            }
+
+            const float near_rms = computeFrameRms(near_frame.data(), near_frame.size());
+            const auto now_tp = std::chrono::steady_clock::now();
+            if (captured_hw && near_rms < 1.0f && now_tp < next_tx_floor) {
+                // Drain R1 pre-wake standby dummy zero-packets (>50Hz) without flooding UDP uplink.
+                continue;
+            }
+            next_tx_floor = now_tp + std::chrono::milliseconds(18);
+            if (near_rms > max_near_rms_window) {
+                max_near_rms_window = near_rms;
+            }
+
+#ifdef LUMA_HAS_SHERPA_ONNX
+            // Fan-out #1: Board-local offline emergency stop ("停下来") — works even with Ethernet unplugged!
+            if (kws_engine_ && kws_engine_->isReady() &&
+                !isSpeakerRecentlyActive(luma::core::steadyNowMs())) {
+                int32_t frame_peak = 0;
+                for (std::size_t i = 0; i < near_frame.size(); ++i) {
+                    const int32_t a = std::abs(static_cast<int32_t>(near_frame[i]));
+                    if (a > frame_peak) frame_peak = a;
+                }
+                // Adaptive non-clipping gain: boost quiet far-field speech while never clipping loud speech.
+                float eff_gain = opts_.kws_gain;
+                if (frame_peak > 800 && frame_peak < 9000) {
+                    eff_gain = std::min(2.4f, 14000.0f / static_cast<float>(frame_peak));
+                } else if (frame_peak >= 14000) {
+                    eff_gain = std::min(eff_gain, 24000.0f / static_cast<float>(frame_peak));
+                }
+                for (std::size_t i = 0; i < near_frame.size(); ++i) {
+                    const float scaled =
+                        (static_cast<float>(near_frame[i]) / 32768.0f) * eff_gain;
+                    kws_float_buf[i] = std::clamp(scaled, -1.0f, 1.0f);
+                }
+                std::string hit_kw;
+                float hit_score = 0.0f;
+                if (kws_engine_->feedAudio(kws_float_buf.data(), kws_float_buf.size(), hit_kw,
+                                           hit_score)) {
+                    if (hit_kw.find("停下来") != std::string::npos ||
+                        hit_kw.find("关闭台灯") != std::string::npos) {
+                        triggerLocalEmergencyStop(hit_kw, hit_score);
+                    } else if (hit_kw.find("你好露玛") != std::string::npos) {
+                        // ISS-018 dual-redundant wake fallback: if R1 UART 0x04 temporarily stays
+                        // silent while UAC is streaming, Sherpa-ONNX KWS opens the stage-ptt gate.
+                        const auto now_wake = luma::core::steadyNowMs();
+                        const auto prev_wake =
+                            last_doa_wakeup_ms_.load(std::memory_order_acquire);
+                        if (prev_wake == 0 || (now_wake - prev_wake) > 1500) {
+                            last_doa_wakeup_ms_.store(now_wake, std::memory_order_release);
+                            aec_->forceDoubleTalkOpen(100U);
+                            const float cur_yaw = hw_.currentYawDeg();
+                            std::ostringstream woss;
+                            woss << std::fixed << std::setprecision(2);
+                            woss << "{\"timestamp_ms\":" << now_wake
+                                 << ",\"event\":\"doa_wakeup\""
+                                 << ",\"keyword\":\"你好露玛\""
+                                 << ",\"source\":\"sherpa_kws_fallback\""
+                                 << ",\"raw_angle_deg\":-1"
+                                 << ",\"current_yaw_deg\":" << cur_yaw
+                                 << ",\"target_yaw_deg\":" << cur_yaw
+                                 << ",\"should_move\":false"
+                                 << ",\"clamped\":false"
+                                 << ",\"plan_status\":\"kKwsFallback\""
+                                 << ",\"beam\":" << active_beam_.load(std::memory_order_acquire)
+                                 << ",\"score\":" << hit_score << "}";
+                            publishAudioTelemetry(woss.str());
+                            std::cout << "[DOA-KWS-FALLBACK] Wake kw=\"" << hit_kw
+                                      << "\" (score=" << hit_score << ")\n"
+                                      << std::flush;
+                        }
+                    }
+                }
+            }
+#endif
+
+            // Fan-out #2: AEC / EchoGuard -> 20ms UDP LUAU uplink to Host (:17448)
+            (void)aec_->process20ms(near_frame.data(), clean_frame.data(), clean_frame.size());
+            const float clean_rms = computeFrameRms(clean_frame.data(), clean_frame.size());
+            if (clean_rms > max_clean_rms_window) {
+                max_clean_rms_window = clean_rms;
+            }
+
+            sockaddr_in peer_copy{};
+            bool have_peer = false;
+            {
+                std::lock_guard<std::mutex> lock(peer_mu_);
+                peer_copy = last_peer_;
+                have_peer = has_peer_;
+            }
+
+            if (have_peer) {
+                constexpr std::size_t kPcmBytes =
+                    luma::perception::kAecFrameSamples20ms * 2U;
+                uint8_t tx_buf[luma::core::kUdpAudioHeaderBytes + kPcmBytes];
+                luma::core::UdpAudioFrameHeader tx_hdr{};
+                tx_hdr.flags = (clean_rms < 12.0f) ? luma::core::kUdpAudioFlagSilence : 0U;
+                tx_hdr.channels = 1U;
+                tx_hdr.seq = tx_seq++;
+                tx_hdr.sample_rate = 16000U;
+                tx_hdr.timestamp_ms = static_cast<uint64_t>(luma::core::steadyNowMs());
+                tx_hdr.payload_bytes = static_cast<uint16_t>(kPcmBytes);
+                if (luma::core::encodeUdpAudioHeader(tx_hdr, tx_buf, sizeof(tx_buf))) {
+                    uint8_t* dst = tx_buf + luma::core::kUdpAudioHeaderBytes;
+                    for (std::size_t i = 0; i < clean_frame.size(); ++i) {
+                        luma::core::writeLe16(dst + i * 2U,
+                                              static_cast<uint16_t>(clean_frame[i]));
+                    }
+                    const ssize_t sent =
+                        ::sendto(sock_fd_, tx_buf, sizeof(tx_buf), MSG_NOSIGNAL,
+                                 reinterpret_cast<const sockaddr*>(&peer_copy), sizeof(peer_copy));
+                    if (sent > 0) {
+                        packets_sent_.fetch_add(1U, std::memory_order_relaxed);
+                    }
+                }
+            }
+
+            const auto now_ms = luma::core::steadyNowMs();
+            if (now_ms >= next_stats_ms) {
+                next_stats_ms = now_ms + 2000;
+                std::ostringstream oss;
+                oss << std::fixed << std::setprecision(2);
+                oss << "{\"timestamp_ms\":" << now_ms
+                    << ",\"event\":\"audio_stats\""
+                    << ",\"max_near_rms\":" << max_near_rms_window
+                    << ",\"max_clean_rms\":" << max_clean_rms_window
+                    << ",\"packets_sent\":" << packets_sent_.load(std::memory_order_relaxed)
+                    << ",\"packets_received\":" << packets_received_.load(std::memory_order_relaxed)
+                    << ",\"capture_hw\":" << (captured_hw ? "true" : "false")
+                    << ",\"aec_backend\":\"" << aec_->backendName() << "\"}";
+                publishAudioTelemetry(oss.str());
+                max_near_rms_window = 0.0f;
+                max_clean_rms_window = 0.0f;
+            }
+        }
+    }
+
+    BridgeCliOptions opts_;
     luma::core::ITransportBridge& bridge_;
+    HardwareController& hw_;
+    luma::app::EmbodiedToolRouter& router_;
     int sock_fd_ = -1;
     std::atomic<bool> stop_flag_{false};
-    std::thread thread_;
-    luma::perception::PassthroughAecEngine aec_;
+    std::thread rx_play_thread_;
+    std::thread tx_cap_thread_;
+
+    std::mutex peer_mu_;
+    sockaddr_in last_peer_{};
+    bool has_peer_ = false;
+
+    std::unique_ptr<luma::perception::IAecEngine> aec_;
     luma::perception::AdaptiveJitterBuffer jitter_buf_;
-    uint64_t packets_received_ = 0;
+    luma::algo::DoaYawMapper doa_mapper_;
+    std::unique_ptr<luma::perception::LinggouDoaSource> doa_source_;
+    AsyncActionWorker action_worker_;
+
+#ifdef LUMA_HAS_ALSA
+    std::unique_ptr<luma::hal::AlsaAudioDevice> capture_dev_;
+    std::mutex playback_mu_;
+    std::unique_ptr<luma::hal::AlsaAudioDevice> playback_dev_;
+#endif
+#ifdef LUMA_HAS_SHERPA_ONNX
+    std::unique_ptr<luma::perception::SherpaKwsEngine> kws_engine_;
+#endif
+
+    std::atomic<luma::core::SteadyMs> last_playback_ms_{0};
+    std::atomic<luma::core::SteadyMs> last_doa_wakeup_ms_{0};
+    std::atomic<luma::core::SteadyMs> last_emergency_stop_ms_{0};
+    std::atomic<int> active_beam_{0};
+    std::atomic<uint64_t> packets_received_{0};
+    std::atomic<uint64_t> packets_sent_{0};
 };
 
 }  // namespace
@@ -1091,7 +1868,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    UdpAudioBridgeLoop udp_loop(opts.bind_address, opts.udp_port, *bridge);
+    UdpAudioBridgeLoop udp_loop(opts, *bridge, hw, router);
     if (const auto ust = udp_loop.start(); !ust.ok()) {
         std::cerr << "[FATAL] UDP audio bridge start failed: " << ust.message << "\n";
         bridge->close();
@@ -1137,7 +1914,7 @@ int main(int argc, char** argv) {
             (void)bridge->publishTelemetry(env);
         }
 
-        // Periodic desk_objects telemetry
+        // Periodic desk_objects telemetry (cached asynchronously by cam_thread_)
         if (now_ms >= next_vision_pub_ms) {
             next_vision_pub_ms = now_ms + opts.vision_period_ms;
             const auto items = hw.detectDeskObjects();

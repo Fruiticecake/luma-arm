@@ -327,4 +327,9 @@ SpotlightLeaseState EmbodiedToolRouter::spotlightLease() const {
     return lease_;
 }
 
+void EmbodiedToolRouter::cancelSpotlightLease() noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    lease_.active = false;
+}
+
 }  // namespace luma::app
