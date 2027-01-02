@@ -88,12 +88,13 @@ if(LUMA_ENABLE_AEC3)
     )
 endif()
 
-# 严格无环 DAG：core -> safety / hal / algo / perception -> execution / cognition -> skills
+# 严格无环 DAG：core -> safety / hal / algo / perception -> sim / execution / cognition -> skills -> app
 add_subdirectory(src/core)
 add_subdirectory(src/safety)
 add_subdirectory(src/hal)
 add_subdirectory(src/algo)
 add_subdirectory(src/perception)
+add_subdirectory(src/sim)
 add_subdirectory(src/execution)
 add_subdirectory(src/cognition)
 add_subdirectory(src/skills)
