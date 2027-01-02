@@ -23,6 +23,11 @@ import {
   type OrchPlanGoalReceipt,
   type OrchPlannedTaskEntry,
 } from './goal-planner.js';
+import {
+  inspectTaskReviewDiff,
+  type OrchInspectReviewInput,
+  type OrchInspectReviewResult,
+} from './diff-review-inspector.js';
 import { ScopeLockManager } from './scope-lock.js';
 import { Win32AdapterWrapper } from './win32-adapter.js';
 import { wrapProcessManagerForWin32 } from './win32-silent-spawn.js';
@@ -692,6 +697,62 @@ export class OrchBridge extends EventEmitter {
 
   public async listGoals(): Promise<OrchGoal[]> {
     return this.getContainer().goalService.list();
+  }
+
+  /**
+   * Extracts structured, secret-redacted git diff stats, per-file bounded hunks,
+   * and test results for a pending review task (`orch_inspect_review`).
+   */
+  public async inspectReview(
+    input: OrchInspectReviewInput = {},
+    opts: { redactText?: (text: string) => string } = {},
+  ): Promise<OrchInspectReviewResult> {
+    const container = this.getContainer();
+    let targetTask: Task | undefined;
+
+    if (input.task_id && input.task_id.trim()) {
+      try {
+        targetTask = await container.taskService.get(input.task_id.trim());
+      } catch {
+        return {
+          ok: false,
+          task_id: input.task_id.trim(),
+          total_files_changed: 0,
+          total_additions: 0,
+          total_deletions: 0,
+          diff_stat_summary: '',
+          files: [],
+          voice_summary: `未找到编号为 ${input.task_id.trim()} 的开发任务。`,
+          error_code: 'TASK_NOT_FOUND',
+          message: `未找到任务 "${input.task_id.trim()}"。`,
+        };
+      }
+    } else {
+      const reviewTasks = await container.taskService.list({ status: 'review' });
+      reviewTasks.sort((a, b) =>
+        (b.updated_at ?? '').localeCompare(a.updated_at ?? ''),
+      );
+      targetTask = reviewTasks[0];
+      if (!targetTask) {
+        return {
+          ok: false,
+          task_id: '',
+          total_files_changed: 0,
+          total_additions: 0,
+          total_deletions: 0,
+          diff_stat_summary: '',
+          files: [],
+          voice_summary: '当前没有处于待审（review）状态的开发任务。',
+          error_code: 'NO_PENDING_REVIEW_TASK',
+          message: '当前没有处于 review 待审状态的任务可供审阅。',
+        };
+      }
+    }
+
+    return inspectTaskReviewDiff(targetTask, input, {
+      workspaceRoot: this.workspaceRoot,
+      redactText: opts.redactText,
+    });
   }
 
   public async listTasks(status?: TaskStatus): Promise<Task[]> {

@@ -121,6 +121,32 @@ export const LUMA_MOSS_TOOLS: readonly MossToolDefinition[] = [
   },
   {
     type: 'function',
+    name: 'orch_inspect_review',
+    description: '查询待审（review）任务的改动文件统计（git diff --stat）、单文件核心代码变更摘要及单测状态（已自动脱敏密钥与 .env），供用户口头 approve/reject 前追问细节',
+    execution_mode: 'async_query',
+    read_only: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        task_id: {
+          type: 'string',
+          description: '可选任务 ID；不传则自动选取最新处于 review 待审状态的任务',
+        },
+        file_path: {
+          type: 'string',
+          description: '可选工作区相对文件路径或文件名，用于深挖单个文件的具体 diff hunk 摘要',
+        },
+        max_hunk_chars: {
+          type: 'integer',
+          minimum: 120,
+          maximum: 4000,
+          description: '单文件代码变更片段最大字符数',
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
     name: 'orch_review_action',
     description: '对处于 review 待审状态的 ORCH 任务执行用户口头终审决定（approve 放行 done，或 reject 退回修改）',
     execution_mode: 'sync',
