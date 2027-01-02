@@ -5,6 +5,7 @@ import {
   encodeUdpAudioHeader,
   UDP_AUDIO_DEFAULT_PORT,
   UDP_AUDIO_FLAG_BARGE_IN_FLUSH,
+  UDP_AUDIO_FLAG_SIM_NEAR_END_INJECT,
   UDP_AUDIO_HEADER_BYTES,
   type UdpAudioFrameHeader,
 } from '@luma/contracts';
@@ -113,6 +114,14 @@ export class UdpAudioSocket extends EventEmitter {
 
   public sendBargeInFlush(): Promise<void> {
     return this.sendFrame(new Uint8Array(0), UDP_AUDIO_FLAG_BARGE_IN_FLUSH);
+  }
+
+  /**
+   * Injects a 0 dB simulated near-end 16kHz PCM16 frame into the board's memory KWS + AEC
+   * pipeline (`kUdpAudioFlagSimNearEndInject`) without playing audio on any speaker.
+   */
+  public sendSimNearEndFrame(pcm: Uint8Array, extraFlags = 0): Promise<void> {
+    return this.sendFrame(pcm, UDP_AUDIO_FLAG_SIM_NEAR_END_INJECT | extraFlags);
   }
 
   public async close(): Promise<void> {

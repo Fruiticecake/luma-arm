@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  BOARD_DISCOVERY_DEFAULT_PORT,
   UDP_AUDIO_DEFAULT_PORT,
   ZENOH_KEYS,
   type ArmStateMsg,
@@ -14,6 +15,7 @@ import {
   TcpJsonLineBridgeAdapter,
   UdpAudioSocket,
 } from '@luma/luma-client';
+import { resolveBoardEndpoint } from './board-discovery.js';
 
 function parseArg(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -64,17 +66,34 @@ async function main(): Promise<void> {
   const hostRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
   const args = process.argv.slice(2);
 
-  const boardIp = parseArg(args, '--board-ip') ?? process.env.LUMA_BOARD_IP ?? '127.0.0.1';
-  const bridgePort = parseIntArg(
+  const rawBoardIp = parseArg(args, '--board-ip') ?? process.env.LUMA_BOARD_IP ?? '127.0.0.1';
+  const fallbackBoardIp =
+    parseArg(args, '--board-fallback-ip') ?? process.env.LUMA_BOARD_FALLBACK_IP ?? '127.0.0.1';
+  const discoveryPort = parseIntArg(
+    parseArg(args, '--discovery-port') ?? process.env.LUMA_DISCOVERY_PORT,
+    BOARD_DISCOVERY_DEFAULT_PORT,
+    '--discovery-port',
+  );
+  const defaultBridgePort = parseIntArg(
     parseArg(args, '--bridge-port') ?? process.env.LUMA_BRIDGE_PORT,
     TCP_BRIDGE_DEFAULT_PORT,
     '--bridge-port',
   );
-  const udpAudioPort = parseIntArg(
+  const defaultUdpAudioPort = parseIntArg(
     parseArg(args, '--udp-audio-port') ?? process.env.LUMA_UDP_AUDIO_PORT,
     UDP_AUDIO_DEFAULT_PORT,
     '--udp-audio-port',
   );
+  const resolvedEndpoint = await resolveBoardEndpoint({
+    boardIp: rawBoardIp,
+    fallbackHost: fallbackBoardIp,
+    discoveryPort,
+    defaultTcpPort: defaultBridgePort,
+    defaultUdpAudioPort,
+  });
+  const boardIp = resolvedEndpoint.host;
+  const bridgePort = resolvedEndpoint.tcpPort;
+  const udpAudioPort = resolvedEndpoint.udpAudioPort;
   const telemetryWaitMs = parseIntArg(
     parseArg(args, '--telemetry-wait-ms'),
     1500,

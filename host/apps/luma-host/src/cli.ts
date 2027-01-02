@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  BOARD_DISCOVERY_DEFAULT_PORT,
   UDP_AUDIO_DEFAULT_PORT,
   ZENOH_KEYS,
   type AudioSourceMode,
@@ -19,6 +20,7 @@ import {
 import { StageConsoleServer } from '@luma/stage-console';
 import { AudioRouter } from '@luma/voice-hub';
 import { loadEnvLocal } from './env-loader.js';
+import { resolveBoardEndpoint } from './board-discovery.js';
 import { UdpAudioBridgeEndpoint } from './udp-audio-endpoint.js';
 import {
   DualBrainOrchestrator,
@@ -66,17 +68,25 @@ async function main(): Promise<void> {
     '--wake-window-ms',
   );
   const bridgeMode = parseBridgeMode(parseArg(args, '--bridge') ?? process.env.LUMA_BRIDGE_MODE);
-  const boardIp = parseArg(args, '--board-ip') ?? process.env.LUMA_BOARD_IP;
-  const bridgePort = parseIntArg(
+  const rawBoardIp = parseArg(args, '--board-ip') ?? process.env.LUMA_BOARD_IP;
+  const fallbackBoardIp =
+    parseArg(args, '--board-fallback-ip') ?? process.env.LUMA_BOARD_FALLBACK_IP;
+  const discoveryPort = parseIntArg(
+    parseArg(args, '--discovery-port') ?? process.env.LUMA_DISCOVERY_PORT,
+    BOARD_DISCOVERY_DEFAULT_PORT,
+    '--discovery-port',
+  );
+  let bridgePort = parseIntArg(
     parseArg(args, '--bridge-port') ?? process.env.LUMA_BRIDGE_PORT,
     TCP_BRIDGE_DEFAULT_PORT,
     '--bridge-port',
   );
-  const udpAudioPort = parseIntArg(
+  let udpAudioPort = parseIntArg(
     parseArg(args, '--udp-audio-port') ?? process.env.LUMA_UDP_AUDIO_PORT,
     UDP_AUDIO_DEFAULT_PORT,
     '--udp-audio-port',
   );
+  let boardIp = rawBoardIp;
   const consolePortRaw = parseArg(args, '--console-port') ?? process.env.LUMA_CONSOLE_PORT;
   const consolePort =
     consolePortRaw !== undefined ? parseIntArg(consolePortRaw, 0, '--console-port') : undefined;
@@ -90,8 +100,17 @@ async function main(): Promise<void> {
   const audioRouter = new AudioRouter({ initialMode: audioArg });
 
   if (bridgeMode === 'tcp') {
-    if (!boardIp || !boardIp.trim()) {
-      throw new Error('--bridge tcp requires --board-ip <ip> (e.g. 192.168.1.48)');
+    const resolved = await resolveBoardEndpoint({
+      boardIp: rawBoardIp ?? 'auto',
+      fallbackHost: fallbackBoardIp,
+      discoveryPort,
+      defaultTcpPort: bridgePort,
+      defaultUdpAudioPort: udpAudioPort,
+    });
+    boardIp = resolved.host;
+    if (resolved.source === 'discovered') {
+      bridgePort = resolved.tcpPort;
+      udpAudioPort = resolved.udpAudioPort;
     }
     const adapter = new TcpJsonLineBridgeAdapter({ host: boardIp, port: bridgePort });
     lumaClient = new LumaBridgeClient({ adapter });

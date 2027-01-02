@@ -19,6 +19,7 @@ constexpr uint16_t kUdpAudioDefaultPort = 17448U;
 constexpr uint8_t kUdpAudioFlagBargeInFlush = 0x01U;
 constexpr uint8_t kUdpAudioFlagSilence = 0x02U;
 constexpr uint8_t kUdpAudioFlagPttActive = 0x04U;
+constexpr uint8_t kUdpAudioFlagSimNearEndInject = 0x08U;
 
 struct UdpAudioFrameHeader {
     uint32_t magic = kUdpAudioMagic;

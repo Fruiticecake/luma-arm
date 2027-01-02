@@ -5,6 +5,7 @@ import {
   LUMA_MOSS_TOOLS,
   UDP_AUDIO_FLAG_BARGE_IN_FLUSH,
   UDP_AUDIO_FLAG_PTT_ACTIVE,
+  UDP_AUDIO_FLAG_SIM_NEAR_END_INJECT,
   UDP_AUDIO_HEADER_BYTES,
   UDP_AUDIO_MAGIC,
   validateMossTools,
@@ -13,8 +14,12 @@ import {
 
 describe('@luma/contracts', () => {
   it('encodes and decodes 32-byte LUAU UDP audio header cleanly', () => {
+    const flags =
+      UDP_AUDIO_FLAG_BARGE_IN_FLUSH |
+      UDP_AUDIO_FLAG_PTT_ACTIVE |
+      UDP_AUDIO_FLAG_SIM_NEAR_END_INJECT;
     const encoded = encodeUdpAudioHeader({
-      flags: UDP_AUDIO_FLAG_BARGE_IN_FLUSH | UDP_AUDIO_FLAG_PTT_ACTIVE,
+      flags,
       channels: 1,
       seq: 42,
       sampleRate: 16000,
@@ -27,7 +32,7 @@ describe('@luma/contracts', () => {
 
     const decoded = decodeUdpAudioHeader(encoded);
     expect(decoded.version).toBe(1);
-    expect(decoded.flags).toBe(UDP_AUDIO_FLAG_BARGE_IN_FLUSH | UDP_AUDIO_FLAG_PTT_ACTIVE);
+    expect(decoded.flags).toBe(flags);
     expect(decoded.channels).toBe(1);
     expect(decoded.seq).toBe(42);
     expect(decoded.sampleRate).toBe(16000);

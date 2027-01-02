@@ -4,6 +4,7 @@ add_library(luma_perception STATIC
     kws_engine.cpp
     linggou_doa_protocol.cpp
     linggou_doa_source.cpp
+    sim_near_end_injector.cpp
 )
 
 if(LUMA_ENABLE_AEC3)
