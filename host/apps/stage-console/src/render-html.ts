@@ -60,6 +60,14 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
     .code-ar-list { margin-bottom:6px; }
     .code-ar-card { border-left:3px solid var(--accent); background:#101928; border-radius:6px; padding:6px 8px; margin-bottom:5px; font-size:12px; }
     .code-ar-card .detail { color:var(--muted); font-size:11px; margin-top:2px; }
+    .omnibox-bar { display:flex; gap:6px; margin-top:8px; padding-top:8px; border-top:1px solid var(--border); }
+    .omnibox-bar input { flex:1; background:#0b0f17; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 10px; font-size:12px; outline:none; }
+    .omnibox-bar input:focus { border-color:var(--accent); }
+    .omnibox-chips { display:flex; gap:4px; margin-top:5px; flex-wrap:wrap; }
+    .omnibox-chip { font-size:11px; padding:2px 7px; border-radius:999px; background:#0f1520; color:var(--muted); border:1px solid var(--border); cursor:pointer; }
+    .omnibox-chip:hover { color:var(--accent); border-color:var(--accent); }
+    .omni-entry { color:var(--accent); font-size:12px; margin-bottom:3px; }
+    .omni-entry.rejected { color:var(--warn); }
     footer { display:flex; align-items:center; gap:10px; padding:8px 18px; border-top:1px solid var(--border); background:#0f1520; font-size:12px; color:var(--muted); }
     footer input[type=range] { flex:1; }
     button { background:#1c2738; color:var(--text); border:1px solid var(--border); padding:4px 10px; border-radius:6px; cursor:pointer; }
@@ -79,8 +87,22 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
   </header>
   <main>
     <section>
-      <h2><span>1. Full-Duplex Voice (MOSS-Live)</span><span id="bargeBadge">barge-in: 0</span></h2>
+      <h2><span>1. Full-Duplex Voice &amp; Omnibox (MOSS-Live)</span><span id="bargeBadge">barge-in: 0</span></h2>
       <div id="voiceLog" class="scroll"></div>
+      ${
+        offline
+          ? ''
+          : `<form id="omniboxForm" class="omnibox-bar" autocomplete="off">
+        <input id="omniboxInput" type="text" placeholder="输入文本指令或斜杠命令 (/mode guidance, /stop, /review approve, /clear-annotations)..." />
+        <button id="omniboxSendBtn" type="submit">发送</button>
+      </form>
+      <div class="omnibox-chips">
+        <button type="button" class="omnibox-chip" data-slash="/mode toggle">/mode toggle</button>
+        <button type="button" class="omnibox-chip" data-slash="/clear-annotations">/clear-annotations</button>
+        <button type="button" class="omnibox-chip" data-slash="/review approve">/review approve</button>
+        <button type="button" class="omnibox-chip" data-slash="/stop">/stop</button>
+      </div>`
+      }
     </section>
     <section>
       <h2><span>2. ORCH Slow Brain (manual review)</span><span id="orchCount">0 tasks</span></h2>
@@ -257,6 +279,12 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
         div.textContent = (p.role || 'voice') + ': ' + (p.text || p.event || '');
         voiceLog.prepend(div);
       }
+      if (p.type === 'omnibox.submitted' && p.kind === 'slash') {
+        const div = document.createElement('div');
+        div.className = 'omni-entry' + (p.status === 'rejected' ? ' rejected' : '');
+        div.textContent = '[OMNIBOX ' + (p.text || ('/' + (p.command || ''))) + '] ' + (p.detail || '');
+        voiceLog.prepend(div);
+      }
       if (evt.kind === 'orch' || p.type === 'orch.task_status') {
         if (p.taskId) state.tasks[p.taskId] = p;
         orchList.innerHTML = Object.values(state.tasks).map((t) =>
@@ -341,6 +369,30 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
           }
         });
       }
+      const omniboxForm = document.getElementById('omniboxForm');
+      const omniboxInput = document.getElementById('omniboxInput');
+      const sendOmniboxValue = (rawVal) => {
+        const trimmed = String(rawVal || '').trim();
+        if (!trimmed || ws.readyState !== WebSocket.OPEN) return;
+        if (trimmed.startsWith('/')) {
+          ws.send(JSON.stringify({ type: 'omnibox.slash_command', raw: trimmed }));
+        } else {
+          ws.send(JSON.stringify({ type: 'omnibox.text_input', text: trimmed }));
+        }
+      };
+      if (omniboxForm && omniboxInput) {
+        omniboxForm.addEventListener('submit', (e) => {
+          e.preventDefault();
+          sendOmniboxValue(omniboxInput.value);
+          omniboxInput.value = '';
+        });
+      }
+      document.querySelectorAll('.omnibox-chip').forEach((chip) => {
+        chip.addEventListener('click', () => {
+          const cmd = chip.getAttribute('data-slash');
+          if (cmd) sendOmniboxValue(cmd);
+        });
+      });
       const toggleSkydiveBtn = document.getElementById('toggleSkydiveModeBtn');
       if (toggleSkydiveBtn) {
         toggleSkydiveBtn.addEventListener('click', () => {

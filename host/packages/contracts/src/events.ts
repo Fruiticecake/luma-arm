@@ -127,4 +127,13 @@ export type DualBrainEvent =
       clearedCount: number;
       reason: string;
       timestampMs: number;
+    }
+  | {
+      type: 'omnibox.submitted';
+      kind: 'text' | 'slash';
+      text: string;
+      command?: string;
+      status: 'ok' | 'rejected';
+      detail: string;
+      timestampMs: number;
     };
