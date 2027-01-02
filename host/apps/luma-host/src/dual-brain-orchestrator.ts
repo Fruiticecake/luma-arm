@@ -220,15 +220,20 @@ export class DualBrainOrchestrator extends EventEmitter {
       };
     });
 
-    // 3. Asynchronous ORCH dispatch (async_effect, non-blocking receipt!)
+    // 3. Asynchronous ORCH dispatch (async_effect, non-blocking receipt + voice-named worker routing!)
     this.voiceHub.registerToolHandler('orch_dispatch', async (args) => {
       const title = String(args.title ?? '').trim() || '未命名后台任务';
       const description = String(args.description ?? '').trim() || title;
       const scope = typeof args.scope === 'string' ? args.scope : '';
+      const agent = typeof args.agent === 'string' ? args.agent : undefined;
+      const preferred_worker =
+        typeof args.preferred_worker === 'string' ? args.preferred_worker : undefined;
       return this.orchBridge.dispatchTask({
         title,
         description,
         scope,
+        agent,
+        preferred_worker,
       });
     });
 
