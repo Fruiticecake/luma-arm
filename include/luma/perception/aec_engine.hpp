@@ -3,8 +3,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "luma/core/types.hpp"
@@ -227,39 +229,84 @@ struct JitterBufferStats {
     uint64_t packets_pushed = 0;
     uint64_t frames_popped = 0;
     uint64_t late_dropped = 0;
+    uint64_t duplicate_dropped = 0;
+    uint64_t reordered_packets = 0;
     uint64_t plc_concealed = 0;
+    uint64_t plc_frames = 0;  // Alias synced with plc_concealed for telemetry schema
     uint64_t flushes = 0;
+    double jitter_p50_ms = 0.0;
+    double jitter_p99_ms = 0.0;
+    double rfc3550_jitter_ms = 0.0;
+    double loss_rate = 0.0;
+    std::size_t effective_prefetch_frames = 0;
 };
 
 /**
- * @brief Lightweight adaptive jitter buffer for 20ms UDP downlink PCM frames.
- *        Reorders out-of-order seq packets, outputs zero-PCM on packet loss,
- *        and clears queued audio instantly on barge-in flush.
+ * @brief Adaptive jitter buffer for 20ms UDP downlink PCM16 frames (F22 / #57).
+ *        - Reorders out-of-order seq packets inside [next_expected_seq_, +max_frames_).
+ *        - Pitch-matched raised-cosine fade-out PLC across single/short packet drops,
+ *          decaying smoothly to zero on long burst losses + 4ms raised-cosine recovery crossfade.
+ *        - Tracks sliding-window inter-arrival jitter P50/P99 & loss_rate telemetry and
+ *          dynamically adapts effective prefetch depth under high tail jitter.
+ *        - Clears queued audio & state in < 20ms on barge-in flush.
  */
 class AdaptiveJitterBuffer final {
 public:
     explicit AdaptiveJitterBuffer(std::size_t target_prefetch_frames = 2U,
-                                  std::size_t max_frames = 16U);
+                                  std::size_t max_frames = 16U,
+                                  std::size_t plc_fade_frames = 3U,
+                                  std::size_t max_plc_burst_frames = 16U);
 
     void push(uint32_t seq, std::vector<int16_t> pcm_frame);
+    void push(uint32_t seq, std::vector<int16_t> pcm_frame, double arrival_time_ms);
 
-    // Pops the next ordered frame into `out` (zero-padded PLC frame if missing).
-    // Returns false if still pre-buffering.
+    // Pops the next ordered frame into `out` (cosine-faded PLC frame if missing).
+    // Returns false if still pre-buffering or idle after burst ceiling / flush.
     bool popNext(std::vector<int16_t>& out, std::size_t expected_samples = kAecFrameSamples20ms);
 
-    // Immediately clears all buffered frames (barge-in / emergency stop).
+    // Immediately clears all buffered frames and PLC waveform history (barge-in / emergency stop).
     std::size_t flush();
 
     std::size_t bufferedFrames() const;
+    std::size_t effectivePrefetchFrames() const;
     JitterBufferStats stats() const;
+    std::string formatTelemetryJson(core::SteadyMs timestamp_ms) const;
 
 private:
-    std::size_t target_prefetch_frames_;
+    void synthesizePlcFrameLocked(std::vector<int16_t>& out, std::size_t sample_count);
+    void applyRecoveryCrossfadeLocked(std::vector<int16_t>& frame);
+    void recordGoodFrameHistoryLocked(const std::vector<int16_t>& frame);
+    std::size_t estimatePitchPeriodLocked() const noexcept;
+    void updateJitterMetricsLocked(uint32_t seq, double arrival_time_ms);
+
+    std::size_t base_prefetch_frames_;
+    std::size_t effective_prefetch_frames_;
     std::size_t max_frames_;
+    std::size_t plc_fade_frames_;
+    std::size_t max_plc_burst_frames_;
+
     mutable std::mutex mu_;
     bool primed_ = false;
+    bool has_highest_seq_ = false;
+    uint32_t highest_pushed_seq_ = 0;
     uint32_t next_expected_seq_ = 0;
     std::map<uint32_t, std::vector<int16_t>> frames_;
+
+    // Cosine PLC & recovery crossfade state
+    std::vector<int16_t> history_pcm_;
+    std::vector<float> plc_loop_buf_;
+    int16_t last_output_sample_ = 0;
+    int16_t last_output_slope_ = 0;
+    std::size_t consecutive_plc_frames_ = 0;
+    std::size_t cached_pitch_period_ = 64U;
+
+    // Inter-arrival jitter tracking (nominal 20ms packet cadence)
+    bool has_prev_arrival_ = false;
+    uint32_t prev_arrival_seq_ = 0;
+    double prev_arrival_ms_ = 0.0;
+    double rfc3550_jitter_ms_ = 0.0;
+    std::deque<double> jitter_window_ms_;
+
     JitterBufferStats stats_{};
 };
 

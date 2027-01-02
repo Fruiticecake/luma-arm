@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iomanip>
+#include <sstream>
 
 #ifdef LUMA_HAS_SONORA_AEC3
 #include <wap_audio_processing.h>
@@ -281,31 +283,320 @@ core::Status SonoraAec3Engine::process10ms(const int16_t* near_10ms,
 #endif
 
 // ============================================================================
-// AdaptiveJitterBuffer
+// AdaptiveJitterBuffer (F22: Reorder Window + Raised-Cosine PLC + P99 Jitter Telemetry)
 // ============================================================================
+namespace {
+
+constexpr double kNominalFramePeriodMs = 20.0;
+constexpr std::size_t kMaxJitterWindowSamples = 256U;
+constexpr std::size_t kRecoveryCrossfadeSamples = 64U;  // 4ms @ 16kHz
+constexpr std::size_t kSpliceBlendSamples = 16U;        // 1ms C0 slope splice
+constexpr int32_t kSilentLsbFloor = 16;                 // ~ -66 dBFS sub-audible floor
+constexpr float kPiF = 3.14159265358979323846f;
+
+int16_t clampPcm16(float val) noexcept {
+    const float clamped = std::clamp(val, -32768.0f, 32767.0f);
+    return static_cast<int16_t>(std::lround(clamped));
+}
+
+double computePercentileSorted(const std::vector<double>& sorted, double pct) noexcept {
+    if (sorted.empty()) {
+        return 0.0;
+    }
+    if (sorted.size() == 1U) {
+        return sorted[0];
+    }
+    const double clamped_pct = std::clamp(pct, 0.0, 1.0);
+    const double pos = clamped_pct * static_cast<double>(sorted.size() - 1U);
+    const std::size_t lo = static_cast<std::size_t>(std::floor(pos));
+    const std::size_t hi = std::min(sorted.size() - 1U, lo + 1U);
+    const double frac = pos - static_cast<double>(lo);
+    return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+}
+
+}  // namespace
+
 AdaptiveJitterBuffer::AdaptiveJitterBuffer(std::size_t target_prefetch_frames,
-                                           std::size_t max_frames)
-    : target_prefetch_frames_(std::max<std::size_t>(target_prefetch_frames, 1U)),
-      max_frames_(std::max<std::size_t>(max_frames, target_prefetch_frames_ + 1U)) {}
+                                           std::size_t max_frames,
+                                           std::size_t plc_fade_frames,
+                                           std::size_t max_plc_burst_frames)
+    : base_prefetch_frames_(std::max<std::size_t>(target_prefetch_frames, 1U)),
+      effective_prefetch_frames_(base_prefetch_frames_),
+      max_frames_(std::max<std::size_t>(max_frames, base_prefetch_frames_ + 2U)),
+      plc_fade_frames_(std::max<std::size_t>(plc_fade_frames, 1U)),
+      max_plc_burst_frames_(std::max<std::size_t>(max_plc_burst_frames, plc_fade_frames_)) {
+    stats_.effective_prefetch_frames = effective_prefetch_frames_;
+}
 
 void AdaptiveJitterBuffer::push(uint32_t seq, std::vector<int16_t> pcm_frame) {
+    push(seq, std::move(pcm_frame), static_cast<double>(core::steadyNowMs()));
+}
+
+void AdaptiveJitterBuffer::updateJitterMetricsLocked(uint32_t seq, double arrival_time_ms) {
+    if (std::isfinite(arrival_time_ms)) {
+        if (has_prev_arrival_ && seq != prev_arrival_seq_) {
+            const int32_t seq_delta = static_cast<int32_t>(seq - prev_arrival_seq_);
+            // Guard against large sequence resets polluting transit jitter
+            if (std::abs(seq_delta) <= static_cast<int32_t>(max_frames_ * 2U)) {
+                const double expected_dt_ms = static_cast<double>(seq_delta) * kNominalFramePeriodMs;
+                const double actual_dt_ms = arrival_time_ms - prev_arrival_ms_;
+                const double transit_jitter_ms = std::fabs(actual_dt_ms - expected_dt_ms);
+
+                rfc3550_jitter_ms_ += (transit_jitter_ms - rfc3550_jitter_ms_) / 16.0;
+                if (jitter_window_ms_.size() >= kMaxJitterWindowSamples) {
+                    jitter_window_ms_.pop_front();
+                }
+                jitter_window_ms_.push_back(transit_jitter_ms);
+
+                // Adapt prefetch watermark conservatively between [base_prefetch, max_frames / 2]
+                if (jitter_window_ms_.size() >= 8U) {
+                    std::vector<double> sorted(jitter_window_ms_.begin(), jitter_window_ms_.end());
+                    std::sort(sorted.begin(), sorted.end());
+                    const double p99 = computePercentileSorted(sorted, 0.99);
+                    const std::size_t max_adapt =
+                        std::max(base_prefetch_frames_, max_frames_ / 2U);
+                    const std::size_t desired = std::clamp<std::size_t>(
+                        static_cast<std::size_t>(std::ceil(p99 / kNominalFramePeriodMs)) + 1U,
+                        base_prefetch_frames_, max_adapt);
+                    effective_prefetch_frames_ = desired;
+                    stats_.effective_prefetch_frames = effective_prefetch_frames_;
+                }
+            }
+        }
+        has_prev_arrival_ = true;
+        prev_arrival_seq_ = seq;
+        prev_arrival_ms_ = arrival_time_ms;
+    }
+}
+
+void AdaptiveJitterBuffer::push(uint32_t seq,
+                                std::vector<int16_t> pcm_frame,
+                                double arrival_time_ms) {
     std::lock_guard<std::mutex> lock(mu_);
     ++stats_.packets_pushed;
+
+    updateJitterMetricsLocked(seq, arrival_time_ms);
 
     if (primed_ && static_cast<int32_t>(seq - next_expected_seq_) < 0) {
         ++stats_.late_dropped;
         return;
     }
 
-    frames_[seq] = std::move(pcm_frame);
-    while (frames_.size() > max_frames_) {
-        frames_.erase(frames_.begin());
+    if (frames_.find(seq) != frames_.end()) {
+        ++stats_.duplicate_dropped;
+        return;
     }
 
-    if (!primed_ && frames_.size() >= target_prefetch_frames_) {
+    if (has_highest_seq_) {
+        if (static_cast<int32_t>(seq - highest_pushed_seq_) < 0) {
+            ++stats_.reordered_packets;
+        } else {
+            highest_pushed_seq_ = seq;
+        }
+    } else {
+        has_highest_seq_ = true;
+        highest_pushed_seq_ = seq;
+    }
+
+    frames_[seq] = std::move(pcm_frame);
+    while (frames_.size() > max_frames_) {
+        const uint32_t evicted_seq = frames_.begin()->first;
+        frames_.erase(frames_.begin());
+        if (primed_ && static_cast<int32_t>(next_expected_seq_ - evicted_seq) <= 0) {
+            next_expected_seq_ = frames_.empty() ? (evicted_seq + 1U) : frames_.begin()->first;
+        }
+    }
+
+    if (!primed_ && frames_.size() >= effective_prefetch_frames_) {
         primed_ = true;
         next_expected_seq_ = frames_.begin()->first;
     }
+}
+
+std::size_t AdaptiveJitterBuffer::estimatePitchPeriodLocked() const noexcept {
+    // Estimate fundamental pitch period in [24..160] samples (100Hz..667Hz @ 16kHz)
+    // by matching the trailing 32-sample template against earlier history.
+    constexpr std::size_t kTemplateLen = 32U;
+    constexpr std::size_t kMinPeriod = 24U;
+    constexpr std::size_t kMaxPeriod = 160U;
+
+    const std::size_t n = history_pcm_.size();
+    if (n < kTemplateLen + kMinPeriod + 4U) {
+        return 64U;
+    }
+
+    const std::size_t max_p = std::min(kMaxPeriod, n - kTemplateLen);
+    std::size_t best_p = 64U;
+    int64_t best_sad = INT64_MAX;
+
+    for (std::size_t p = kMinPeriod; p <= max_p; ++p) {
+        int64_t sad = 0;
+        const std::size_t tail_start = n - kTemplateLen;
+        const std::size_t cand_start = tail_start - p;
+        for (std::size_t i = 0; i < kTemplateLen; ++i) {
+            sad += std::abs(static_cast<int32_t>(history_pcm_[tail_start + i]) -
+                            static_cast<int32_t>(history_pcm_[cand_start + i]));
+        }
+        if (sad < best_sad) {
+            best_sad = sad;
+            best_p = p;
+        }
+    }
+    return best_p;
+}
+
+void AdaptiveJitterBuffer::recordGoodFrameHistoryLocked(const std::vector<int16_t>& frame) {
+    if (frame.empty()) {
+        return;
+    }
+    constexpr std::size_t kMaxHistorySamples = kAecFrameSamples20ms * 2U;  // 640 samples (40ms)
+    if (frame.size() >= kMaxHistorySamples) {
+        history_pcm_.assign(frame.end() - static_cast<std::ptrdiff_t>(kMaxHistorySamples),
+                            frame.end());
+    } else {
+        if (history_pcm_.size() + frame.size() > kMaxHistorySamples) {
+            const std::size_t drop = (history_pcm_.size() + frame.size()) - kMaxHistorySamples;
+            history_pcm_.erase(history_pcm_.begin(),
+                               history_pcm_.begin() + static_cast<std::ptrdiff_t>(drop));
+        }
+        history_pcm_.insert(history_pcm_.end(), frame.begin(), frame.end());
+    }
+
+    last_output_sample_ = frame.back();
+    if (frame.size() >= 2U) {
+        const int32_t diff = static_cast<int32_t>(frame.back()) -
+                             static_cast<int32_t>(frame[frame.size() - 2U]);
+        last_output_slope_ = static_cast<int16_t>(std::clamp(diff, -8192, 8192));
+    } else {
+        last_output_slope_ = 0;
+    }
+}
+
+void AdaptiveJitterBuffer::synthesizePlcFrameLocked(std::vector<int16_t>& out,
+                                                    std::size_t sample_count) {
+    out.assign(sample_count, 0);
+    if (sample_count == 0U) {
+        return;
+    }
+
+    const std::size_t plc_idx = consecutive_plc_frames_;  // 0-based lost-frame index
+    ++consecutive_plc_frames_;
+
+    // Fast silent path: if prior tail is already at sub-audible LSB floor (<= 16) or fade horizon
+    // has completed, output exact digital silence.
+    if (plc_idx >= plc_fade_frames_ ||
+        (std::abs(static_cast<int32_t>(last_output_sample_)) <= kSilentLsbFloor &&
+         std::abs(static_cast<int32_t>(last_output_slope_)) <= kSilentLsbFloor) ||
+        history_pcm_.empty()) {
+        last_output_sample_ = 0;
+        last_output_slope_ = 0;
+        return;
+    }
+
+    if (plc_idx == 0U) {
+        cached_pitch_period_ = estimatePitchPeriodLocked();
+        const std::size_t hist_len = history_pcm_.size();
+        const std::size_t period = std::clamp<std::size_t>(cached_pitch_period_, 1U, hist_len);
+        plc_loop_buf_.resize(period, 0.0f);
+        for (std::size_t j = 0; j < period; ++j) {
+            plc_loop_buf_[j] = static_cast<float>(history_pcm_[hist_len - period + j]);
+        }
+        // ITU-T G.711 Appendix I overlap-add loop closure: crossfade the trailing L samples of the
+        // pitch cycle into the samples immediately preceding `hist_len - period` so every wrap
+        // `plc_loop_buf_[period - 1] -> plc_loop_buf_[0]` has zero phase discontinuity.
+        if (hist_len >= period * 2U && period >= 8U) {
+            const std::size_t blend_l = std::min<std::size_t>(kSpliceBlendSamples, period / 2U);
+            for (std::size_t k = 0; k < blend_l; ++k) {
+                const float w = 0.5f * (1.0f - std::cos(kPiF * static_cast<float>(k + 1U) /
+                                                        static_cast<float>(blend_l)));
+                const std::size_t loop_pos = period - blend_l + k;
+                const float tail_s = static_cast<float>(history_pcm_[hist_len - blend_l + k]);
+                const float pre_s =
+                    static_cast<float>(history_pcm_[hist_len - period - blend_l + k]);
+                plc_loop_buf_[loop_pos] = (1.0f - w) * tail_s + w * pre_s;
+            }
+        }
+    }
+
+    if (plc_loop_buf_.empty()) {
+        last_output_sample_ = 0;
+        last_output_slope_ = 0;
+        return;
+    }
+
+    const std::size_t total_fade_samples = plc_fade_frames_ * sample_count;
+    const std::size_t global_offset = plc_idx * sample_count;
+    const std::size_t period = plc_loop_buf_.size();
+
+    // Compute 1ms C0/C1 entry splice ONLY on the first lost frame (plc_idx == 0);
+    // subsequent consecutive PLC frames already continue `(global_offset + i) % period` seamlessly!
+    float splice_delta = 0.0f;
+    if (plc_idx == 0U) {
+        const float env0 = 0.5f * (1.0f + std::cos(kPiF * 1.0f /
+                                                   static_cast<float>(total_fade_samples)));
+        const float desired_first = static_cast<float>(last_output_sample_) +
+                                    0.65f * static_cast<float>(last_output_slope_);
+        splice_delta = desired_first - (plc_loop_buf_[0] * env0);
+    }
+
+    for (std::size_t i = 0; i < sample_count; ++i) {
+        const std::size_t g = global_offset + i;
+        if (g >= total_fade_samples) {
+            out[i] = 0;
+            continue;
+        }
+        const float env = 0.5f * (1.0f + std::cos(kPiF * static_cast<float>(g + 1U) /
+                                                  static_cast<float>(total_fade_samples)));
+        float val = plc_loop_buf_[g % period] * env;
+
+        if (plc_idx == 0U && i < kSpliceBlendSamples) {
+            const float w_splice =
+                0.5f * (1.0f + std::cos(kPiF * static_cast<float>(i + 1U) /
+                                        static_cast<float>(kSpliceBlendSamples)));
+            val += splice_delta * w_splice;
+        }
+        out[i] = clampPcm16(val);
+    }
+
+    last_output_sample_ = out.back();
+    if (sample_count >= 2U) {
+        const int32_t diff = static_cast<int32_t>(out.back()) -
+                             static_cast<int32_t>(out[sample_count - 2U]);
+        last_output_slope_ = static_cast<int16_t>(std::clamp(diff, -8192, 8192));
+    } else {
+        last_output_slope_ = 0;
+    }
+}
+
+void AdaptiveJitterBuffer::applyRecoveryCrossfadeLocked(std::vector<int16_t>& frame) {
+    if (consecutive_plc_frames_ == 0U || frame.empty()) {
+        return;
+    }
+    const int32_t boundary_jump =
+        std::abs(static_cast<int32_t>(frame[0]) - static_cast<int32_t>(last_output_sample_));
+    if (boundary_jump <= kSilentLsbFloor) {
+        consecutive_plc_frames_ = 0U;
+        return;
+    }
+
+    // Raised-cosine overlap-add crossfade over the first 4ms (64 samples @ 16kHz)
+    // blending a damped continuation of the PLC tail into the newly arrived valid frame.
+    const std::size_t blend_n = std::min<std::size_t>(kRecoveryCrossfadeSamples, frame.size());
+    float tail_val = static_cast<float>(last_output_sample_);
+    float tail_slope = static_cast<float>(last_output_slope_);
+
+    for (std::size_t i = 0; i < blend_n; ++i) {
+        tail_val += tail_slope;
+        tail_slope *= 0.78f;
+        tail_val *= 0.94f;
+
+        const float w_in = 0.5f * (1.0f - std::cos(kPiF * static_cast<float>(i + 1U) /
+                                                   static_cast<float>(blend_n)));
+        const float w_out = 1.0f - w_in;
+        frame[i] = clampPcm16(w_out * tail_val + w_in * static_cast<float>(frame[i]));
+    }
+
+    consecutive_plc_frames_ = 0U;
 }
 
 bool AdaptiveJitterBuffer::popNext(std::vector<int16_t>& out, std::size_t expected_samples) {
@@ -314,24 +605,41 @@ bool AdaptiveJitterBuffer::popNext(std::vector<int16_t>& out, std::size_t expect
         return false;
     }
 
+    // Guard against massive sequence number discontinuities (> 4 * max_frames_)
+    if (!frames_.empty()) {
+        const int32_t gap = static_cast<int32_t>(frames_.begin()->first - next_expected_seq_);
+        if (gap > static_cast<int32_t>(max_frames_ * 4U)) {
+            next_expected_seq_ = frames_.begin()->first;
+        }
+    }
+
     auto it = frames_.find(next_expected_seq_);
     if (it != frames_.end()) {
         out = std::move(it->second);
         frames_.erase(it);
+        if (out.size() < expected_samples) {
+            out.resize(expected_samples, 0);
+        }
+        applyRecoveryCrossfadeLocked(out);
+        recordGoodFrameHistoryLocked(out);
         ++next_expected_seq_;
         ++stats_.frames_popped;
         return true;
     }
 
-    if (frames_.empty()) {
+    if (frames_.empty() && consecutive_plc_frames_ >= max_plc_burst_frames_) {
         primed_ = false;
+        consecutive_plc_frames_ = 0U;
+        last_output_sample_ = 0;
+        last_output_slope_ = 0;
         return false;
     }
 
-    // Packet loss concealment (PLC): emit zero-PCM silence frame for missing seq.
-    out.assign(expected_samples, 0);
+    // Packet loss concealment (PLC): pitch-matched raised-cosine fade-out
+    synthesizePlcFrameLocked(out, expected_samples);
     ++next_expected_seq_;
     ++stats_.plc_concealed;
+    stats_.plc_frames = stats_.plc_concealed;
     return true;
 }
 
@@ -339,7 +647,12 @@ std::size_t AdaptiveJitterBuffer::flush() {
     std::lock_guard<std::mutex> lock(mu_);
     const std::size_t cleared = frames_.size();
     frames_.clear();
+    history_pcm_.clear();
+    plc_loop_buf_.clear();
     primed_ = false;
+    consecutive_plc_frames_ = 0U;
+    last_output_sample_ = 0;
+    last_output_slope_ = 0;
     ++stats_.flushes;
     return cleared;
 }
@@ -349,9 +662,50 @@ std::size_t AdaptiveJitterBuffer::bufferedFrames() const {
     return frames_.size();
 }
 
+std::size_t AdaptiveJitterBuffer::effectivePrefetchFrames() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return effective_prefetch_frames_;
+}
+
 JitterBufferStats AdaptiveJitterBuffer::stats() const {
     std::lock_guard<std::mutex> lock(mu_);
-    return stats_;
+    JitterBufferStats copy = stats_;
+    copy.plc_frames = copy.plc_concealed;
+    copy.rfc3550_jitter_ms = rfc3550_jitter_ms_;
+    copy.effective_prefetch_frames = effective_prefetch_frames_;
+
+    if (!jitter_window_ms_.empty()) {
+        std::vector<double> sorted(jitter_window_ms_.begin(), jitter_window_ms_.end());
+        std::sort(sorted.begin(), sorted.end());
+        copy.jitter_p50_ms = computePercentileSorted(sorted, 0.50);
+        copy.jitter_p99_ms = computePercentileSorted(sorted, 0.99);
+    }
+
+    const uint64_t total_playout_slots = copy.frames_popped + copy.plc_concealed;
+    copy.loss_rate = (total_playout_slots > 0U)
+                         ? (static_cast<double>(copy.plc_concealed) /
+                            static_cast<double>(total_playout_slots))
+                         : 0.0;
+    return copy;
+}
+
+std::string AdaptiveJitterBuffer::formatTelemetryJson(core::SteadyMs timestamp_ms) const {
+    const JitterBufferStats s = stats();
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(3);
+    oss << "{\"timestamp_ms\":" << timestamp_ms
+        << ",\"event\":\"jitter_buffer_stats\""
+        << ",\"jitter_p50_ms\":" << s.jitter_p50_ms
+        << ",\"jitter_p99_ms\":" << s.jitter_p99_ms
+        << ",\"rfc3550_jitter_ms\":" << s.rfc3550_jitter_ms
+        << ",\"plc_frames\":" << s.plc_frames
+        << ",\"loss_rate\":" << std::setprecision(4) << s.loss_rate << std::setprecision(3)
+        << ",\"frames_popped\":" << s.frames_popped
+        << ",\"reordered_packets\":" << s.reordered_packets
+        << ",\"late_dropped\":" << s.late_dropped
+        << ",\"duplicate_dropped\":" << s.duplicate_dropped
+        << ",\"effective_prefetch_frames\":" << s.effective_prefetch_frames << "}";
+    return oss.str();
 }
 
 }  // namespace luma::perception
