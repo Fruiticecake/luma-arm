@@ -235,6 +235,17 @@ export class DualBrainOrchestrator extends EventEmitter {
         ingestDeskObjects: (msg) => {
           this.deskMemory.ingestDeskObjects(msg);
           void this.visualStreamer?.ingestDeskObjects(msg);
+          const payload = { items: msg.items, seq: msg.seq };
+          this.flightRecorder?.record('telemetry', payload, {
+            tsMs: msg.timestamp_ms || Date.now(),
+            key: 'desk_objects',
+          });
+          this.stageConsole?.broadcast({
+            kind: 'telemetry',
+            key: 'desk_objects',
+            ts_ms: msg.timestamp_ms || Date.now(),
+            payload,
+          });
         },
         ingestSceneState: (msg) => {
           this.deskMemory.ingestSceneState(msg);
@@ -242,6 +253,44 @@ export class DualBrainOrchestrator extends EventEmitter {
         ingestSkillEvent: (evt) => {
           this.deskMemory.ingestSkillEvent(evt);
           void this.visualStreamer?.ingestSkillEvent(evt);
+          if (evt.kind === 'holding_object') {
+            const payload = { holding_object: evt.holding, label: evt.label };
+            this.flightRecorder?.record('telemetry', payload, {
+              tsMs: evt.timestamp_ms || Date.now(),
+              key: 'skill_event',
+            });
+            this.stageConsole?.broadcast({
+              kind: 'telemetry',
+              key: 'skill_event',
+              ts_ms: evt.timestamp_ms || Date.now(),
+              payload,
+            });
+          } else if (evt.kind === 'spotlight_point') {
+            this.stageConsole?.broadcast({
+              kind: 'telemetry',
+              key: 'spotlight_point',
+              ts_ms: evt.timestamp_ms || Date.now(),
+              payload: { ...evt },
+            });
+          }
+        },
+        ingestArmState: (msg) => {
+          const payload = {
+            gripper_pose: msg.gripper_pose,
+            lamp_pose: msg.lamp_pose,
+            is_moving: msg.is_moving,
+            light_percent: msg.light_percent,
+          };
+          this.flightRecorder?.record('telemetry', payload, {
+            tsMs: msg.timestamp_ms || Date.now(),
+            key: 'arm_state',
+          });
+          this.stageConsole?.broadcast({
+            kind: 'telemetry',
+            key: 'arm_state',
+            ts_ms: msg.timestamp_ms || Date.now(),
+            payload,
+          });
         },
       });
       this.sinkAttachedToMemory = true;
