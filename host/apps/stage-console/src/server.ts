@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
+import type { Duplex } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type {
   DualBrainEvent,
@@ -11,9 +12,10 @@ import type { FlightRecorder } from '@luma/flight-recorder';
 import { renderStageConsoleHtml } from './render-html.js';
 
 export interface StageConsoleControlCommand {
-  action: 'set_audio_mode' | 'set_ptt';
+  action: 'set_audio_mode' | 'set_ptt' | 'set_headset_mute';
   mode?: 'embodied-farfield' | 'stage-headset' | 'stage-ptt';
   pressed?: boolean;
+  muted?: boolean;
 }
 
 export type StageConsoleClientCommand =
@@ -52,12 +54,18 @@ export type StageConsoleClientCommand =
       [key: string]: unknown;
     };
 
+export interface StageConsoleUpgradeEndpoint {
+  readonly wsPath: string;
+  handleUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): void;
+}
+
 export interface StageConsoleServerOptions {
   port?: number;
   host?: string;
   recorder?: FlightRecorder;
   initialMode?: SkydiveCollaborationMode;
   onControlCommand?: (cmd: StageConsoleControlCommand) => void;
+  headsetUpgradeEndpoint?: StageConsoleUpgradeEndpoint;
 }
 
 export class StageConsoleServer extends EventEmitter {
@@ -70,6 +78,7 @@ export class StageConsoleServer extends EventEmitter {
   private readonly clients = new Set<WebSocket>();
   private currentMode: SkydiveCollaborationMode;
   private readonly activeAnnotations = new Map<string, SkydiveAnnotationItem>();
+  private headsetUpgradeEndpoint?: StageConsoleUpgradeEndpoint;
 
   constructor(opts: StageConsoleServerOptions = {}) {
     super();
@@ -78,6 +87,7 @@ export class StageConsoleServer extends EventEmitter {
     this.recorder = opts.recorder;
     this.currentMode = opts.initialMode ?? 'guidance';
     this.onControlCommand = opts.onControlCommand;
+    this.headsetUpgradeEndpoint = opts.headsetUpgradeEndpoint;
 
     this.server = http.createServer((req, res) => {
       const urlPath = (req.url ?? '/').split('?')[0];
@@ -115,7 +125,21 @@ export class StageConsoleServer extends EventEmitter {
       res.end('Not found');
     });
 
-    this.wss = new WebSocketServer({ server: this.server, path: '/ws' });
+    this.wss = new WebSocketServer({ noServer: true });
+    this.server.on('upgrade', (req, socket, head) => {
+      const urlPath = (req.url ?? '/').split('?')[0];
+      if (urlPath === '/ws') {
+        this.wss.handleUpgrade(req, socket, head, (ws) => {
+          this.wss.emit('connection', ws, req);
+        });
+        return;
+      }
+      if (this.headsetUpgradeEndpoint && urlPath === this.headsetUpgradeEndpoint.wsPath) {
+        this.headsetUpgradeEndpoint.handleUpgrade(req, socket, head);
+        return;
+      }
+      socket.destroy();
+    });
     this.wss.on('connection', (ws) => {
       this.clients.add(ws);
       const nowMs = Date.now();
@@ -148,7 +172,9 @@ export class StageConsoleServer extends EventEmitter {
           if (
             this.onControlCommand &&
             parsed &&
-            (parsed.action === 'set_audio_mode' || parsed.action === 'set_ptt')
+            (parsed.action === 'set_audio_mode' ||
+              parsed.action === 'set_ptt' ||
+              parsed.action === 'set_headset_mute')
           ) {
             this.onControlCommand(parsed as unknown as StageConsoleControlCommand);
           }
@@ -170,6 +196,10 @@ export class StageConsoleServer extends EventEmitter {
 
   public setCollaborationMode(mode: SkydiveCollaborationMode): void {
     this.currentMode = mode;
+  }
+
+  public attachHeadsetUpgradeEndpoint(endpoint: StageConsoleUpgradeEndpoint): void {
+    this.headsetUpgradeEndpoint = endpoint;
   }
 
   public async start(): Promise<{ url: string; port: number }> {

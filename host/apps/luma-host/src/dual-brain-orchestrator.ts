@@ -23,6 +23,7 @@ import {
 } from '@luma/orch-bridge';
 import {
   AudioRouter,
+  BrowserHeadsetAudioEndpoint,
   CascadedVoiceProvider,
   DEFAULT_MOSS_VOICE_NAME,
   MossLiveVoiceProvider,
@@ -31,6 +32,7 @@ import {
   SkydiveModeController,
   VisualContextStreamer,
   VoiceHubController,
+  type BrowserHeadsetAudioEndpointOptions,
   type IVoiceSessionProvider,
   type OmniboxExecutionResult,
   type VisualContextStreamerOptions,
@@ -133,6 +135,9 @@ export interface DualBrainOrchestratorOptions {
   orchOptions?: Partial<OrchBridgeOptions>;
   /** Optional AudioRouter override. */
   audioRouter?: AudioRouter;
+  /** Optional BrowserHeadsetAudioEndpoint override or options (`muted: true` by default). */
+  headsetEndpoint?: BrowserHeadsetAudioEndpoint;
+  headsetOptions?: BrowserHeadsetAudioEndpointOptions;
   /** Initial Skydive collaboration mode ('guidance' pointer-only vs 'execution' active takeover). */
   collaborationMode?: SkydiveCollaborationMode;
   /** Optional externally managed SkydiveModeController instance. */
@@ -157,6 +162,7 @@ export class DualBrainOrchestrator extends EventEmitter {
   public readonly deskMemory: DeskMemoryStore;
   public readonly orchBridge: OrchBridge;
   public readonly audioRouter: AudioRouter;
+  public readonly headsetEndpoint: BrowserHeadsetAudioEndpoint;
   public readonly skydiveMode: SkydiveModeController;
   public readonly annotationEngine: SkydiveAnnotationEngine;
   public readonly humanOverride: HumanOverrideCoordinator;
@@ -188,15 +194,29 @@ export class DualBrainOrchestrator extends EventEmitter {
     this.markdownMemory = new MarkdownMemoryEngine(this.profileGuard);
     this.deskMemory = new DeskMemoryStore({ dbPath: opts.deskDbPath ?? ':memory:' });
 
+    this.headsetEndpoint =
+      opts.headsetEndpoint ?? new BrowserHeadsetAudioEndpoint(opts.headsetOptions);
     this.audioRouter =
       opts.audioRouter ??
       new AudioRouter({
-        initialMode: opts.audioMode ?? (opts.profile === 'stage-demo' ? 'stage-ptt' : 'embodied-farfield'),
+        initialMode:
+          opts.audioMode ?? (opts.profile === 'stage-demo' ? 'stage-ptt' : 'embodied-farfield'),
+        sources: { 'stage-headset': this.headsetEndpoint },
+        sinks: { 'stage-headset': this.headsetEndpoint },
       });
+    if (opts.audioRouter) {
+      if (opts.headsetEndpoint !== undefined || !this.audioRouter.hasSource('stage-headset')) {
+        this.audioRouter.setSource('stage-headset', this.headsetEndpoint);
+      }
+      if (opts.headsetEndpoint !== undefined) {
+        this.audioRouter.setSink('stage-headset', this.headsetEndpoint);
+      }
+    }
 
     this.embodiedSink = opts.embodiedSink ?? new DryRunEmbodiedSink();
     this.flightRecorder = opts.flightRecorder;
     this.stageConsole = opts.stageConsole;
+    this.stageConsole?.attachHeadsetUpgradeEndpoint(this.headsetEndpoint);
     this.skydiveMode =
       opts.skydiveModeController ??
       new SkydiveModeController({
@@ -763,6 +783,15 @@ export class DualBrainOrchestrator extends EventEmitter {
             'ui_button',
             typeof cmd.reason === 'string' ? cmd.reason : undefined,
           );
+        } else if (
+          cmd.type === 'voice.set_audio_mode' &&
+          (cmd.mode === 'embodied-farfield' ||
+            cmd.mode === 'stage-ptt' ||
+            cmd.mode === 'stage-headset')
+        ) {
+          this.voiceHub.switchAudioMode(cmd.mode);
+        } else if (cmd.type === 'headset.set_mute' && typeof cmd.muted === 'boolean') {
+          this.headsetEndpoint.setMuted(cmd.muted);
         }
       };
       this.stageConsole.on('client_command', this.stageConsoleCommandListener);
@@ -908,6 +937,7 @@ export class DualBrainOrchestrator extends EventEmitter {
       this.embodiedSink.detach();
       this.sinkAttachedToMemory = false;
     }
+    await this.headsetEndpoint.close().catch(() => {});
     await this.voiceHub.disconnect().catch(() => {});
     await this.orchBridge.dispose();
     this.deskMemory.close();
