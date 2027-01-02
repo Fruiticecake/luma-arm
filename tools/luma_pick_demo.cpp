@@ -1566,6 +1566,7 @@ int main(int argc, char** argv) {
                             ack.state = luma::core::CmdAckState::kRejected;
                         } else {
                             printPose("[EXEC ACTUAL]", actual_st.gripper_pose, 0);
+                            skill.syncArmPose(actual_st.gripper_pose);
                             ack.result = luma::core::ErrorCode::kOk;
                             ack.state = luma::core::CmdAckState::kCompleted;
                         }
@@ -1706,6 +1707,8 @@ int main(int argc, char** argv) {
               << " staging=" << skill.stats().staging_moves
               << " align_steps=" << skill.stats().align_steps_sent
               << " retries=" << skill.stats().pick_retries
+              << " empty_grasps=" << skill.stats().empty_grasps_detected
+              << " slips=" << skill.stats().grasp_slips_detected
               << " skipped=" << skill.stats().targets_skipped
               << " safety_rejects=" << skill.stats().safety_rejects
               << " rec_frames=" << recorder.written << "\n";

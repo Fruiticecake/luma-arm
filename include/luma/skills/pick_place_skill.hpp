@@ -108,6 +108,11 @@ struct PickPlaceConfig {
     float claw_open_deg = -50.0f;
     float claw_close_deg = 5.0f;
 
+    // F03: 0x0B 夹爪闭环本体感知防空抓与滑脱重抓（#38 / #21 P0）
+    // 实抓水瓶时夹爪受阻停在约 -10°；空抓或抬升滑脱时夹爪闭合越过阈值（例如达到 +12°）。
+    bool enable_claw_closed_loop = true;
+    float empty_grasp_claw_min_deg = 8.5f;
+
     // 腕眼精对准收敛后的确定性手眼偏置补偿（camera-to-gripper XY offset, mm）
     float grasp_offset_x_mm = 0.0f;
     float grasp_offset_y_mm = 0.0f;
@@ -173,6 +178,8 @@ struct PickPlaceStats {
     uint32_t safety_rejects = 0;
     uint32_t preoccupied_slots_detected = 0;
     uint32_t staging_moves = 0;
+    uint32_t empty_grasps_detected = 0;
+    uint32_t grasp_slips_detected = 0;
 };
 
 class PickPlaceSkill final : public ISkill {
@@ -223,6 +230,13 @@ public:
     SkillStepOutput onGlobalDetections(const std::vector<GlobalTargetDet>& dets,
                                        core::SteadyMs now_ms);
 
+    // 喂入 0x0B 夹爪角度闭环反馈（在 kClosingClaw / kLifting 态识别实抓 vs 空抓/半途滑脱）
+    SkillStepOutput onClawFeedback(float actual_claw_deg, core::SteadyMs now_ms);
+    SkillStepOutput onArmPoseFeedback(const core::ArmPose& actual_pose, core::SteadyMs now_ms);
+    std::optional<float> lastClawReadbackDeg() const noexcept {
+        return has_claw_readback_ ? std::optional<float>(latest_readback_claw_deg_) : std::nullopt;
+    }
+
 private:
     struct ActiveTarget {
         std::string label;
@@ -267,6 +281,11 @@ private:
     void enterRetracting(core::SteadyMs now_ms, SkillStepOutput& out);
     void enterReturningHome(core::SteadyMs now_ms, const std::string& tts, SkillStepOutput& out);
     void handleAlignmentFailure(core::SteadyMs now_ms, SkillStepOutput& out);
+    bool isClawReadbackEmptyOrSlipped() const noexcept;
+    void handleClawEmptyOrSlip(bool during_lift,
+                               float measured_claw_deg,
+                               core::SteadyMs now_ms,
+                               SkillStepOutput& out);
     void resetToIdle() noexcept;
 
     const safety::SafetyGuard& safety_guard_;
@@ -285,6 +304,8 @@ private:
     core::ArmPose current_pose_{200.0f, 0.0f, 220.0f, -45.0f, 0.0f, -50.0f};
     core::ArmPose pending_target_pose_{};
     bool has_pending_target_pose_ = false;
+    float latest_readback_claw_deg_ = -50.0f;
+    bool has_claw_readback_ = false;
 
     std::optional<ActiveTarget> active_target_;
     std::vector<bool> slot_occupied_;

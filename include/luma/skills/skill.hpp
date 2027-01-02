@@ -50,6 +50,8 @@ enum class SkillDomainEventType : uint8_t {
     kReadingSessionEnded = 0,    // 伴读自然合书/环境变亮正常退场完毕
     kSafetyReviewRequested = 1,  // 物理安全熔断等待到期，请求 Brain 经全景摄像头复检现场安全
     kPickPlaceSessionEnded = 2,  // 桌面整理会话完成或桌面已清空
+    kPickPlaceGraspRetry = 3,    // 0x0B 闭环检测到空抓或抬升滑脱，自动张爪回退重对准
+    kPickPlaceGraspFailed = 4,   // 空抓/滑脱超出最大重试次数，安全跳过目标且不污染槽位
 };
 
 struct SkillDomainEvent {

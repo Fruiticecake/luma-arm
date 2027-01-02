@@ -743,4 +743,65 @@ LUMA_TEST(PP14_WristIbvsDriftGuardBlocksBackgroundHijack) {
     LUMA_EXPECT_EQ(skill.stats().targets_skipped, uint32_t{1});
 }
 
+LUMA_TEST(PP15_ClosedLoopClawFeedbackDistinguishesSolidGraspFromEmptyAndSlip) {
+    SafetyGuard guard;
+    PickPlaceConfig cfg;
+    cfg.align_stable_frames = 1;
+    cfg.max_pick_retries = 1;
+    cfg.claw_close_deg = 12.0f;
+    cfg.empty_grasp_claw_min_deg = 8.5f;
+    cfg.drop_slots = {{"slot_0", "bottle", 190.0f, 130.0f, 110.0f, 45.0f}};
+
+    PickPlaceSkill skill(guard, makeTestHomography(), cfg);
+    auto out = skill.startSession(1000);
+    out = skill.onCmdAck(makeCompletedAck(out, 1500));
+
+    // Attempt 1: empty grasp (+12.0 deg) -> opens claw, retries without polluting slot_0
+    out = skill.onGlobalDetections({{"bottle", 0.6f, 0.5f, 0.90f}}, 1600);
+    out = skill.onCmdAck(makeCompletedAck(out, 2000));
+    BookOffsetMsg centered{};
+    centered.timestamp_ms = 2100;
+    centered.valid = 1;
+    centered.confidence = 0.90f;
+    out = skill.onWristTargetOffset(centered);          // PreGrasp
+    out = skill.onCmdAck(makeCompletedAck(out, 2400));  // Descend
+    out = skill.onCmdAck(makeCompletedAck(out, 2700));  // CloseClaw
+    LUMA_EXPECT_EQ(skill.pickState(), PickPlaceState::kClosingClaw);
+
+    ArmPose empty_fb = skill.currentPose();
+    empty_fb.claw_deg = 12.0f;
+    skill.syncArmPose(empty_fb);
+    out = skill.onCmdAck(makeCompletedAck(out, 3000));
+    LUMA_EXPECT_EQ(skill.pickState(), PickPlaceState::kApproachingCoarse);
+    LUMA_EXPECT_FALSE(skill.isHoldingObject());
+    LUMA_EXPECT_EQ(skill.occupiedSlotCount(), std::size_t{0});
+    LUMA_EXPECT_EQ(skill.stats().empty_grasps_detected, uint32_t{1});
+    LUMA_EXPECT_EQ(skill.stats().pick_retries, uint32_t{1});
+    LUMA_EXPECT_TRUE(std::fabs(out.cmds[0].target_pose.claw_deg - cfg.claw_open_deg) < 0.5f);
+
+    // Attempt 2: solid bottle grasp (-10.0 deg) -> completes placement cleanly
+    out = skill.onCmdAck(makeCompletedAck(out, 3500));  // AligningWrist
+    centered.timestamp_ms = 3600;
+    out = skill.onWristTargetOffset(centered);          // PreGrasp
+    out = skill.onCmdAck(makeCompletedAck(out, 3900));  // Descend
+    out = skill.onCmdAck(makeCompletedAck(out, 4200));  // CloseClaw
+    ArmPose solid_fb = skill.currentPose();
+    solid_fb.claw_deg = -10.0f;
+    skill.syncArmPose(solid_fb);
+    out = skill.onCmdAck(makeCompletedAck(out, 4500));  // Lifting
+    LUMA_EXPECT_EQ(skill.pickState(), PickPlaceState::kLifting);
+    LUMA_EXPECT_TRUE(skill.isHoldingObject());
+
+    skill.syncArmPose(solid_fb);
+    out = skill.onCmdAck(makeCompletedAck(out, 4900));  // MovingToDrop
+    LUMA_EXPECT_EQ(skill.pickState(), PickPlaceState::kMovingToDrop);
+    out = skill.onCmdAck(makeCompletedAck(out, 5300));  // Placing
+    out = skill.onCmdAck(makeCompletedAck(out, 5700));  // ReleasingClaw
+    out = skill.onCmdAck(makeCompletedAck(out, 6100));  // Retracting
+    out = skill.onCmdAck(makeCompletedAck(out, 6500));  // ReturningHome
+    LUMA_EXPECT_EQ(skill.pickState(), PickPlaceState::kReturningHome);
+    LUMA_EXPECT_EQ(skill.stats().objects_tidied, uint32_t{1});
+    LUMA_EXPECT_EQ(skill.occupiedSlotCount(), std::size_t{1});
+}
+
 LUMA_TEST_MAIN()
