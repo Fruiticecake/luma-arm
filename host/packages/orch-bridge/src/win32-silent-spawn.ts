@@ -473,15 +473,12 @@ export function spawnSilent(
     safeOpts.windowsVerbatimArguments = true;
   }
 
-  // On win32 we attach our own AbortSignal handler so `taskkill /T /F` cleans up the entire tree
-  // rather than leaving grandchild processes orphaned behind a wrapper process.
-  const passSignalToNode = platform !== 'win32' ? signal : undefined;
-  const child = spawn(spec.command, spec.args, {
-    ...safeOpts,
-    ...(passSignalToNode ? { signal: passSignalToNode } : {}),
-  });
+  // Attach our unified cross-platform AbortSignal handler so `killProcessTree` cleans up the
+  // entire child process tree/group on both win32 and POSIX without triggering Node's unhandled
+  // `AbortError` event on ChildProcess when no `'error'` listener is attached.
+  const child = spawn(spec.command, spec.args, safeOpts);
 
-  if (platform === 'win32' && signal) {
+  if (signal) {
     const onAbort = () => {
       if (child.pid) {
         void killProcessTree(child.pid, platform);
