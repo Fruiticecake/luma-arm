@@ -3,12 +3,14 @@ import {
   type DeskObjectsMsg,
   type EmbodiedCueCommand,
   type SceneStateMsg,
+  type SkillDomainEvent,
 } from '@luma/contracts';
 import type { LumaBridgeClient } from './luma-client.js';
 
 export interface TelemetrySinkTarget {
   ingestDeskObjects(msg: DeskObjectsMsg): void;
   ingestSceneState(msg: SceneStateMsg): void;
+  ingestSkillEvent?(evt: SkillDomainEvent): void;
 }
 
 /**
@@ -34,6 +36,13 @@ export class LumaClientEmbodiedSink {
         target.ingestSceneState(msg);
       }),
     );
+    if (typeof target.ingestSkillEvent === 'function') {
+      this.unsubs.push(
+        this.client.subscribeJsonTelemetry<SkillDomainEvent>(ZENOH_KEYS.skillEvent, (evt) => {
+          target.ingestSkillEvent?.(evt);
+        }),
+      );
+    }
   }
 
   public async expressState(cmd: EmbodiedCueCommand): Promise<Record<string, unknown>> {

@@ -29,9 +29,11 @@ import {
   MultimodalOmniboxRouter,
   SkydiveAnnotationEngine,
   SkydiveModeController,
+  VisualContextStreamer,
   VoiceHubController,
   type IVoiceSessionProvider,
   type OmniboxExecutionResult,
+  type VisualContextStreamerOptions,
   type VoiceSessionInfo,
 } from '@luma/voice-hub';
 import type { FlightEventKind, FlightRecorder } from '@luma/flight-recorder';
@@ -135,6 +137,18 @@ export interface DualBrainOrchestratorOptions {
   collaborationMode?: SkydiveCollaborationMode;
   /** Optional externally managed SkydiveModeController instance. */
   skydiveModeController?: SkydiveModeController;
+  /** Optional tuning for VisualContextStreamer adaptive keyframe delta pusher. */
+  visualStreamOptions?: Partial<
+    Pick<
+      VisualContextStreamerOptions,
+      | 'displacementThresholdMm'
+      | 'normalizedDisplacementThreshold'
+      | 'minIntervalMs'
+      | 'maxJpegBytes'
+      | 'pushInitialBaseline'
+      | 'keySkillStates'
+    >
+  >;
 }
 
 export class DualBrainOrchestrator extends EventEmitter {
@@ -147,6 +161,7 @@ export class DualBrainOrchestrator extends EventEmitter {
   public readonly annotationEngine: SkydiveAnnotationEngine;
   public readonly humanOverride: HumanOverrideCoordinator;
   public readonly omnibox: MultimodalOmniboxRouter;
+  public readonly visualStreamer: VisualContextStreamer;
   public readonly voiceHub: VoiceHubController;
   public readonly embodiedSink: EmbodiedActionSink;
   public readonly flightRecorder?: FlightRecorder;
@@ -195,7 +210,19 @@ export class DualBrainOrchestrator extends EventEmitter {
     }
 
     if (typeof this.embodiedSink.attachMemoryTarget === 'function') {
-      this.embodiedSink.attachMemoryTarget(this.deskMemory);
+      this.embodiedSink.attachMemoryTarget({
+        ingestDeskObjects: (msg) => {
+          this.deskMemory.ingestDeskObjects(msg);
+          void this.visualStreamer?.ingestDeskObjects(msg);
+        },
+        ingestSceneState: (msg) => {
+          this.deskMemory.ingestSceneState(msg);
+        },
+        ingestSkillEvent: (evt) => {
+          this.deskMemory.ingestSkillEvent(evt);
+          void this.visualStreamer?.ingestSkillEvent(evt);
+        },
+      });
       this.sinkAttachedToMemory = true;
     }
 
@@ -223,6 +250,27 @@ export class DualBrainOrchestrator extends EventEmitter {
       primary: primaryProvider,
       fallback: primaryProvider === fallbackProvider ? undefined : fallbackProvider,
       audioRouter: this.audioRouter,
+    });
+
+    this.visualStreamer = new VisualContextStreamer({
+      ...opts.visualStreamOptions,
+      isSessionReady: () => !this.dryRun && this.voiceHub.activeProvider.isConnected,
+      captureFrame: (camera) => this.embodiedSink.snapCamera(camera),
+      pushKeyframe: (kf) => {
+        const safeSummary = this.profileGuard.redactText(kf.summary);
+        this.voiceHub.injectImageJpeg(kf.base64Jpeg, safeSummary);
+        this.emitDualEvent({
+          type: 'skydive.visual_keyframe_pushed',
+          reason: kf.reason,
+          camera: kf.camera,
+          summary: safeSummary,
+          maxDisplacementMm: kf.maxDisplacementMm,
+          objectCount: kf.objectCount,
+          skillState: kf.skillState,
+          jpegBytes: kf.jpegBytes,
+          timestampMs: kf.timestampMs,
+        });
+      },
     });
 
     this.humanOverride = new HumanOverrideCoordinator({

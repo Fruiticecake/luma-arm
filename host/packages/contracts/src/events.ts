@@ -18,6 +18,13 @@ export type SkydiveAnnotationSurface = 'desk' | 'code';
 
 export type SkydiveAnnotationColor = 'accent' | 'ok' | 'warn' | 'danger';
 
+export type VisualDeltaTriggerReason =
+  | 'initial_baseline'
+  | 'object_displacement'
+  | 'object_appeared'
+  | 'object_disappeared'
+  | 'skill_key_state';
+
 export interface SkydiveAnnotationItem {
   id: string;
   shape: SkydiveAnnotationShape;
@@ -154,5 +161,16 @@ export type DualBrainEvent =
       source: string;
       reason?: string;
       mode: SkydiveCollaborationMode;
+      timestampMs: number;
+    }
+  | {
+      type: 'skydive.visual_keyframe_pushed';
+      reason: VisualDeltaTriggerReason;
+      camera: 'global' | 'wrist';
+      summary: string;
+      maxDisplacementMm?: number;
+      objectCount: number;
+      skillState?: string;
+      jpegBytes: number;
       timestampMs: number;
     };
