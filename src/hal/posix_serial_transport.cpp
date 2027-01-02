@@ -1,4 +1,5 @@
 #include "luma/hal/posix_serial_transport.hpp"
+#include "luma/safety/night_guard.hpp"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -58,6 +59,10 @@ core::Status PosixSerialTransport::open() {
     if (speed == 0) {
         return core::Status::Error(core::ErrorCode::kInvalidArg,
                                    "Unsupported baudrate: " + std::to_string(baudrate_));
+    }
+
+    if (const auto ng = safety::NightGuard::validateDeviceOpen(device_path_); !ng.ok()) {
+        return ng;
     }
 
     const int fd = ::open(device_path_.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);

@@ -26,6 +26,7 @@
 #include "luma/hal/lcus_relay_light.hpp"
 #include "luma/hal/posix_serial_transport.hpp"
 #include "luma/perception/linggou_doa_source.hpp"
+#include "luma/safety/night_guard.hpp"
 #include "luma/safety/safety_guard.hpp"
 #include "luma/skills/pick_place_skill.hpp"
 #include "luma/skills/post_reading_curiosity_skill.hpp"
@@ -43,6 +44,7 @@ struct MotionDaemonConfig {
     int64_t arm_state_interval_ms = 50;
     int64_t servo_min_interval_ms = 80;
     bool mock_mode = true;
+    bool sim_silent = false;
     bool execute = false;
     std::string serial_port = "/dev/ttyUSB0";
     uint32_t serial_baud = 1000000;
@@ -132,6 +134,7 @@ struct BrainDaemonConfig {
     int64_t tick_interval_ms = 50;
     bool enable_curiosity = true;
     bool enable_pick_place = false;
+    bool sim_silent = false;
     std::string homography_path;
     algo::HomographyMapper homography_override{};
     bool clear_latch_on_start = true;
@@ -248,6 +251,7 @@ struct VisionDaemonConfig {
     int fps = 10;
     int64_t heartbeat_interval_ms = 100;
     bool mock_mode = true;
+    bool sim_silent = false;
     std::string mock_scenario = "reading";  // reading | idle | phone | tidy
     uint32_t slot_count = 4;
     uint32_t slot_capacity = 64U * 1024U;
@@ -300,6 +304,7 @@ struct AudioDaemonConfig {
     std::string socket_path = "/tmp/luma_bus.sock";
     int64_t heartbeat_interval_ms = 100;
     bool mock_mode = true;
+    bool sim_silent = false;
     int64_t inject_wake_ms = -1;
     int64_t inject_stop_ms = -1;
     int64_t inject_resume_ms = -1;

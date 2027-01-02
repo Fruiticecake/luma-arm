@@ -2,6 +2,7 @@
 #include "luma/execution/tts_engine.hpp"
 #include "luma/hal/audio_device.hpp"
 #include "luma/perception/kws_engine.hpp"
+#include "luma/safety/night_guard.hpp"
 
 #ifdef LUMA_HAS_SHERPA_ONNX
 #include "luma/execution/sherpa_tts_engine.hpp"
@@ -84,6 +85,11 @@ bool waitForSpokenCount(luma::execution::AsyncTtsSpeaker& speaker,
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool silent_night = false;
+    if (const int ng_rc = luma::safety::NightGuard::enforceCliEntry(argc, argv, &silent_night);
+        ng_rc != 0) {
+        return ng_rc;
+    }
     std::string mode = "listen";
     std::string kws_model_dir;
     std::string kws_keywords;
@@ -124,6 +130,7 @@ int main(int argc, char** argv) {
         else if (arg == "--duration-sec") duration_sec = std::stoi(needVal("--duration-sec"));
         else if (arg == "--phrases") phrases_spec = needVal("--phrases");
         else if (arg == "--min-recall") min_recall = std::stoi(needVal("--min-recall"));
+        else if (arg == "--sim-silent") silent_night = true;
         else if (arg == "--help" || arg == "-h") {
             printUsage(argv[0]);
             return 0;

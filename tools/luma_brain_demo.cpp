@@ -23,6 +23,7 @@
 #ifdef LUMA_HAS_SHERPA_ONNX
 #include "luma/perception/sherpa_kws_engine.hpp"
 #endif
+#include "luma/safety/night_guard.hpp"
 #include "luma/safety/safety_guard.hpp"
 #include "luma/skills/pick_place_skill.hpp"
 #include "luma/skills/post_reading_curiosity_skill.hpp"
@@ -110,6 +111,9 @@ void warmupCameraFrames(cv::VideoCapture& cap, int max_frames, int64_t max_ms) {
 bool openCamera(cv::VideoCapture& cap, int width, int height, const std::string& dev,
                 std::string& out_backend, bool& out_is_gstreamer) {
     out_is_gstreamer = false;
+    if (!luma::safety::NightGuard::validateDeviceOpen(dev).ok()) {
+        return false;
+    }
     if (cap.open(dev, cv::CAP_V4L2)) {
         cap.set(cv::CAP_PROP_BUFFERSIZE, 1.0);
         cap.set(cv::CAP_PROP_FRAME_WIDTH, static_cast<double>(width));
@@ -1059,6 +1063,11 @@ void printUsage(const char* prog) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool silent_night = false;
+    if (const int ng_rc = luma::safety::NightGuard::enforceCliEntry(argc, argv, &silent_night);
+        ng_rc != 0) {
+        return ng_rc;
+    }
     std::string model_path = "/root/luma-arm/assets/yolov5s-640-640.rknn";
     std::string camera_dev = "/dev/video81";
     std::string global_camera_dev;
@@ -1311,7 +1320,13 @@ int main(int argc, char** argv) {
         else if (arg == "--gripper-mask-ratio") gripper_mask_ratio = std::stof(needVal("--gripper-mask-ratio"));
         else if (arg == "--vlm-url") vlm_cfg.endpoint_url = needVal("--vlm-url");
         else if (arg == "--vlm-model") vlm_cfg.model_name = needVal("--vlm-model");
-        else if (arg == "--dry-run") execute = false;
+        else if (arg == "--dry-run" || arg == "--sim-silent") {
+            execute = false;
+            if (arg == "--sim-silent") {
+                no_arm = true;
+                no_tts = true;
+            }
+        }
         else if (arg == "--execute") execute = true;
         else if (arg == "--no-arm") no_arm = true;
         else if (arg == "--help" || arg == "-h") {

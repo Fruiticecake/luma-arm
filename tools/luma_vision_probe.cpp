@@ -1,6 +1,7 @@
 #include "luma/core/types.hpp"
 #include "luma/perception/rknn_yolov5_detector.hpp"
 #include "luma/perception/vision_types.hpp"
+#include "luma/safety/night_guard.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -131,6 +132,9 @@ int runCameraMode(luma::perception::RknnYolov5Detector& detector,
                   int frames,
                   int rotate_deg,
                   const std::string& target_label) {
+    if (!luma::safety::NightGuard::validateDeviceOpen(device).ok()) {
+        return luma::safety::NightGuard::kRefusalExitCode;
+    }
     // 先尝试 OpenCV + GStreamer 后端，若不可用则回退 GStreamer fdsink 或 V4L2
     cv::VideoCapture cap;
     const std::string gst_io4 =
@@ -229,6 +233,9 @@ int runCameraMode(luma::perception::RknnYolov5Detector& detector,
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (const int ng_rc = luma::safety::NightGuard::enforceCliEntry(argc, argv); ng_rc != 0) {
+        return ng_rc;
+    }
     std::string model_path;
     std::string image_path;
     std::string camera_dev;
@@ -263,6 +270,7 @@ int main(int argc, char** argv) {
         else if (arg == "--rotate") rotate_deg = std::stoi(needVal("--rotate"));
         else if (arg == "--conf") conf = std::stof(needVal("--conf"));
         else if (arg == "--nms") nms = std::stof(needVal("--nms"));
+        else if (arg == "--sim-silent") { /* latched in enforceCliEntry */ }
         else {
             std::cerr << "Unknown option: " << arg << "\n";
             return 2;

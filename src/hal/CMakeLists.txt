@@ -24,6 +24,7 @@ target_include_directories(luma_hal PUBLIC
 target_link_libraries(luma_hal
     PUBLIC
         luma::core
+        luma::safety
     PRIVATE
         luma_compile_options
 )

@@ -81,7 +81,7 @@ LUMA_TEST(H02_LcusRelayClosedTransportError) {
 
 LUMA_TEST(H03_PosixSerialAcceptsStandardBaudrates) {
     for (uint32_t baud : {9600U, 19200U, 38400U, 57600U, 115200U, 1000000U}) {
-        luma::hal::PosixSerialTransport serial("/dev/luma_nonexistent_tty_for_test", baud);
+        luma::hal::PosixSerialTransport serial("/tmp/luma_nonexistent_tty_for_test", baud);
         const auto st = serial.open();
         LUMA_EXPECT_FALSE(st.ok());
         // 波特率应通过校验，在 open() 阶段返回 kIoError 而非 kInvalidArg
@@ -89,7 +89,7 @@ LUMA_TEST(H03_PosixSerialAcceptsStandardBaudrates) {
                        static_cast<int>(luma::core::ErrorCode::kIoError));
     }
 
-    luma::hal::PosixSerialTransport bad_serial("/dev/luma_nonexistent_tty_for_test", 12345U);
+    luma::hal::PosixSerialTransport bad_serial("/tmp/luma_nonexistent_tty_for_test", 12345U);
     const auto bad_st = bad_serial.open();
     LUMA_EXPECT_FALSE(bad_st.ok());
     LUMA_EXPECT_EQ(static_cast<int>(bad_st.code),

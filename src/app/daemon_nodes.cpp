@@ -568,7 +568,9 @@ MotionDaemon::MotionDaemon(MotionDaemonConfig cfg)
       hub_(makeHubConfig(cfg_)),
       watchdog_(MotionWatchdogConfig{cfg_.watchdog_timeout_ms, cfg_.watchdog_timeout_ms,
                                      cfg_.watchdog_timeout_ms}) {
-    if (cfg_.mock_mode) {
+    if (cfg_.mock_mode ||
+        (safety::NightGuard::isActive(cfg_.sim_silent) &&
+         cfg_.arm_transport_override == nullptr && !cfg_.execute)) {
         executor_ = std::make_shared<MockArmExecutor>(cfg_.safety_limits, cfg_.servo_cfg);
     }
 }
@@ -581,6 +583,19 @@ core::Status MotionDaemon::start() {
     bool expected = false;
     if (!running_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         return core::Status::Error(core::ErrorCode::kAlreadyExists, "MotionDaemon already running");
+    }
+
+    const bool night_silent = safety::NightGuard::isActive(cfg_.sim_silent);
+    if (night_silent && cfg_.arm_transport_override == nullptr) {
+        if (cfg_.execute) {
+            running_.store(false, std::memory_order_release);
+            return core::Status::Error(
+                core::ErrorCode::kSafetyViolation,
+                "[NIGHT-GUARD] MotionDaemon physical execute forbidden in silent-night mode");
+        }
+        if (!executor_) {
+            executor_ = std::make_shared<MockArmExecutor>(cfg_.safety_limits, cfg_.servo_cfg);
+        }
     }
 
     if (!cfg_.mock_mode && !executor_) {
@@ -614,7 +629,7 @@ core::Status MotionDaemon::start() {
                 }
             }
         }
-        if (!cfg_.relay_port.empty()) {
+        if (!cfg_.relay_port.empty() && !night_silent) {
             relay_serial_ =
                 std::make_shared<hal::PosixSerialTransport>(cfg_.relay_port, cfg_.relay_baud);
             if (cfg_.execute) {
@@ -1635,14 +1650,15 @@ core::Status AudioDaemon::start() {
         return core::Status::Error(core::ErrorCode::kAlreadyExists, "AudioDaemon already running");
     }
 
+    const bool night_silent = safety::NightGuard::isActive(cfg_.sim_silent);
     execution::AsyncTtsConfig tts_cfg{};
     tts_cfg.audio_cfg.device_name = cfg_.alsa_device;
     tts_cfg.audio_cfg.direction = hal::AudioDirection::kPlayback;
-    tts_cfg.audio_cfg.enable_es8388_i2c_fix = cfg_.enable_es8388_i2c_fix;
+    tts_cfg.audio_cfg.enable_es8388_i2c_fix = !night_silent && cfg_.enable_es8388_i2c_fix;
     tts_cfg.gain = cfg_.tts_gain;
 
 #ifdef LUMA_HAS_ALSA
-    if (!cfg_.mock_mode) {
+    if (!cfg_.mock_mode && !night_silent) {
         audio_dev_ = std::make_shared<hal::AlsaAudioDevice>();
     } else {
         audio_dev_ = std::make_shared<hal::MockAudioDevice>(2);
@@ -1705,9 +1721,9 @@ core::Status AudioDaemon::start() {
         return bst;
     }
 
-    // 聆构 R1 六麦 DOA 串口接入（可选：配置了串口路径或测试注入了 transport 时启用）
+    // 聆构 R1 六麦 DOA 串口接入（可选：配置了串口路径或测试注入了 transport 时启用；静默夜锁严禁打开真实串口）
     std::shared_ptr<hal::ITransport> doa_transport = cfg_.doa_transport_override;
-    if (doa_transport == nullptr && !cfg_.doa_serial_port.empty()) {
+    if (doa_transport == nullptr && !cfg_.doa_serial_port.empty() && !night_silent) {
         doa_transport =
             std::make_shared<hal::PosixSerialTransport>(cfg_.doa_serial_port, cfg_.doa_serial_baud);
     }

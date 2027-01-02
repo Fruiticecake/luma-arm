@@ -42,6 +42,7 @@
 #include "luma/perception/kws_engine.hpp"
 #include "luma/perception/linggou_doa_protocol.hpp"
 #include "luma/perception/linggou_doa_source.hpp"
+#include "luma/safety/night_guard.hpp"
 #include "luma/safety/safety_guard.hpp"
 #include "luma/skills/pick_place_skill.hpp"
 #include "luma/skills/skill_registry.hpp"
@@ -109,6 +110,7 @@ struct BridgeCliOptions {
     float kws_gain = 1.0f;
     std::string record_frames_dir;
     bool execute = false;        // STRICTLY --dry-run by default!
+    bool sim_silent = false;
     bool mock_hardware = false;
     bool disable_audio_hw = false;
     bool allow_self_wake = false;
@@ -144,6 +146,7 @@ void printUsage(const char* argv0) {
         << "  --execute                   Unlock physical motion (requires supply_mv>=10500)\n"
         << "  --record-frames-dir <dir>   Save lightweight JPEG frames (NO in-process MP4 encode)\n"
         << "  --duration-sec <n>          Auto-exit after n seconds (0 = infinite)\n"
+        << "  --sim-silent                Zero-hardware silent simulation mode (NightGuard quarantine)\n"
         << "  --mock-hardware             Run with synthetic hardware state (CI/WSL loopback)\n"
 #ifdef LUMA_HAS_ZENOH
         << "  --zenoh                     Use ZenohTransportBridge instead of TcpJsonBridge\n"
@@ -266,6 +269,9 @@ bool parseArgs(int argc, char** argv, BridgeCliOptions& opts) {
             opts.execute = false;
         } else if (arg == "--execute") {
             opts.execute = true;
+        } else if (arg == "--sim-silent") {
+            opts.sim_silent = true;
+            opts.mock_hardware = true;
         } else if (arg == "--mock-hardware") {
             opts.mock_hardware = true;
         } else if (arg == "--zenoh") {
@@ -465,9 +471,14 @@ public:
             }
         }
 
-        if (opts_.mock_hardware) {
-            std::cout << "[INIT] Mock hardware active (mode="
-                      << (opts_.execute ? "EXECUTE-MOCK" : "DRY-RUN-MOCK") << ")\n";
+        if (opts_.mock_hardware || opts_.sim_silent || luma::safety::NightGuard::isActive()) {
+            state_.supply_mv = 12200U;
+            state_.link_ok = 1U;
+            std::cout << "[INIT] Mock/Sim-Silent hardware active (mode="
+                      << (opts_.sim_silent || luma::safety::NightGuard::isActive()
+                              ? "SIM-SILENT"
+                              : (opts_.execute ? "EXECUTE-MOCK" : "DRY-RUN-MOCK"))
+                      << ")\n";
             return luma::core::Status::Ok();
         }
 
@@ -754,26 +765,28 @@ public:
         std::vector<uint8_t> jpeg_bytes;
 
 #ifdef LUMA_ENABLE_RKNPU
-        if (!opts_.mock_hardware) {
+        if (!opts_.mock_hardware && !opts_.sim_silent && !luma::safety::NightGuard::isActive()) {
             if (camera == "wrist") {
-                std::lock_guard<std::mutex> cam_lock(cam_mu_);
-                if (global_cap_.isOpened()) {
-                    global_cap_.release();
-                }
-                cv::VideoCapture cap;
-                if (cap.open(opts_.wrist_cam, cv::CAP_V4L2)) {
-                    cap.set(cv::CAP_PROP_BUFFERSIZE, 1.0);
-                    cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'));
-                    cap.set(cv::CAP_PROP_FRAME_WIDTH, 640.0);
-                    cap.set(cv::CAP_PROP_FRAME_HEIGHT, 480.0);
-                    cv::Mat frame;
-                    for (int warmup = 0; warmup < 3; ++warmup) {
-                        (void)cap.read(frame);
+                if (luma::safety::NightGuard::validateDeviceOpen(opts_.wrist_cam).ok()) {
+                    std::lock_guard<std::mutex> cam_lock(cam_mu_);
+                    if (global_cap_.isOpened()) {
+                        global_cap_.release();
                     }
-                    cap.release();
-                    if (!frame.empty()) {
-                        const std::vector<int> params{cv::IMWRITE_JPEG_QUALITY, 80};
-                        (void)cv::imencode(".jpg", frame, jpeg_bytes, params);
+                    cv::VideoCapture cap;
+                    if (cap.open(opts_.wrist_cam, cv::CAP_V4L2)) {
+                        cap.set(cv::CAP_PROP_BUFFERSIZE, 1.0);
+                        cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'));
+                        cap.set(cv::CAP_PROP_FRAME_WIDTH, 640.0);
+                        cap.set(cv::CAP_PROP_FRAME_HEIGHT, 480.0);
+                        cv::Mat frame;
+                        for (int warmup = 0; warmup < 3; ++warmup) {
+                            (void)cap.read(frame);
+                        }
+                        cap.release();
+                        if (!frame.empty()) {
+                            const std::vector<int> params{cv::IMWRITE_JPEG_QUALITY, 80};
+                            (void)cv::imencode(".jpg", frame, jpeg_bytes, params);
+                        }
                     }
                 }
             } else {
@@ -819,7 +832,8 @@ private:
 #ifdef LUMA_ENABLE_RKNPU
     bool ensureGlobalCamOpenLocked() {
         if (torn_down_.load(std::memory_order_acquire) ||
-            cam_stop_.load(std::memory_order_acquire) || opts_.global_cam.empty()) {
+            cam_stop_.load(std::memory_order_acquire) || opts_.global_cam.empty() ||
+            opts_.mock_hardware || opts_.sim_silent || luma::safety::NightGuard::isActive()) {
             return false;
         }
         if (global_cap_.isOpened()) {
@@ -829,6 +843,9 @@ private:
         std::string dev = opts_.global_cam;
         if (!std::filesystem::exists(dev, ec) && std::filesystem::exists("/dev/video62", ec)) {
             dev = "/dev/video62";
+        }
+        if (!luma::safety::NightGuard::validateDeviceOpen(dev).ok()) {
+            return false;
         }
         if (!std::filesystem::exists(dev, ec)) {
             return false;
@@ -1233,10 +1250,38 @@ private:
     }
 
     void initOptionalAudioHardware() {
-        if (opts_.mock_hardware || opts_.disable_audio_hw) {
-            std::cout << "[AUDIO] Hardware audio disabled (mock=" << opts_.mock_hardware
+        const bool night_silent = opts_.sim_silent || luma::safety::NightGuard::isActive();
+        if (opts_.mock_hardware || opts_.disable_audio_hw || night_silent) {
+            std::cout << "[AUDIO] Physical audio devices disabled (mock=" << opts_.mock_hardware
+                      << ", sim_silent=" << night_silent
                       << ", no_audio_hw=" << opts_.disable_audio_hw
                       << ", aec=" << aec_->backendName() << ")\n";
+#ifdef LUMA_HAS_SHERPA_ONNX
+            if (night_silent && !opts_.disable_audio_hw) {
+                std::error_code ec;
+                if (!opts_.kws_model_dir.empty() &&
+                    std::filesystem::exists(opts_.kws_model_dir, ec)) {
+                    auto kws = std::make_unique<luma::perception::SherpaKwsEngine>();
+                    luma::perception::SherpaKwsConfig kcfg{};
+                    kcfg.model_dir = opts_.kws_model_dir;
+                    kcfg.keywords_buf =
+                        "n ǐ h ǎo l ù m ǎ @你好露玛\n"
+                        "g uān b ì t ái d ēng @关闭台灯\n"
+                        "t íng x ià l ái @停下来\n"
+                        "t íng x ia l ái @停下来\n"
+                        "h uī f ù b àn d ú @恢复伴读\n";
+                    kcfg.sample_rate_hz = 16000U;
+                    kcfg.num_threads = 2;
+                    kcfg.keywords_score = 3.5f;
+                    kcfg.keywords_threshold = 0.06f;
+                    if (kws->init(kcfg).ok()) {
+                        std::cout << "[AUDIO] Silent-mode memory offline KWS ready ("
+                                  << opts_.kws_model_dir << ")\n";
+                        kws_engine_ = std::move(kws);
+                    }
+                }
+            }
+#endif
             return;
         }
 
@@ -1797,10 +1842,26 @@ private:
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool silent_night = false;
+    if (const int ng_rc = luma::safety::NightGuard::enforceCliEntry(argc, argv, &silent_night);
+        ng_rc != 0) {
+        return ng_rc;
+    }
+
     BridgeCliOptions opts{};
     if (!parseArgs(argc, argv, opts)) {
         printUsage(argv[0]);
         return 2;
+    }
+
+    if (silent_night || opts.sim_silent || luma::safety::NightGuard::isActive()) {
+        if (opts.execute) {
+            std::cerr << "[NIGHT-GUARD] Refusing luma_v4_bridge --execute in silent-night mode.\n";
+            return luma::safety::NightGuard::kRefusalExitCode;
+        }
+        opts.sim_silent = true;
+        opts.mock_hardware = true;
+        luma::safety::NightGuard::setSimSilentActive(true);
     }
 
     std::signal(SIGINT, handleTerminationSignal);

@@ -1,4 +1,5 @@
 add_library(luma_safety STATIC
+    night_guard.cpp
     safety_guard.cpp
 )
 

@@ -37,11 +37,18 @@ std::string resolveAutoDoaConfigPath() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool silent_night = false;
+    if (const int ng_rc = luma::safety::NightGuard::enforceCliEntry(argc, argv, &silent_night);
+        ng_rc != 0) {
+        return ng_rc;
+    }
+
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
     std::signal(SIGPIPE, SIG_IGN);
 
     luma::app::AudioDaemonConfig cfg;
+    cfg.sim_silent = silent_night;
     std::string doa_config_path;
     luma::algo::DoaYawConfig cli_doa_cfg{};
     bool doa_zero_set = false;
@@ -102,7 +109,17 @@ int main(int argc, char** argv) {
             cfg.doa_enable_half_duplex_gate = false;
         } else if (arg == "--mock") {
             cfg.mock_mode = true;
+        } else if (arg == "--sim-silent") {
+            cfg.sim_silent = true;
+            cfg.mock_mode = true;
         }
+    }
+
+    if (cfg.sim_silent || luma::safety::NightGuard::isActive()) {
+        cfg.sim_silent = true;
+        cfg.mock_mode = true;
+        cfg.enable_es8388_i2c_fix = false;
+        cfg.doa_serial_port.clear();
     }
 
     if (!doa_config_path.empty() || !cfg.doa_serial_port.empty()) {
