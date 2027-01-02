@@ -26,6 +26,7 @@ import {
   CascadedVoiceProvider,
   DEFAULT_MOSS_VOICE_NAME,
   MossLiveVoiceProvider,
+  SkydiveAnnotationEngine,
   SkydiveModeController,
   VoiceHubController,
   type IVoiceSessionProvider,
@@ -122,6 +123,7 @@ export class DualBrainOrchestrator extends EventEmitter {
   public readonly orchBridge: OrchBridge;
   public readonly audioRouter: AudioRouter;
   public readonly skydiveMode: SkydiveModeController;
+  public readonly annotationEngine: SkydiveAnnotationEngine;
   public readonly voiceHub: VoiceHubController;
   public readonly embodiedSink: EmbodiedActionSink;
   public readonly flightRecorder?: FlightRecorder;
@@ -162,6 +164,7 @@ export class DualBrainOrchestrator extends EventEmitter {
       new SkydiveModeController({
         initialMode: opts.collaborationMode ?? 'execution',
       });
+    this.annotationEngine = new SkydiveAnnotationEngine();
     this.stageConsole?.setCollaborationMode(this.skydiveMode.mode);
 
     for (const def of LUMA_MOSS_TOOLS) {
@@ -394,6 +397,33 @@ export class DualBrainOrchestrator extends EventEmitter {
       };
     });
 
+    this.voiceHub.registerToolHandler('annotate_view', (args) => {
+      this.emitDualEvent({
+        type: 'embodied.tool_invoked',
+        toolName: 'annotate_view',
+        args,
+        dryRun: this.dryRun,
+      });
+      const outcome = this.annotationEngine.applyToolCall(args, {
+        redactFn: (s) => this.profileGuard.redactText(s),
+      });
+      if (outcome.action === 'cleared') {
+        return {
+          ok: true,
+          action: 'cleared',
+          surface: outcome.surface ?? 'all',
+          cleared_count: outcome.clearedCount,
+          active_count: outcome.activeCount,
+        };
+      }
+      return {
+        ok: true,
+        action: 'upserted',
+        annotation: outcome.annotation,
+        active_count: outcome.activeCount,
+      };
+    });
+
     this.voiceHub.setToolGuard((call) => {
       const decision = this.skydiveMode.evaluateToolCall(
         call.name,
@@ -439,6 +469,25 @@ export class DualBrainOrchestrator extends EventEmitter {
       });
     });
 
+    this.annotationEngine.on('upserted', (evt) => {
+      this.emitDualEvent({
+        type: 'skydive.annotation_upserted',
+        annotation: evt.annotation,
+        activeCount: evt.activeCount,
+        timestampMs: evt.timestampMs,
+      });
+    });
+
+    this.annotationEngine.on('cleared', (evt) => {
+      this.emitDualEvent({
+        type: 'skydive.annotations_cleared',
+        surface: evt.surface,
+        clearedCount: evt.clearedCount,
+        reason: evt.reason,
+        timestampMs: evt.timestampMs,
+      });
+    });
+
     if (this.stageConsole) {
       this.stageConsoleCommandListener = (cmd: StageConsoleClientCommand) => {
         if (
@@ -450,6 +499,13 @@ export class DualBrainOrchestrator extends EventEmitter {
             'ui',
             typeof cmd.reason === 'string' ? cmd.reason : 'stage_console_ws',
           );
+        } else if (cmd.type === 'skydive.clear_annotations') {
+          const surface =
+            cmd.surface === 'desk' || cmd.surface === 'code' ? cmd.surface : undefined;
+          this.annotationEngine.clear({
+            surface,
+            reason: typeof cmd.reason === 'string' ? cmd.reason : 'stage_console_ws',
+          });
         }
       };
       this.stageConsole.on('client_command', this.stageConsoleCommandListener);

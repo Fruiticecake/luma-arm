@@ -12,8 +12,8 @@ export interface RenderStageConsoleOptions {
 /**
  * Generates the zero-external-CDN, high-contrast dark 4-quadrant stage console HTML:
  *   Q1: Full-Duplex Voice (mode badge, barge-in indicator, transcript stream)
- *   Q2: ORCH Slow Brain (todo -> in_progress -> review -> done cards, --scope lock)
- *   Q3: Desk Vision & Spatiotemporal Memory (top-down (x_mm, y_mm) canvas HUD)
+ *   Q2: ORCH Slow Brain (todo -> in_progress -> review -> done cards + code AR step callouts)
+ *   Q3: Desk Vision & Spatiotemporal Memory + AR HUD Overlay (circle / arrow / bbox / step_card)
  *   Q4: Embodied Safety Customs (active skill, Skydive mode gate, epoch, Tool RPC log, SafetyGuard blocks)
  */
 export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): string {
@@ -46,12 +46,20 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
     .badge.warn { color:var(--warn); }
     .badge.danger { color:var(--danger); }
     main { flex:1; display:grid; grid-template-columns:1fr 1fr; grid-template-rows:1fr 1fr; gap:10px; padding:10px; min-height:0; }
-    section { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:12px; display:flex; flex-direction:column; min-height:0; overflow:hidden; }
-    section h2 { font-size:13px; color:var(--muted); text-transform:uppercase; letter-spacing:0.6px; margin-bottom:8px; display:flex; justify-content:space-between; }
+    section { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:12px; display:flex; flex-direction:column; min-height:0; overflow:hidden; position:relative; }
+    section h2 { font-size:13px; color:var(--muted); text-transform:uppercase; letter-spacing:0.6px; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center; }
     .scroll { flex:1; overflow:auto; font-size:13px; line-height:1.45; }
     .task { border:1px solid var(--border); border-radius:8px; padding:8px 10px; margin-bottom:6px; background:#0f1520; }
     .task .meta { color:var(--muted); font-size:11px; margin-top:3px; }
-    canvas { width:100%; height:100%; background:#0a1019; border-radius:8px; border:1px solid var(--border); }
+    .hud-stage { position:relative; flex:1; min-height:0; display:flex; }
+    canvas { width:100%; height:100%; background:#0a1019; border-radius:8px; border:1px solid var(--border); display:block; }
+    .ar-step-layer { position:absolute; inset:8px; pointer-events:none; overflow:hidden; }
+    .ar-step-card { position:absolute; max-width:210px; background:rgba(15,21,32,0.92); border:1px solid var(--accent); border-radius:8px; padding:6px 8px; font-size:11px; color:var(--text); box-shadow:0 4px 12px rgba(0,0,0,0.45); transform:translate(-50%, -100%); }
+    .ar-step-card .step-pill { display:inline-block; background:var(--accent); color:#0b0f17; font-weight:700; border-radius:4px; padding:1px 5px; margin-right:5px; font-size:10px; }
+    .ar-step-card .detail { color:var(--muted); margin-top:3px; font-size:10px; }
+    .code-ar-list { margin-bottom:6px; }
+    .code-ar-card { border-left:3px solid var(--accent); background:#101928; border-radius:6px; padding:6px 8px; margin-bottom:5px; font-size:12px; }
+    .code-ar-card .detail { color:var(--muted); font-size:11px; margin-top:2px; }
     footer { display:flex; align-items:center; gap:10px; padding:8px 18px; border-top:1px solid var(--border); background:#0f1520; font-size:12px; color:var(--muted); }
     footer input[type=range] { flex:1; }
     button { background:#1c2738; color:var(--text); border:1px solid var(--border); padding:4px 10px; border-radius:6px; cursor:pointer; }
@@ -76,11 +84,22 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
     </section>
     <section>
       <h2><span>2. ORCH Slow Brain (manual review)</span><span id="orchCount">0 tasks</span></h2>
+      <div id="codeStepCards" class="code-ar-list"></div>
       <div id="orchList" class="scroll"></div>
     </section>
     <section>
-      <h2><span>3. Desk Spatiotemporal Memory</span><span id="deskCount">0 objects</span></h2>
-      <canvas id="deskCanvas" width="480" height="240"></canvas>
+      <h2>
+        <span>3. Desk Spatiotemporal Memory &amp; AR HUD</span>
+        <span>
+          <span id="deskCount">0 objects</span>
+          <span id="annotationCountBadge" class="badge">AR: 0</span>
+          ${offline ? '' : '<button id="clearAnnotationsBtn" style="margin-left:6px;padding:2px 7px;font-size:11px;">清空标注</button>'}
+        </span>
+      </h2>
+      <div class="hud-stage">
+        <canvas id="deskCanvas" width="480" height="240"></canvas>
+        <div id="deskStepCards" class="ar-step-layer"></div>
+      </div>
     </section>
     <section>
       <h2><span>4. Embodied Safety Customs</span><span id="safetyBadge">blocks: 0</span></h2>
@@ -94,13 +113,21 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
   </footer>
   <script>
     const EMBEDDED_ARCHIVE = ${archiveJson};
-    const state = { barge: 0, blocks: 0, tasks: {}, objects: {}, epoch: 0, skydiveMode: '${initialMode}' };
+    const COLOR_MAP = { accent: '#4cc9f0', ok: '#3ddc97', warn: '#ffb703', danger: '#ff5c77' };
+    const state = { barge: 0, blocks: 0, tasks: {}, objects: {}, annotations: {}, epoch: 0, skydiveMode: '${initialMode}' };
     const voiceLog = document.getElementById('voiceLog');
     const orchList = document.getElementById('orchList');
     const safetyLog = document.getElementById('safetyLog');
     const skydiveBadge = document.getElementById('skydiveModeBadge');
+    const deskStepCards = document.getElementById('deskStepCards');
+    const codeStepCards = document.getElementById('codeStepCards');
+    const annotationBadge = document.getElementById('annotationCountBadge');
     const canvas = document.getElementById('deskCanvas');
     const ctx = canvas.getContext('2d');
+
+    function escapeHtml(s) {
+      return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
 
     function renderSkydiveBadge() {
       const isGuidance = state.skydiveMode === 'guidance';
@@ -108,10 +135,64 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       skydiveBadge.className = 'badge ' + (isGuidance ? 'warn' : 'ok');
     }
 
+    function normToCanvas(u, v) {
+      return {
+        x: 40 + Math.min(1, Math.max(0, Number(u) || 0)) * (canvas.width - 80),
+        y: 28 + Math.min(1, Math.max(0, Number(v) || 0)) * (canvas.height - 56),
+      };
+    }
+
+    function drawArrow(x1, y1, x2, y2, color) {
+      const headLen = 10;
+      const angle = Math.atan2(y2 - y1, x2 - x1);
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(x2, y2);
+      ctx.lineTo(x2 - headLen * Math.cos(angle - Math.PI / 6), y2 - headLen * Math.sin(angle - Math.PI / 6));
+      ctx.lineTo(x2 - headLen * Math.cos(angle + Math.PI / 6), y2 - headLen * Math.sin(angle + Math.PI / 6));
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    function renderStepOverlays() {
+      const all = Object.values(state.annotations);
+      annotationBadge.textContent = 'AR: ' + all.length;
+
+      const deskCards = all.filter((a) => a.surface !== 'code' && a.shape === 'step_card');
+      deskStepCards.innerHTML = deskCards.map((a) => {
+        const col = COLOR_MAP[a.color] || COLOR_MAP.accent;
+        const leftPct = Math.round(Math.min(0.92, Math.max(0.08, a.u_norm)) * 100);
+        const topPct = Math.round(Math.min(0.92, Math.max(0.14, a.v_norm)) * 100);
+        const stepBadge = a.step ? ('<span class="step-pill" style="background:' + col + '">#' + Number(a.step) + '</span>') : '';
+        return '<div class="ar-step-card" style="left:' + leftPct + '%;top:' + topPct + '%;border-color:' + col + '">' +
+          '<div>' + stepBadge + '<strong>' + escapeHtml(a.label || '指引步骤') + '</strong></div>' +
+          (a.detail ? ('<div class="detail">' + escapeHtml(a.detail) + '</div>') : '') +
+          '</div>';
+      }).join('');
+
+      const codeCards = all.filter((a) => a.surface === 'code');
+      codeStepCards.innerHTML = codeCards.map((a) => {
+        const col = COLOR_MAP[a.color] || COLOR_MAP.accent;
+        const prefix = a.step ? ('[Step ' + Number(a.step) + '] ') : '[AR] ';
+        return '<div class="code-ar-card" style="border-left-color:' + col + '">' +
+          '<strong>' + prefix + escapeHtml(a.label || a.shape) + '</strong>' +
+          (a.detail ? ('<div class="detail">' + escapeHtml(a.detail) + '</div>') : '') +
+          '</div>';
+      }).join('');
+    }
+
     function drawDesk() {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.lineWidth = 1;
       ctx.strokeStyle = '#243146';
       ctx.strokeRect(20, 20, canvas.width - 40, canvas.height - 40);
+
       Object.values(state.objects).forEach((o) => {
         const px = 40 + ((o.x_mm - 80) / 340) * (canvas.width - 80);
         const py = canvas.height / 2 - (o.y_mm / 260) * (canvas.height / 2 - 28);
@@ -120,7 +201,52 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
         ctx.fillStyle = '#e6edf7'; ctx.font = '12px sans-serif';
         ctx.fillText(o.label + ' (' + Math.round(o.x_mm) + ',' + Math.round(o.y_mm) + ')', px + 12, py + 4);
       });
+
+      // Draw spatial AR annotations (circle / arrow / bbox)
+      Object.values(state.annotations).forEach((a) => {
+        if (a.surface === 'code') return;
+        const col = COLOR_MAP[a.color] || COLOR_MAP.accent;
+        const p1 = normToCanvas(a.u_norm, a.v_norm);
+        ctx.save();
+        if (a.shape === 'circle') {
+          const rPx = Math.max(12, (a.radius_norm || 0.075) * canvas.height);
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.arc(p1.x, p1.y, rPx, 0, Math.PI * 2);
+          ctx.stroke();
+          if (a.label) {
+            ctx.fillStyle = col;
+            ctx.font = 'bold 12px sans-serif';
+            ctx.fillText(a.label, p1.x + rPx + 6, p1.y + 4);
+          }
+        } else if (a.shape === 'arrow') {
+          const p2 = normToCanvas(a.to_u_norm ?? (a.u_norm + 0.12), a.to_v_norm ?? (a.v_norm - 0.08));
+          drawArrow(p1.x, p1.y, p2.x, p2.y, col);
+          if (a.label) {
+            ctx.fillStyle = col;
+            ctx.font = 'bold 12px sans-serif';
+            ctx.fillText(a.label, p1.x + 6, p1.y - 6);
+          }
+        } else if (a.shape === 'bbox') {
+          const wPx = Math.max(18, (a.width_norm || 0.16) * (canvas.width - 80));
+          const hPx = Math.max(18, (a.height_norm || 0.18) * (canvas.height - 56));
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 2;
+          ctx.setLineDash([6, 4]);
+          ctx.strokeRect(p1.x, p1.y, wPx, hPx);
+          ctx.setLineDash([]);
+          if (a.label) {
+            ctx.fillStyle = col;
+            ctx.font = 'bold 11px sans-serif';
+            ctx.fillText(a.label, p1.x + 4, Math.max(14, p1.y - 5));
+          }
+        }
+        ctx.restore();
+      });
+
       document.getElementById('deskCount').textContent = Object.keys(state.objects).length + ' objects';
+      renderStepOverlays();
     }
 
     function applyEvent(evt) {
@@ -134,8 +260,8 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       if (evt.kind === 'orch' || p.type === 'orch.task_status') {
         if (p.taskId) state.tasks[p.taskId] = p;
         orchList.innerHTML = Object.values(state.tasks).map((t) =>
-          '<div class="task"><strong>' + t.title + '</strong> [' + t.status + ']' +
-          '<div class="meta">' + t.taskId + ' | scope: ' + (t.scope || '-') + '</div></div>'
+          '<div class="task"><strong>' + escapeHtml(t.title) + '</strong> [' + escapeHtml(t.status) + ']' +
+          '<div class="meta">' + escapeHtml(t.taskId) + ' | scope: ' + escapeHtml(t.scope || '-') + '</div></div>'
         ).join('');
         document.getElementById('orchCount').textContent = Object.keys(state.tasks).length + ' tasks';
       }
@@ -146,6 +272,20 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       if (p.type === 'skydive.mode_changed' && (p.mode === 'guidance' || p.mode === 'execution')) {
         state.skydiveMode = p.mode;
         renderSkydiveBadge();
+      }
+      if (p.type === 'skydive.annotation_upserted' && p.annotation && p.annotation.id) {
+        state.annotations[p.annotation.id] = p.annotation;
+        drawDesk();
+      }
+      if (p.type === 'skydive.annotations_cleared') {
+        if (!p.surface) {
+          state.annotations = {};
+        } else {
+          Object.keys(state.annotations).forEach((k) => {
+            if (state.annotations[k].surface === p.surface) delete state.annotations[k];
+          });
+        }
+        drawDesk();
       }
       if (evt.kind === 'safety' || p.type === 'skydive.tool_blocked') {
         state.blocks += 1;
@@ -170,8 +310,9 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       const scrubber = document.getElementById('scrubber');
       scrubber.max = String(Math.max(0, evs.length - 1));
       const renderUpTo = (idx) => {
-        state.blocks = 0; state.tasks = {}; state.objects = {}; voiceLog.innerHTML = ''; safetyLog.innerHTML = '';
+        state.blocks = 0; state.tasks = {}; state.objects = {}; state.annotations = {}; voiceLog.innerHTML = ''; safetyLog.innerHTML = '';
         for (let i = 0; i <= idx && i < evs.length; i++) applyEvent(evs[i]);
+        drawDesk();
       };
       scrubber.addEventListener('input', () => renderUpTo(Number(scrubber.value)));
       if (evs.length > 0) renderUpTo(evs.length - 1);
@@ -179,6 +320,27 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(proto + '//' + location.host + '/ws');
       ws.onmessage = (m) => { try { applyEvent(JSON.parse(m.data)); } catch {} };
+
+      setInterval(() => {
+        const now = Date.now();
+        let expired = false;
+        Object.keys(state.annotations).forEach((id) => {
+          if (state.annotations[id].expiresAtMs <= now) {
+            delete state.annotations[id];
+            expired = true;
+          }
+        });
+        if (expired) drawDesk();
+      }, 250);
+
+      const clearAnnBtn = document.getElementById('clearAnnotationsBtn');
+      if (clearAnnBtn) {
+        clearAnnBtn.addEventListener('click', () => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'skydive.clear_annotations', reason: 'stage_console_button' }));
+          }
+        });
+      }
       const toggleSkydiveBtn = document.getElementById('toggleSkydiveModeBtn');
       if (toggleSkydiveBtn) {
         toggleSkydiveBtn.addEventListener('click', () => {

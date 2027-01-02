@@ -66,6 +66,7 @@ describe('@luma/contracts', () => {
         'spotlight_point',
         'run_skill',
         'set_collaboration_mode',
+        'annotate_view',
       ]),
     );
   });

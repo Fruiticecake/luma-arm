@@ -1,7 +1,12 @@
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import { WebSocketServer, type WebSocket } from 'ws';
-import type { DualBrainEvent, SkydiveCollaborationMode } from '@luma/contracts';
+import type {
+  DualBrainEvent,
+  SkydiveAnnotationItem,
+  SkydiveAnnotationSurface,
+  SkydiveCollaborationMode,
+} from '@luma/contracts';
 import type { FlightRecorder } from '@luma/flight-recorder';
 import { renderStageConsoleHtml } from './render-html.js';
 
@@ -15,6 +20,11 @@ export type StageConsoleClientCommand =
   | {
       type: 'skydive.set_mode';
       mode: SkydiveCollaborationMode;
+      reason?: string;
+    }
+  | {
+      type: 'skydive.clear_annotations';
+      surface?: SkydiveAnnotationSurface;
       reason?: string;
     }
   | {
@@ -39,6 +49,7 @@ export class StageConsoleServer extends EventEmitter {
   private readonly wss: WebSocketServer;
   private readonly clients = new Set<WebSocket>();
   private currentMode: SkydiveCollaborationMode;
+  private readonly activeAnnotations = new Map<string, SkydiveAnnotationItem>();
 
   constructor(opts: StageConsoleServerOptions = {}) {
     super();
@@ -87,15 +98,27 @@ export class StageConsoleServer extends EventEmitter {
     this.wss = new WebSocketServer({ server: this.server, path: '/ws' });
     this.wss.on('connection', (ws) => {
       this.clients.add(ws);
+      const nowMs = Date.now();
       ws.send(
         JSON.stringify({
           type: 'skydive.mode_changed',
           mode: this.currentMode,
           previousMode: this.currentMode,
           source: 'init',
-          timestampMs: Date.now(),
+          timestampMs: nowMs,
         }),
       );
+      this.pruneExpiredAnnotations(nowMs);
+      for (const ann of this.activeAnnotations.values()) {
+        ws.send(
+          JSON.stringify({
+            type: 'skydive.annotation_upserted',
+            annotation: ann,
+            activeCount: this.activeAnnotations.size,
+            timestampMs: nowMs,
+          }),
+        );
+      }
 
       ws.on('message', (raw, isBinary) => {
         if (isBinary) return;
@@ -140,16 +163,48 @@ export class StageConsoleServer extends EventEmitter {
     };
   }
 
+  private pruneExpiredAnnotations(nowMs = Date.now()): void {
+    for (const [id, item] of this.activeAnnotations.entries()) {
+      if (item.expiresAtMs <= nowMs) {
+        this.activeAnnotations.delete(id);
+      }
+    }
+  }
+
+  public getActiveAnnotations(nowMs = Date.now()): SkydiveAnnotationItem[] {
+    this.pruneExpiredAnnotations(nowMs);
+    return [...this.activeAnnotations.values()];
+  }
+
   public broadcast(event: DualBrainEvent | Record<string, unknown>): void {
-    if (
-      event &&
-      typeof event === 'object' &&
-      'type' in event &&
-      event.type === 'skydive.mode_changed' &&
-      'mode' in event &&
-      (event.mode === 'guidance' || event.mode === 'execution')
-    ) {
-      this.currentMode = event.mode;
+    if (event && typeof event === 'object' && 'type' in event) {
+      if (
+        event.type === 'skydive.mode_changed' &&
+        'mode' in event &&
+        (event.mode === 'guidance' || event.mode === 'execution')
+      ) {
+        this.currentMode = event.mode;
+      } else if (event.type === 'skydive.annotation_upserted' && 'annotation' in event) {
+        const ann = event.annotation as SkydiveAnnotationItem;
+        if (ann && typeof ann.id === 'string') {
+          this.pruneExpiredAnnotations(Date.now());
+          this.activeAnnotations.set(ann.id, ann);
+        }
+      } else if (event.type === 'skydive.annotations_cleared') {
+        const surface =
+          'surface' in event && (event.surface === 'desk' || event.surface === 'code')
+            ? event.surface
+            : undefined;
+        if (!surface) {
+          this.activeAnnotations.clear();
+        } else {
+          for (const [id, item] of this.activeAnnotations.entries()) {
+            if (item.surface === surface) {
+              this.activeAnnotations.delete(id);
+            }
+          }
+        }
+      }
     }
     const payload = JSON.stringify(event);
     for (const ws of this.clients) {
