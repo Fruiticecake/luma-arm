@@ -163,6 +163,36 @@ export const LUMA_MOSS_TOOLS: readonly MossToolDefinition[] = [
   },
   {
     type: 'function',
+    name: 'orch_control_task',
+    description: '对运行中或排队中的后台 ORCH 开发任务执行语音干预传话（steer）、暂停（pause）、取消（cancel）或携带修改意见重跑（retry）',
+    execution_mode: 'sync',
+    read_only: false,
+    parameters: {
+      type: 'object',
+      properties: {
+        task_id: {
+          type: 'string',
+          description: '可选目标任务 ID；省略时自动选中当前正在运行（in_progress）或最近一条活跃任务',
+        },
+        action: {
+          type: 'string',
+          enum: ['steer', 'pause', 'cancel', 'retry'],
+          description: '控制动作：steer（信箱追加提示）、pause（暂停执行）、cancel（取消中止）、retry（带反馈重跑）',
+        },
+        message: {
+          type: 'string',
+          description: '补充指导指令（steer 必填）或重跑修改反馈（retry 可选）',
+        },
+        feedback: {
+          type: 'string',
+          description: '重跑时的附加修改意见（等同 message）',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function',
     name: 'express_state',
     description: '控制机械臂与台灯表达状态姿态（转向说话人、呼吸灯、双点头、关灯休眠归位）',
     execution_mode: 'sync',

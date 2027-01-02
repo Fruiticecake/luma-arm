@@ -108,10 +108,13 @@ interface FileSnapshotEntry {
 
 interface ActiveExecutionRecord {
   abortController: AbortController;
+  taskId?: string;
   mode?: AntigravityTransportMode;
   conversationId?: string;
   childPid?: number;
   endpoint?: AntigravityConnectEndpoint;
+  steeredNotes: string[];
+  archived?: boolean;
 }
 
 const IGNORED_SCAN_DIRS = new Set([
@@ -569,6 +572,8 @@ export class LumaAntigravityAdapter implements IAgentAdapter {
     const runAbort = new AbortController();
     const record: ActiveExecutionRecord = {
       abortController: runAbort,
+      taskId: params.env?.ORCH_TASK_ID,
+      steeredNotes: [],
     };
     this.activeRuns.set(syntheticPid, record);
 
@@ -660,6 +665,9 @@ export class LumaAntigravityAdapter implements IAgentAdapter {
       } finally {
         if (timeoutTimer) clearTimeout(timeoutTimer);
         params.signal?.removeEventListener('abort', onCallerAbort);
+        if ((params.signal?.aborted || runAbort.signal.aborted) && !timedOut) {
+          await self.archiveConnectRecordIfNeeded(record);
+        }
         self.activeRuns.delete(syntheticPid);
       }
     };
@@ -945,6 +953,74 @@ export class LumaAntigravityAdapter implements IAgentAdapter {
     };
   }
 
+  /**
+   * Records a mid-flight voice steering note against an active Connect conversation
+   * (updating conversation annotations best-effort when running in Connect HTTP+JSON mode).
+   */
+  public async steerActiveTask(
+    taskId: string,
+    instruction: string,
+  ): Promise<boolean> {
+    let matched: ActiveExecutionRecord | undefined;
+    for (const rec of this.activeRuns.values()) {
+      if (rec.taskId === taskId) {
+        matched = rec;
+        break;
+      }
+    }
+    if (!matched) return false;
+
+    matched.steeredNotes.push(instruction);
+    if (
+      matched.mode === 'connect-http' &&
+      matched.endpoint &&
+      matched.conversationId
+    ) {
+      try {
+        await this.callConversationService(
+          matched.endpoint,
+          'UpdateConversation',
+          {
+            conversationId: matched.conversationId,
+            annotations: {
+              tags: [...this.buildTags(), 'luma-steered'],
+            },
+          },
+        );
+      } catch {
+        // Best-effort metadata update.
+      }
+    }
+    return true;
+  }
+
+  private async archiveConnectRecordIfNeeded(
+    active: ActiveExecutionRecord,
+  ): Promise<void> {
+    if (
+      active.archived ||
+      active.mode !== 'connect-http' ||
+      !active.endpoint ||
+      !active.conversationId ||
+      this.opts.archiveOnCancel === false
+    ) {
+      return;
+    }
+    active.archived = true;
+    try {
+      await this.callConversationService(
+        active.endpoint,
+        'UpdateConversation',
+        {
+          conversationId: active.conversationId,
+          annotations: { archived: true },
+        },
+      );
+    } catch {
+      // Best-effort archive on cancellation.
+    }
+  }
+
   public async stop(pid: number): Promise<void> {
     const active = this.activeRuns.get(pid);
     if (!active) {
@@ -957,24 +1033,6 @@ export class LumaAntigravityAdapter implements IAgentAdapter {
       await killProcessTree(active.childPid, this.platform);
     }
 
-    if (
-      active.mode === 'connect-http' &&
-      active.endpoint &&
-      active.conversationId &&
-      this.opts.archiveOnCancel !== false
-    ) {
-      try {
-        await this.callConversationService(
-          active.endpoint,
-          'UpdateConversation',
-          {
-            conversationId: active.conversationId,
-            annotations: { archived: true },
-          },
-        );
-      } catch {
-        // Best-effort archive on cancellation.
-      }
-    }
+    await this.archiveConnectRecordIfNeeded(active);
   }
 }
