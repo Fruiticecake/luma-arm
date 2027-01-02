@@ -1,3 +1,4 @@
+export * from './win32-silent-spawn.js';
 export * from './win32-adapter.js';
 export * from './config-bootstrap.js';
 export * from './scope-lock.js';
