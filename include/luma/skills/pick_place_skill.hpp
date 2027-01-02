@@ -2,10 +2,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "luma/algo/desk_obstacle_grid.hpp"
 #include "luma/algo/homography_mapper.hpp"
 #include "luma/algo/visual_servo.hpp"
 #include "luma/core/types.hpp"
@@ -196,6 +198,16 @@ struct PickPlaceConfig {
 
     // 可选按标签指定的抓取高度（空或未命中时回退至 grasp_z_mm）
     std::vector<std::pair<std::string, float>> label_grasp_z_mm;
+
+    // F25: 2.5D 桌面障碍物高度网格、垂直起降安全走廊规划与夹爪张开包络干涉预检（#60）
+    bool enable_obstacle_corridor = false;
+    bool enable_open_claw_precheck = false;
+    float default_obstacle_radius_mm = 28.0f;
+    float default_obstacle_height_mm = 135.0f;
+    float toppled_obstacle_radius_mm = 48.0f;
+    float toppled_obstacle_height_mm = 60.0f;
+    algo::DeskObstacleGridConfig obstacle_grid_cfg{};
+    std::vector<algo::DeskObstacle25D> static_obstacles;
 };
 
 struct PickPlaceStats {
@@ -211,6 +223,10 @@ struct PickPlaceStats {
     uint32_t toppled_bottles_skipped = 0;
     uint32_t place_verifications_passed = 0;
     uint32_t place_verifications_failed = 0;
+    uint32_t corridor_overflights = 0;
+    uint32_t corridor_detours = 0;
+    uint32_t claw_biases_applied = 0;
+    uint32_t claw_interference_rejects = 0;
 };
 
 class PickPlaceSkill final : public ISkill {
@@ -270,12 +286,19 @@ public:
     std::optional<float> lastVerifiedPlaceErrorMm() const noexcept {
         return last_verified_place_err_mm_;
     }
+    const algo::DeskObstacleGrid& obstacleGrid() const noexcept { return obstacle_grid_; }
+    const std::optional<algo::SafeCorridorPlan>& lastCorridorPlan() const noexcept {
+        return last_corridor_plan_;
+    }
 
 private:
     struct ActiveTarget {
         std::string label;
         float desk_x_mm = 0.0f;
         float desk_y_mm = 0.0f;
+        float grasp_bias_x_mm = 0.0f;
+        float grasp_bias_y_mm = 0.0f;
+        std::size_t source_det_index = 0;
         std::size_t slot_index = 0;
         bool is_staging_move = false;
         DropZoneSlot drop_slot{};
@@ -348,6 +371,9 @@ private:
     bool verify_ready_ = false;
     int verify_missing_frames_ = 0;
     std::optional<float> last_verified_place_err_mm_;
+    algo::DeskObstacleGrid obstacle_grid_;
+    std::deque<algo::CorridorWaypoint3f> transit_waypoints_;
+    std::optional<algo::SafeCorridorPlan> last_corridor_plan_;
 
     std::optional<ActiveTarget> active_target_;
     std::vector<bool> slot_occupied_;

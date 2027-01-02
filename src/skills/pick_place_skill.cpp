@@ -313,6 +313,7 @@ PickPlaceSkill::PickPlaceSkill(const safety::SafetyGuard& safety_guard,
       cfg_(std::move(cfg)),
       servo_(cfg_.servo_cfg),
       priority_(priority),
+      obstacle_grid_(cfg_.obstacle_grid_cfg),
       slot_occupied_(cfg_.drop_slots.size(), false) {}
 
 core::SkillCmdMsg PickPlaceSkill::makeCmd(core::SkillAction action,
@@ -547,9 +548,12 @@ void PickPlaceSkill::enterPreGraspOffset(core::SteadyMs now_ms, SkillStepOutput&
     state_ = PickPlaceState::kPreGraspOffset;
     state_entered_ms_ = now_ms;
 
+    const float bias_x = active_target_.has_value() ? active_target_->grasp_bias_x_mm : 0.0f;
+    const float bias_y = active_target_.has_value() ? active_target_->grasp_bias_y_mm : 0.0f;
+
     core::ArmPose pre = current_pose_;
-    pre.x_mm += cfg_.grasp_offset_x_mm;
-    pre.y_mm += cfg_.grasp_offset_y_mm;
+    pre.x_mm += cfg_.grasp_offset_x_mm + bias_x;
+    pre.y_mm += cfg_.grasp_offset_y_mm + bias_y;
     pre.z_mm = cfg_.pre_grasp_z_mm;
     pre.pitch_deg = cfg_.grasp_pitch_deg;
     pre.roll_deg = cfg_.grasp_roll_deg;
@@ -601,9 +605,64 @@ void PickPlaceSkill::enterClosingClaw(core::SteadyMs now_ms, SkillStepOutput& ou
 void PickPlaceSkill::enterLifting(core::SteadyMs now_ms, SkillStepOutput& out) {
     state_ = PickPlaceState::kLifting;
     state_entered_ms_ = now_ms;
+    transit_waypoints_.clear();
+    float lift_z = cfg_.transit_z_mm;
+
+    if (cfg_.enable_obstacle_corridor && active_target_.has_value()) {
+        auto grid_cfg = cfg_.obstacle_grid_cfg;
+        grid_cfg.nominal_transit_z_mm = cfg_.transit_z_mm;
+        obstacle_grid_.setConfig(grid_cfg);
+
+        const auto& slot = active_target_->drop_slot;
+        const auto pose_ok = [this](float x, float y, float z) {
+            core::ArmPose p{x, y, z, cfg_.grasp_pitch_deg, cfg_.grasp_roll_deg, cfg_.claw_close_deg};
+            return validateMovePose(p, cfg_.transit_duration_ms);
+        };
+        const auto plan = obstacle_grid_.planSafeCorridor(
+            current_pose_.x_mm, current_pose_.y_mm, slot.x_mm, slot.y_mm, slot.place_z_mm, pose_ok);
+        last_corridor_plan_ = plan;
+
+        if (!plan.ok || plan.waypoints.size() < 2U) {
+            SkillDomainEvent ev{};
+            ev.type = SkillDomainEventType::kPickPlaceCollisionAvoided;
+            ev.timestamp_ms = now_ms;
+            ev.source_skill = name();
+            ev.detail = "corridor_blocked:" + plan.diagnostic;
+            out.domain_events.push_back(std::move(ev));
+            out.cmds.push_back(makeCmd(core::SkillAction::kStop, now_ms));
+            resetToIdle();
+            return;
+        }
+
+        lift_z = plan.cruise_z_mm;
+        // Waypoints [1 .. size - 2] are horizontal cruise waypoints ending over drop slot;
+        // waypoint [0] is vertical lift, and waypoint [size - 1] is vertical place descent.
+        for (std::size_t idx = 1U; idx + 1U < plan.waypoints.size(); ++idx) {
+            transit_waypoints_.push_back(plan.waypoints[idx]);
+        }
+
+        if (plan.strategy == algo::CorridorStrategy::kElevatedOverflight) {
+            ++stats_.corridor_overflights;
+            SkillDomainEvent ev{};
+            ev.type = SkillDomainEventType::kPickPlaceCollisionAvoided;
+            ev.timestamp_ms = now_ms;
+            ev.source_skill = name();
+            ev.detail = "corridor_overflight z_clear_mm=" + std::to_string(lift_z);
+            out.domain_events.push_back(std::move(ev));
+        } else if (plan.strategy == algo::CorridorStrategy::kLateralDetour) {
+            ++stats_.corridor_detours;
+            SkillDomainEvent ev{};
+            ev.type = SkillDomainEventType::kPickPlaceCollisionAvoided;
+            ev.timestamp_ms = now_ms;
+            ev.source_skill = name();
+            ev.detail = "corridor_lateral_detour waypoints=" +
+                        std::to_string(transit_waypoints_.size());
+            out.domain_events.push_back(std::move(ev));
+        }
+    }
 
     core::ArmPose lift = current_pose_;
-    lift.z_mm = cfg_.transit_z_mm;
+    lift.z_mm = lift_z;
     lift.claw_deg = cfg_.claw_close_deg;
 
     if (!emitCheckedMove(lift, cfg_.lift_duration_ms, now_ms, out)) {
@@ -622,11 +681,19 @@ void PickPlaceSkill::enterMovingToDrop(core::SteadyMs now_ms, SkillStepOutput& o
     state_ = PickPlaceState::kMovingToDrop;
     state_entered_ms_ = now_ms;
 
-    const auto& slot = active_target_->drop_slot;
     core::ArmPose over_drop = current_pose_;
-    over_drop.x_mm = slot.x_mm;
-    over_drop.y_mm = slot.y_mm;
-    over_drop.z_mm = cfg_.transit_z_mm;
+    if (!transit_waypoints_.empty()) {
+        const auto wp = transit_waypoints_.front();
+        transit_waypoints_.pop_front();
+        over_drop.x_mm = wp.x_mm;
+        over_drop.y_mm = wp.y_mm;
+        over_drop.z_mm = wp.z_mm;
+    } else {
+        const auto& slot = active_target_->drop_slot;
+        over_drop.x_mm = slot.x_mm;
+        over_drop.y_mm = slot.y_mm;
+        over_drop.z_mm = cfg_.transit_z_mm;
+    }
     over_drop.pitch_deg = cfg_.grasp_pitch_deg;
     over_drop.roll_deg = cfg_.grasp_roll_deg;
     over_drop.claw_deg = cfg_.claw_close_deg;
@@ -1006,6 +1073,7 @@ void PickPlaceSkill::resetToIdle() noexcept {
     verify_ready_ = false;
     verify_missing_frames_ = 0;
     active_target_.reset();
+    transit_waypoints_.clear();
     align_stable_count_ = 0;
     align_step_count_ = 0;
     emit_session_ended_on_idle_ = false;
@@ -1024,6 +1092,8 @@ SkillStepOutput PickPlaceSkill::startSession(core::SteadyMs now_ms) {
     }
     slot_occupied_.assign(cfg_.drop_slots.size(), false);
     skipped_targets_.clear();
+    transit_waypoints_.clear();
+    last_corridor_plan_.reset();
     stats_ = {};
     last_verified_place_err_mm_.reset();
     holding_object_ = false;
@@ -1175,6 +1245,35 @@ SkillStepOutput PickPlaceSkill::onGlobalDetections(const std::vector<GlobalTarge
     bool best_staging_is_blocker = false;
     float best_staging_dist = std::numeric_limits<float>::infinity();
 
+    auto buildObstacleListExcluding =
+        [&](std::optional<std::size_t> exclude_mapped_idx) -> std::vector<algo::DeskObstacle25D> {
+        std::vector<algo::DeskObstacle25D> obs = cfg_.static_obstacles;
+        for (std::size_t j = 0; j < mapped.size(); ++j) {
+            if (exclude_mapped_idx.has_value() && j == *exclude_mapped_idx) {
+                continue;
+            }
+            algo::DeskObstacle25D item{};
+            item.id = mapped[j].label + "_" + std::to_string(j);
+            item.label = mapped[j].label;
+            item.x_mm = mapped[j].x_mm;
+            item.y_mm = mapped[j].y_mm;
+            item.radius_mm = cfg_.default_obstacle_radius_mm;
+            item.height_mm = cfg_.default_obstacle_height_mm;
+            obs.push_back(std::move(item));
+        }
+        for (std::size_t t_idx = 0; t_idx < toppled_obstacles.size(); ++t_idx) {
+            algo::DeskObstacle25D item{};
+            item.id = "toppled_" + std::to_string(t_idx);
+            item.label = "toppled_bottle";
+            item.x_mm = toppled_obstacles[t_idx].x;
+            item.y_mm = toppled_obstacles[t_idx].y;
+            item.radius_mm = cfg_.toppled_obstacle_radius_mm;
+            item.height_mm = cfg_.toppled_obstacle_height_mm;
+            obs.push_back(std::move(item));
+        }
+        return obs;
+    };
+
     for (std::size_t m_idx = 0; m_idx < mapped.size(); ++m_idx) {
         const auto& m = mapped[m_idx];
         if (m.matching_home_slot.has_value() || isTargetSkipped(m.x_mm, m.y_mm)) {
@@ -1193,6 +1292,35 @@ SkillStepOutput PickPlaceSkill::onGlobalDetections(const std::vector<GlobalTarge
             !validateMovePose(probe_grasp, cfg_.descend_duration_ms)) {
             ++stats_.safety_rejects;
             continue;
+        }
+
+        float cand_bias_x = 0.0f;
+        float cand_bias_y = 0.0f;
+        if (cfg_.enable_open_claw_precheck) {
+            obstacle_grid_.setConfig(cfg_.obstacle_grid_cfg);
+            obstacle_grid_.setObstacles(buildObstacleListExcluding(m_idx));
+            const auto claw_pose_ok = [this](float x, float y, float z) {
+                core::ArmPose p{x, y, z, cfg_.grasp_pitch_deg, cfg_.grasp_roll_deg,
+                                cfg_.claw_open_deg};
+                return validateMovePose(p, cfg_.descend_duration_ms);
+            };
+            const auto claw_check = obstacle_grid_.evaluateOpenClawGrasp(
+                m.x_mm + cfg_.grasp_offset_x_mm, m.y_mm + cfg_.grasp_offset_y_mm, target_grasp_z,
+                claw_pose_ok);
+            if (claw_check.status == algo::ClawPrecheckStatus::kCollisionBlocked) {
+                ++stats_.claw_interference_rejects;
+                SkillDomainEvent ev{};
+                ev.type = SkillDomainEventType::kPickPlaceCollisionAvoided;
+                ev.timestamp_ms = now_ms;
+                ev.source_skill = name();
+                ev.detail = claw_check.detail;
+                out.domain_events.push_back(std::move(ev));
+                continue;
+            }
+            if (claw_check.status == algo::ClawPrecheckStatus::kBiasedClear) {
+                cand_bias_x = claw_check.bias_x_mm;
+                cand_bias_y = claw_check.bias_y_mm;
+            }
         }
 
         const bool blocker = isBlockingSomeSlot(m.x_mm, m.y_mm);
@@ -1214,6 +1342,9 @@ SkillStepOutput PickPlaceSkill::onGlobalDetections(const std::vector<GlobalTarge
                 cand.label = m.label;
                 cand.desk_x_mm = m.x_mm;
                 cand.desk_y_mm = m.y_mm;
+                cand.grasp_bias_x_mm = cand_bias_x;
+                cand.grasp_bias_y_mm = cand_bias_y;
+                cand.source_det_index = m_idx;
                 cand.slot_index = *free_slot;
                 cand.is_staging_move = false;
                 cand.drop_slot = cfg_.drop_slots[*free_slot];
@@ -1237,6 +1368,9 @@ SkillStepOutput PickPlaceSkill::onGlobalDetections(const std::vector<GlobalTarge
                 cand.label = m.label;
                 cand.desk_x_mm = m.x_mm;
                 cand.desk_y_mm = m.y_mm;
+                cand.grasp_bias_x_mm = cand_bias_x;
+                cand.grasp_bias_y_mm = cand_bias_y;
+                cand.source_det_index = m_idx;
                 cand.slot_index = 0;
                 cand.is_staging_move = true;
                 cand.drop_slot = *cfg_.staging_slot;
@@ -1245,8 +1379,27 @@ SkillStepOutput PickPlaceSkill::onGlobalDetections(const std::vector<GlobalTarge
         }
     }
 
+    auto commitObstacleContextForActiveTarget = [&](const ActiveTarget& chosen) {
+        if (cfg_.enable_obstacle_corridor || cfg_.enable_open_claw_precheck) {
+            obstacle_grid_.setConfig(cfg_.obstacle_grid_cfg);
+            obstacle_grid_.setObstacles(buildObstacleListExcluding(chosen.source_det_index));
+        }
+        if (std::hypot(chosen.grasp_bias_x_mm, chosen.grasp_bias_y_mm) > 1e-3f) {
+            ++stats_.claw_biases_applied;
+            SkillDomainEvent ev{};
+            ev.type = SkillDomainEventType::kPickPlaceCollisionAvoided;
+            ev.timestamp_ms = now_ms;
+            ev.source_skill = name();
+            ev.detail = "claw_bias_applied label=" + chosen.label +
+                        " dx_mm=" + std::to_string(chosen.grasp_bias_x_mm) +
+                        " dy_mm=" + std::to_string(chosen.grasp_bias_y_mm);
+            out.domain_events.push_back(std::move(ev));
+        }
+    };
+
     if (best_direct.has_value()) {
         active_target_ = std::move(*best_direct);
+        commitObstacleContextForActiveTarget(*active_target_);
         enterApproachingCoarse(now_ms, out);
         if (newly_skipped_toppled && cfg_.speak_feedback) {
             out.cmds.push_back(makeSpeakCmd("检测到平躺倒伏水瓶，已安全跳过并继续整理其余物品", now_ms));
@@ -1279,6 +1432,7 @@ SkillStepOutput PickPlaceSkill::onGlobalDetections(const std::vector<GlobalTarge
         if (!staging_occupied && validateMovePose(probe_stg_transit, cfg_.transit_duration_ms) &&
             validateMovePose(probe_stg_place, cfg_.place_duration_ms)) {
             active_target_ = std::move(*best_staging);
+            commitObstacleContextForActiveTarget(*active_target_);
             enterApproachingCoarse(now_ms, out);
         }
     }
@@ -1540,6 +1694,10 @@ SkillStepOutput PickPlaceSkill::onCmdAck(const core::SkillCmdAckMsg& ack) {
             enterMovingToDrop(now_ms, out);
             break;
         case PickPlaceState::kMovingToDrop:
+            if (!transit_waypoints_.empty()) {
+                enterMovingToDrop(now_ms, out);
+                break;
+            }
             enterPlacing(now_ms, out);
             break;
         case PickPlaceState::kPlacing:

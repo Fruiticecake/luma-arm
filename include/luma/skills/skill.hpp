@@ -55,6 +55,7 @@ enum class SkillDomainEventType : uint8_t {
     kPickPlaceToppledBottleSkipped = 5,// 识别到宽高比异常的平躺倒伏瓶体，安全跳过避免误下爪碰撞
     kPickPlacePlaceVerified = 6,       // kVerifyingPlace 放置后二次视觉复检确认落槽误差 <= verify_tol_mm
     kPickPlacePlaceVerifyFailed = 7,   // kVerifyingPlace 复检未见目标、落点超差或放置后倒伏
+    kPickPlaceCollisionAvoided = 8,    // F25: 2.5D 障碍物走廊越障/绕障或下爪前夹爪干涉偏置/拒止
 };
 
 struct SkillDomainEvent {

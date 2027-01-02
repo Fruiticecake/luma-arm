@@ -86,6 +86,8 @@ void V4BridgeSkillRuntimeConfig::populateForSimWorld(const sim::SimDeskWorld& wo
     cfg.pick_place_cfg.verify_tol_mm = 38.0f;
     cfg.pick_place_cfg.enable_toppled_bottle_skip = true;
     cfg.pick_place_cfg.toppled_min_aspect_ratio = 1.85f;
+    cfg.pick_place_cfg.enable_obstacle_corridor = true;
+    cfg.pick_place_cfg.enable_open_claw_precheck = true;
     cfg.pick_place_cfg.align_stable_frames = 2;
     cfg.pick_place_cfg.align_step_interval_ms = 40;
     cfg.pick_place_cfg.scan_timeout_ms = 1000;
