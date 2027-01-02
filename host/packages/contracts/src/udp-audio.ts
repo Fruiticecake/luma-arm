@@ -19,6 +19,11 @@ export const UDP_AUDIO_DEFAULT_PORT = 17448;
 export const UDP_AUDIO_FLAG_BARGE_IN_FLUSH = 0x01;
 export const UDP_AUDIO_FLAG_SILENCE = 0x02;
 export const UDP_AUDIO_FLAG_PTT_ACTIVE = 0x04;
+export const UDP_AUDIO_FLAG_SIM_NEAR_END_INJECT = 0x08;
+
+export const BOARD_DISCOVERY_DEFAULT_PORT = 17449;
+export const BOARD_DISCOVERY_PROBE_MAGIC = 'LUMA_DISCOVER_V1';
+export const BOARD_DISCOVERY_REPLY_MAGIC = 'LUMA_BOARD_V1';
 
 export interface UdpAudioFrameHeader {
   version?: number;

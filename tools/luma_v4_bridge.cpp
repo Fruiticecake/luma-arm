@@ -31,6 +31,7 @@
 #include "luma/algo/doa_yaw_mapper.hpp"
 #include "luma/algo/homography_mapper.hpp"
 #include "luma/app/embodied_tool_router.hpp"
+#include "luma/core/board_discovery.hpp"
 #include "luma/core/tcp_json_bridge.hpp"
 #include "luma/core/types.hpp"
 #include "luma/core/udp_audio_protocol.hpp"
@@ -42,6 +43,7 @@
 #include "luma/perception/kws_engine.hpp"
 #include "luma/perception/linggou_doa_protocol.hpp"
 #include "luma/perception/linggou_doa_source.hpp"
+#include "luma/perception/sim_near_end_injector.hpp"
 #include "luma/safety/night_guard.hpp"
 #include "luma/safety/safety_guard.hpp"
 #include "luma/skills/pick_place_skill.hpp"
@@ -94,6 +96,8 @@ struct BridgeCliOptions {
     std::string bind_address = "0.0.0.0";
     uint16_t port = 17447;
     uint16_t udp_port = luma::core::kUdpAudioDefaultPort;
+    uint16_t discovery_port = luma::core::kBoardDiscoveryDefaultPort;
+    bool discovery_port_explicit = false;
     std::string serial_dev = "/dev/luma_nexarm";
     std::string relay_dev = "/dev/luma_relay";
     std::string global_cam = "/dev/video83";
@@ -126,6 +130,7 @@ void printUsage(const char* argv0) {
         << "  --bind <ip>                 Bind address (default 0.0.0.0)\n"
         << "  --port <port>               TCP JSON-line server port (default 17447)\n"
         << "  --udp-port <port>           UDP LUAU 20ms audio port (default 17448)\n"
+        << "  --discovery-port <port>     UDP zero-config board discovery port (default 17449)\n"
         << "  --serial <dev>              NexArm serial device (default /dev/luma_nexarm)\n"
         << "  --relay <dev>               LCUS-1 relay device (default /dev/luma_relay)\n"
         << "  --global-cam <dev>          Global UVC camera (default /dev/video83)\n"
@@ -197,6 +202,13 @@ bool parseArgs(int argc, char** argv, BridgeCliOptions& opts) {
                 std::cerr << "[ARGS] Invalid --udp-port\n";
                 return false;
             }
+        } else if (arg == "--discovery-port") {
+            const char* v = needNext("--discovery-port");
+            if (v == nullptr || !parsePortArg(v, opts.discovery_port)) {
+                std::cerr << "[ARGS] Invalid --discovery-port\n";
+                return false;
+            }
+            opts.discovery_port_explicit = true;
         } else if (arg == "--serial") {
             const char* v = needNext("--serial");
             if (v == nullptr) return false;
@@ -1194,6 +1206,14 @@ public:
                                              "UDP audio bind() failed");
         }
 
+        sockaddr_in bound_addr{};
+        socklen_t bound_len = sizeof(bound_addr);
+        if (::getsockname(sock_fd_, reinterpret_cast<sockaddr*>(&bound_addr), &bound_len) == 0) {
+            bound_udp_port_.store(ntohs(bound_addr.sin_port), std::memory_order_release);
+        } else {
+            bound_udp_port_.store(opts_.udp_port, std::memory_order_release);
+        }
+
         action_worker_.start();
         initOptionalAudioHardware();
 
@@ -1232,6 +1252,11 @@ public:
             ::close(sock_fd_);
             sock_fd_ = -1;
         }
+        bound_udp_port_.store(0U, std::memory_order_release);
+    }
+
+    uint16_t boundPort() const noexcept {
+        return bound_udp_port_.load(std::memory_order_acquire);
     }
 
 private:
@@ -1562,11 +1587,19 @@ private:
                         static_cast<std::size_t>(n) - luma::core::kUdpAudioHeaderBytes;
                     const std::size_t copy_bytes =
                         std::min<std::size_t>(avail_bytes, hdr.payload_bytes);
+                    const uint8_t* pay = rx_buf + luma::core::kUdpAudioHeaderBytes;
+
+                    // F06: Silent 0 dB near-end PCM memory injection -> bypass speaker playback
+                    // and drive board-local SherpaKwsEngine + EchoGuardAecEngine directly!
+                    if ((hdr.flags & luma::core::kUdpAudioFlagSimNearEndInject) != 0U) {
+                        (void)sim_near_injector_.ingestPayloadBytes(pay, copy_bytes);
+                        continue;
+                    }
+
                     const std::size_t sample_count = copy_bytes / 2U;
                     std::vector<int16_t> pcm(luma::perception::kAecFrameSamples20ms, 0);
                     const std::size_t to_decode =
                         std::min<std::size_t>(sample_count, pcm.size());
-                    const uint8_t* pay = rx_buf + luma::core::kUdpAudioHeaderBytes;
                     for (std::size_t i = 0; i < to_decode; ++i) {
                         pcm[i] = static_cast<int16_t>(luma::core::readLe16(pay + i * 2U));
                     }
@@ -1663,10 +1696,19 @@ private:
                 }
             }
 #endif
+            bool captured_sim = false;
+            (void)captured_sim;
             if (!captured_hw) {
-                std::this_thread::sleep_until(next_synth_tick);
-                next_synth_tick += std::chrono::milliseconds(20);
-                std::fill(near_frame.begin(), near_frame.end(), 0);
+                if (sim_near_injector_.popFrame20ms(near_frame)) {
+                    captured_sim = true;
+                    // Pace multi-frame burst injections smoothly without dropping any frame
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    next_synth_tick = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+                } else {
+                    std::this_thread::sleep_until(next_synth_tick);
+                    next_synth_tick += std::chrono::milliseconds(20);
+                    std::fill(near_frame.begin(), near_frame.end(), 0);
+                }
             }
 
             const float near_rms = computeFrameRms(near_frame.data(), near_frame.size());
@@ -1682,8 +1724,9 @@ private:
 
 #ifdef LUMA_HAS_SHERPA_ONNX
             // Fan-out #1: Board-local offline emergency stop ("停下来") — works even with Ethernet unplugged!
+            // When captured_sim is true (0 dB memory injection), zero physical speaker bleed exists so KWS stays live.
             if (kws_engine_ && kws_engine_->isReady() &&
-                !isSpeakerRecentlyActive(luma::core::steadyNowMs())) {
+                (captured_sim || !isSpeakerRecentlyActive(luma::core::steadyNowMs()))) {
                 int32_t frame_peak = 0;
                 for (std::size_t i = 0; i < near_frame.size(); ++i) {
                     const int32_t a = std::abs(static_cast<int32_t>(near_frame[i]));
@@ -1794,6 +1837,7 @@ private:
                     << ",\"max_clean_rms\":" << max_clean_rms_window
                     << ",\"packets_sent\":" << packets_sent_.load(std::memory_order_relaxed)
                     << ",\"packets_received\":" << packets_received_.load(std::memory_order_relaxed)
+                    << ",\"sim_injected_frames\":" << sim_near_injector_.stats().frames_popped
                     << ",\"capture_hw\":" << (captured_hw ? "true" : "false")
                     << ",\"aec_backend\":\"" << aec_->backendName() << "\"}";
                 publishAudioTelemetry(oss.str());
@@ -1818,9 +1862,11 @@ private:
 
     std::unique_ptr<luma::perception::IAecEngine> aec_;
     luma::perception::AdaptiveJitterBuffer jitter_buf_;
+    luma::perception::SimNearEndAudioInjector sim_near_injector_;
     luma::algo::DoaYawMapper doa_mapper_;
     std::unique_ptr<luma::perception::LinggouDoaSource> doa_source_;
     AsyncActionWorker action_worker_;
+    std::atomic<uint16_t> bound_udp_port_{0};
 
 #ifdef LUMA_HAS_ALSA
     std::unique_ptr<luma::hal::AlsaAudioDevice> capture_dev_;
@@ -1936,12 +1982,45 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const uint16_t actual_tcp_port =
+        (tcp_bridge_raw != nullptr) ? tcp_bridge_raw->boundPort() : opts.port;
+    const uint16_t actual_udp_port = udp_loop.boundPort();
+    luma::core::BoardDiscoveryInfo disc_info{};
+    disc_info.board_id = "luma-rk3588";
+    disc_info.tcp_port = actual_tcp_port;
+    disc_info.udp_audio_port = actual_udp_port;
+    disc_info.discovery_port = opts.discovery_port;
+    disc_info.sim_silent = opts.sim_silent || luma::safety::NightGuard::isActive();
+    disc_info.dry_run = !opts.execute;
+    disc_info.version = "v4";
+
+    std::unique_ptr<luma::core::BoardDiscoveryResponder> discovery_responder;
+    if (opts.discovery_port > 0U || opts.discovery_port_explicit) {
+        auto resp = std::make_unique<luma::core::BoardDiscoveryResponder>(
+            opts.bind_address, opts.discovery_port, disc_info);
+        const auto dst = resp->start();
+        if (dst.ok()) {
+            discovery_responder = std::move(resp);
+        } else if (opts.discovery_port_explicit) {
+            std::cerr << "[FATAL] Board discovery responder start failed: " << dst.message << "\n";
+            udp_loop.stop();
+            bridge->close();
+            return 1;
+        } else {
+            std::cout << "[WARN] Discovery UDP responder skipped (" << dst.message << ")\n";
+        }
+    }
+
+    const uint16_t actual_disc_port =
+        discovery_responder ? discovery_responder->boundPort() : uint16_t{0};
     if (tcp_bridge_raw != nullptr) {
         std::cout << "[READY] TcpJsonBridge listening on " << opts.bind_address << ":"
-                  << tcp_bridge_raw->boundPort() << ", UDP audio on :" << opts.udp_port << "\n"
+                  << actual_tcp_port << ", UDP audio on :" << actual_udp_port
+                  << ", discovery on :" << actual_disc_port << "\n"
                   << std::flush;
     } else {
-        std::cout << "[READY] ZenohTransportBridge open, UDP audio on :" << opts.udp_port << "\n"
+        std::cout << "[READY] ZenohTransportBridge open, UDP audio on :" << actual_udp_port
+                  << ", discovery on :" << actual_disc_port << "\n"
                   << std::flush;
     }
 
@@ -1991,6 +2070,9 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 
+    if (discovery_responder) {
+        discovery_responder->stop();
+    }
     udp_loop.stop();
     bridge->close();
     hw.safeTeardown();

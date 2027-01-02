@@ -6,6 +6,7 @@ add_library(luma_core STATIC
     shm_frame_pool.cpp
     transport_bridge.cpp
     tcp_json_bridge.cpp
+    board_discovery.cpp
 )
 
 add_library(luma::core ALIAS luma_core)
