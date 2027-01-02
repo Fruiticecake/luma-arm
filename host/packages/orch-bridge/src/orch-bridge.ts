@@ -13,6 +13,7 @@ import type { EmbodiedCue } from '@luma/contracts';
 import { ensureOrchWorkspaceConfig, type OrchBootstrapOptions } from './config-bootstrap.js';
 import { ScopeLockManager } from './scope-lock.js';
 import { Win32AdapterWrapper } from './win32-adapter.js';
+import { wrapProcessManagerForWin32 } from './win32-silent-spawn.js';
 
 export interface OrchDispatchInput {
   title: string;
@@ -166,6 +167,10 @@ export class OrchBridge extends EventEmitter {
       const origStateWrite = stateStore.write.bind(stateStore);
       stateStore.write = (state) => retryWin32FsOp(() => origStateWrite(state));
     }
+
+    // Always wrap container.processManager so every spawned CLI/git subprocess enforces
+    // windowsHide: true, LUMA_SILENT_NIGHT=1, safe .cmd resolution, and tree termination.
+    wrapProcessManagerForWin32(this.container.processManager);
 
     // Wrap built-in adapters with Win32 executable resolution & taskkill tree cleanup.
     if (this.opts.wrapWin32Adapters ?? process.platform === 'win32') {

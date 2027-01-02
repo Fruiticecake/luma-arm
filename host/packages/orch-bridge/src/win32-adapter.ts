@@ -1,110 +1,35 @@
-import { execFile, execFileSync } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
-import type {
-  AdapterTestResult,
-  AgentEvent,
-  ExecuteParams,
-  IAgentAdapter,
+import {
+  classifyAdapterError,
+  type AdapterTestResult,
+  type AgentEvent,
+  type ExecuteParams,
+  type IAgentAdapter,
 } from '@oxgeneral/orch';
+import {
+  execSilent,
+  killProcessTree,
+  resolveWin32Executable,
+  type Win32ExecResolution,
+} from './win32-silent-spawn.js';
+
+export { killProcessTree, resolveWin32Executable, type Win32ExecResolution };
 
 type ExecuteHandle = ReturnType<IAgentAdapter['execute']>;
 
-export interface Win32ExecResolution {
-  command: string;
-  found: boolean;
-  viaWhere: boolean;
-}
+const KNOWN_CLI_BINARIES: Readonly<Record<string, string>> = {
+  claude: 'claude',
+  codex: 'codex',
+  cursor: 'agent',
+  opencode: 'opencode',
+  pi: 'pi',
+  grok: 'grok',
+  antigravity: 'agy',
+};
 
 /**
- * Resolves CLI agent binaries on Windows so commands like "claude" or "codex"
- * resolve to their ".cmd" / ".exe" entrypoints instead of failing with ENOENT/EINVAL.
- */
-export function resolveWin32Executable(
-  cmd: string,
-  platform: NodeJS.Platform = process.platform,
-): Win32ExecResolution {
-  const trimmed = cmd.trim();
-  if (!trimmed) {
-    return { command: trimmed, found: false, viaWhere: false };
-  }
-  if (platform !== 'win32') {
-    return { command: trimmed, found: true, viaWhere: false };
-  }
-
-  if (path.isAbsolute(trimmed)) {
-    if (fs.existsSync(trimmed)) {
-      return { command: trimmed, found: true, viaWhere: false };
-    }
-    for (const ext of ['.cmd', '.exe', '.bat']) {
-      if (fs.existsSync(trimmed + ext)) {
-        return { command: trimmed + ext, found: true, viaWhere: false };
-      }
-    }
-    return { command: trimmed, found: false, viaWhere: false };
-  }
-
-  try {
-    const out = execFileSync('where.exe', [trimmed], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    const candidates = out
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean);
-    const preferred =
-      candidates.find((c) => c.toLowerCase().endsWith('.exe')) ??
-      candidates.find((c) => c.toLowerCase().endsWith('.cmd')) ??
-      candidates.find((c) => c.toLowerCase().endsWith('.bat')) ??
-      candidates[0];
-    if (preferred) {
-      return { command: preferred, found: true, viaWhere: true };
-    }
-  } catch {
-    // Fallback to appending .cmd if where.exe cannot locate it.
-  }
-
-  const fallback = /\.(cmd|exe|bat)$/i.test(trimmed) ? trimmed : `${trimmed}.cmd`;
-  return { command: fallback, found: false, viaWhere: false };
-}
-
-/**
- * Terminates a spawned subprocess and its descendants safely.
- * On Windows, calls `taskkill /PID <pid> /T /F` to avoid orphaned CLI trees.
- */
-export async function killProcessTree(
-  pid: number,
-  platform: NodeJS.Platform = process.platform,
-): Promise<void> {
-  if (!Number.isInteger(pid) || pid <= 0) return;
-
-  if (platform === 'win32') {
-    await new Promise<void>((resolve) => {
-      execFile(
-        'taskkill',
-        ['/PID', String(pid), '/T', '/F'],
-        { windowsHide: true },
-        () => resolve(),
-      );
-    });
-    return;
-  }
-
-  try {
-    process.kill(-pid, 'SIGTERM');
-  } catch {
-    try {
-      process.kill(pid, 'SIGTERM');
-    } catch {
-      // Process already exited.
-    }
-  }
-}
-
-/**
- * Wraps an @oxgeneral/orch IAgentAdapter to apply Windows executable resolution
- * and reliable process-tree termination via `taskkill /T /F`.
+ * Wraps an @oxgeneral/orch IAgentAdapter to apply Windows silent executable resolution
+ * (`windowsHide: true`, `.cmd` shim unwrapping) and reliable process-tree termination
+ * via `taskkill /T /F`.
  */
 export class Win32AdapterWrapper implements IAgentAdapter {
   public readonly kind: string;
@@ -118,6 +43,35 @@ export class Win32AdapterWrapper implements IAgentAdapter {
   }
 
   public async test(): Promise<AdapterTestResult> {
+    const cliBinary = KNOWN_CLI_BINARIES[this.kind];
+    if (this.platform === 'win32' && cliBinary) {
+      try {
+        const res = await execSilent(cliBinary, ['--version'], {
+          timeoutMs: 8000,
+          platform: this.platform,
+        });
+        if (res.exitCode === 0) {
+          const firstLine = (res.stdout || res.stderr).trim().split(/\r?\n/)[0]?.trim();
+          return {
+            ok: true,
+            version: firstLine || 'installed',
+          };
+        }
+        const msg = (res.stderr || res.stdout || `${cliBinary} exited with code ${res.exitCode}`).trim();
+        return {
+          ok: false,
+          error: msg,
+          errorKind: classifyAdapterError(msg, res.exitCode),
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          error: msg,
+          errorKind: classifyAdapterError(msg),
+        };
+      }
+    }
     return this.inner.test();
   }
 
@@ -125,7 +79,13 @@ export class Win32AdapterWrapper implements IAgentAdapter {
     const command = params.config.command;
     const resolvedConfig =
       this.platform === 'win32' && command
-        ? { ...params.config, command: resolveWin32Executable(command, this.platform).command }
+        ? {
+            ...params.config,
+            command: resolveWin32Executable(command, this.platform, {
+              env: params.env,
+              cwd: params.workspace,
+            }).command,
+          }
         : params.config;
 
     return this.inner.execute({
