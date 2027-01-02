@@ -658,8 +658,8 @@ LUMA_TEST(A09_VoiceTidyDeskFullLoopAndPreemption) {
     desk1.timestamp_ms = 2200;
     desk1.seq = 1;
     desk1.count = 2;
-    desk1.items[0] = {0.25f, 0.25f, 0.92f, "bottle"};
-    desk1.items[1] = {0.50f, 0.50f, 0.88f, "cup"};
+    desk1.items[0] = {0.25f, 0.25f, 0.92f, "bottle", 0.0f};
+    desk1.items[1] = {0.50f, 0.50f, 0.88f, "cup", 0.0f};
     app.pushDeskObjects(desk1);
     LUMA_EXPECT_TRUE(
         waitUntil([&]() { return app.activeSkillStateName() == std::string("kAligningWrist"); }));
@@ -680,7 +680,7 @@ LUMA_TEST(A09_VoiceTidyDeskFullLoopAndPreemption) {
     desk2.timestamp_ms = 2800;
     desk2.seq = 2;
     desk2.count = 1;
-    desk2.items[0] = {0.50f, 0.50f, 0.88f, "cup"};
+    desk2.items[0] = {0.50f, 0.50f, 0.88f, "cup", 0.0f};
     app.pushDeskObjects(desk2);
     LUMA_EXPECT_TRUE(
         waitUntil([&]() { return app.activeSkillStateName() == std::string("kAligningWrist"); }));

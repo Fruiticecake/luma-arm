@@ -39,6 +39,8 @@ const char* pickPlaceStateName(PickPlaceState state) noexcept {
             return "kReleasingClaw";
         case PickPlaceState::kRetracting:
             return "kRetracting";
+        case PickPlaceState::kVerifyingPlace:
+            return "kVerifyingPlace";
         case PickPlaceState::kReturningHome:
             return "kReturningHome";
     }
@@ -367,6 +369,19 @@ bool PickPlaceSkill::isLabelAllowed(const std::string& label) const noexcept {
            cfg_.target_labels.end();
 }
 
+bool PickPlaceSkill::isToppledDetection(const GlobalTargetDet& det) const noexcept {
+    if (det.is_toppled) {
+        return true;
+    }
+    if (!cfg_.enable_toppled_bottle_skip) {
+        return false;
+    }
+    if (!std::isfinite(det.aspect_ratio) || det.aspect_ratio <= 0.0f) {
+        return false;
+    }
+    return det.aspect_ratio >= cfg_.toppled_min_aspect_ratio;
+}
+
 float PickPlaceSkill::graspZForLabel(const std::string& label) const noexcept {
     for (const auto& kv : cfg_.label_grasp_z_mm) {
         if (kv.first == label && std::isfinite(kv.second)) {
@@ -670,6 +685,202 @@ void PickPlaceSkill::enterRetracting(core::SteadyMs now_ms, SkillStepOutput& out
     }
 }
 
+void PickPlaceSkill::enterVerifyingPlace(core::SteadyMs now_ms, SkillStepOutput& out) {
+    if (!active_target_.has_value()) {
+        enterScanningGlobal(now_ms, out);
+        return;
+    }
+    state_ = PickPlaceState::kVerifyingPlace;
+    state_entered_ms_ = now_ms;
+    verify_missing_frames_ = 0;
+
+    if (cfg_.verify_park_at_scan_pose) {
+        verify_ready_ = false;
+        if (!emitCheckedMove(cfg_.scan_pose, cfg_.scan_duration_ms, now_ms, out)) {
+            verify_ready_ = true;
+            pending_cmd_seq_ = 0;
+            has_pending_target_pose_ = false;
+        }
+    } else {
+        verify_ready_ = true;
+        pending_cmd_seq_ = 0;
+        has_pending_target_pose_ = false;
+    }
+}
+
+void PickPlaceSkill::completePlacementCommit(core::SteadyMs now_ms, SkillStepOutput& out) {
+    if (active_target_.has_value() && active_target_->is_staging_move) {
+        ++stats_.staging_moves;
+        enterScanningGlobal(now_ms, out);
+        return;
+    }
+    if (active_target_.has_value() && active_target_->slot_index < slot_occupied_.size()) {
+        slot_occupied_[active_target_->slot_index] = true;
+    }
+    ++stats_.objects_tidied;
+    if (static_cast<int>(stats_.objects_tidied) >= cfg_.max_objects_per_session ||
+        allSlotsOccupied()) {
+        enterReturningHome(now_ms, "桌面整理完成，收纳区已归位", out);
+        return;
+    }
+    enterScanningGlobal(now_ms, out);
+}
+
+SkillStepOutput PickPlaceSkill::evaluatePlaceVerification(
+    const std::vector<GlobalTargetDet>& dets,
+    core::SteadyMs now_ms) {
+    SkillStepOutput out{};
+    if (!active_target_.has_value()) {
+        enterScanningGlobal(now_ms, out);
+        return out;
+    }
+
+    const std::string expected_label = active_target_->label;
+    const DropZoneSlot slot = active_target_->drop_slot;
+
+    bool found = false;
+    float best_err_mm = std::numeric_limits<float>::infinity();
+    float best_x_mm = 0.0f;
+    float best_y_mm = 0.0f;
+    bool best_toppled = false;
+    float best_aspect = 0.0f;
+
+    for (const auto& det : dets) {
+        if (!std::isfinite(det.u_norm) || !std::isfinite(det.v_norm) ||
+            !std::isfinite(det.confidence)) {
+            continue;
+        }
+        if (det.confidence < cfg_.global_min_confidence || det.label != expected_label) {
+            continue;
+        }
+        const auto desk_pt = homography_.mapNormalizedToDesk(det.u_norm, det.v_norm);
+        if (!desk_pt.has_value()) {
+            continue;
+        }
+        const float err = std::hypot(desk_pt->x - slot.x_mm, desk_pt->y - slot.y_mm);
+        if (!found || err < best_err_mm) {
+            found = true;
+            best_err_mm = err;
+            best_x_mm = desk_pt->x;
+            best_y_mm = desk_pt->y;
+            best_toppled = isToppledDetection(det);
+            best_aspect = det.aspect_ratio;
+        }
+    }
+
+    if (!found) {
+        ++verify_missing_frames_;
+        if (verify_missing_frames_ < std::max(1, cfg_.verify_max_missing_frames)) {
+            return out;
+        }
+        ++stats_.place_verifications_failed;
+        std::ostringstream detail;
+        detail << std::fixed << std::setprecision(1)
+               << "reason=target_not_detected"
+               << " slot=" << slot.name
+               << " label=" << expected_label
+               << " expected_x_mm=" << slot.x_mm
+               << " expected_y_mm=" << slot.y_mm
+               << " tol_mm=" << cfg_.verify_tol_mm;
+        SkillDomainEvent ev{};
+        ev.type = SkillDomainEventType::kPickPlacePlaceVerifyFailed;
+        ev.timestamp_ms = now_ms;
+        ev.source_skill = name();
+        ev.detail = detail.str();
+        out.domain_events.push_back(std::move(ev));
+
+        enterScanningGlobal(now_ms, out);
+        if (cfg_.speak_feedback) {
+            out.cmds.push_back(
+                makeSpeakCmd("放置后视觉复检未见目标，未确认归位成功", now_ms));
+        }
+        return out;
+    }
+
+    if (best_toppled) {
+        ++stats_.place_verifications_failed;
+        if (!isTargetSkipped(best_x_mm, best_y_mm)) {
+            skipped_targets_.push_back(algo::DeskPoint2f{best_x_mm, best_y_mm});
+            ++stats_.targets_skipped;
+            ++stats_.toppled_bottles_skipped;
+        }
+        std::ostringstream detail;
+        detail << std::fixed << std::setprecision(2)
+               << "reason=toppled_after_place"
+               << " slot=" << slot.name
+               << " label=" << expected_label
+               << " actual_x_mm=" << best_x_mm
+               << " actual_y_mm=" << best_y_mm
+               << " aspect_ratio=" << best_aspect;
+        SkillDomainEvent ev{};
+        ev.type = SkillDomainEventType::kPickPlacePlaceVerifyFailed;
+        ev.timestamp_ms = now_ms;
+        ev.source_skill = name();
+        ev.detail = detail.str();
+        out.domain_events.push_back(std::move(ev));
+
+        enterScanningGlobal(now_ms, out);
+        if (cfg_.speak_feedback) {
+            out.cmds.push_back(
+                makeSpeakCmd("放置后瓶体发生倒伏，未标记归位并已安全跳过", now_ms));
+        }
+        return out;
+    }
+
+    if (best_err_mm > cfg_.verify_tol_mm) {
+        ++stats_.place_verifications_failed;
+        if (cfg_.skip_misplaced_on_verify_fail && !isTargetSkipped(best_x_mm, best_y_mm)) {
+            skipped_targets_.push_back(algo::DeskPoint2f{best_x_mm, best_y_mm});
+            ++stats_.targets_skipped;
+        }
+        std::ostringstream detail;
+        detail << std::fixed << std::setprecision(1)
+               << "reason=position_error_exceeded"
+               << " slot=" << slot.name
+               << " label=" << expected_label
+               << " err_mm=" << best_err_mm
+               << " tol_mm=" << cfg_.verify_tol_mm
+               << " actual_x_mm=" << best_x_mm
+               << " actual_y_mm=" << best_y_mm
+               << " expected_x_mm=" << slot.x_mm
+               << " expected_y_mm=" << slot.y_mm;
+        SkillDomainEvent ev{};
+        ev.type = SkillDomainEventType::kPickPlacePlaceVerifyFailed;
+        ev.timestamp_ms = now_ms;
+        ev.source_skill = name();
+        ev.detail = detail.str();
+        out.domain_events.push_back(std::move(ev));
+
+        enterScanningGlobal(now_ms, out);
+        if (cfg_.speak_feedback) {
+            out.cmds.push_back(
+                makeSpeakCmd("放置落点超出允许误差，未标记归位完成", now_ms));
+        }
+        return out;
+    }
+
+    // Visual re-verification PASSED: err_mm <= verify_tol_mm and upright!
+    ++stats_.place_verifications_passed;
+    last_verified_place_err_mm_ = best_err_mm;
+    {
+        std::ostringstream detail;
+        detail << std::fixed << std::setprecision(1)
+               << "status=ok"
+               << " slot=" << slot.name
+               << " label=" << expected_label
+               << " err_mm=" << best_err_mm
+               << " tol_mm=" << cfg_.verify_tol_mm;
+        SkillDomainEvent ev{};
+        ev.type = SkillDomainEventType::kPickPlacePlaceVerified;
+        ev.timestamp_ms = now_ms;
+        ev.source_skill = name();
+        ev.detail = detail.str();
+        out.domain_events.push_back(std::move(ev));
+    }
+    completePlacementCommit(now_ms, out);
+    return out;
+}
+
 void PickPlaceSkill::enterReturningHome(core::SteadyMs now_ms,
                                         const std::string& tts,
                                         SkillStepOutput& out) {
@@ -792,6 +1003,8 @@ void PickPlaceSkill::resetToIdle() noexcept {
     scan_parked_ = false;
     has_pending_target_pose_ = false;
     has_claw_readback_ = false;
+    verify_ready_ = false;
+    verify_missing_frames_ = 0;
     active_target_.reset();
     align_stable_count_ = 0;
     align_step_count_ = 0;
@@ -812,6 +1025,7 @@ SkillStepOutput PickPlaceSkill::startSession(core::SteadyMs now_ms) {
     slot_occupied_.assign(cfg_.drop_slots.size(), false);
     skipped_targets_.clear();
     stats_ = {};
+    last_verified_place_err_mm_.reset();
     holding_object_ = false;
     emit_session_ended_on_idle_ = true;
 
@@ -824,6 +1038,13 @@ SkillStepOutput PickPlaceSkill::startSession(core::SteadyMs now_ms) {
 
 SkillStepOutput PickPlaceSkill::onGlobalDetections(const std::vector<GlobalTargetDet>& dets,
                                                    core::SteadyMs now_ms) {
+    if (state_ == PickPlaceState::kVerifyingPlace) {
+        if (!verify_ready_ || !homography_.isValid()) {
+            return {};
+        }
+        return evaluatePlaceVerification(dets, now_ms);
+    }
+
     SkillStepOutput out{};
     if (state_ != PickPlaceState::kScanningGlobal || !scan_parked_ || !homography_.isValid()) {
         return out;
@@ -838,6 +1059,8 @@ SkillStepOutput PickPlaceSkill::onGlobalDetections(const std::vector<GlobalTarge
     };
 
     std::vector<MappedDet> mapped;
+    std::vector<algo::DeskPoint2f> toppled_obstacles;
+    bool newly_skipped_toppled = false;
     mapped.reserve(dets.size());
     for (const auto& det : dets) {
         if (!std::isfinite(det.u_norm) || !std::isfinite(det.v_norm) ||
@@ -849,6 +1072,31 @@ SkillStepOutput PickPlaceSkill::onGlobalDetections(const std::vector<GlobalTarge
         }
         const auto desk_pt = homography_.mapNormalizedToDesk(det.u_norm, det.v_norm);
         if (!desk_pt.has_value()) {
+            continue;
+        }
+        if (isToppledDetection(det)) {
+            toppled_obstacles.push_back(*desk_pt);
+            if (!isTargetSkipped(desk_pt->x, desk_pt->y)) {
+                skipped_targets_.push_back(*desk_pt);
+                ++stats_.targets_skipped;
+                ++stats_.toppled_bottles_skipped;
+                newly_skipped_toppled = true;
+
+                std::ostringstream detail;
+                detail << std::fixed << std::setprecision(2)
+                       << "reason=toppled_bottle"
+                       << " label=" << det.label
+                       << " x_mm=" << desk_pt->x
+                       << " y_mm=" << desk_pt->y
+                       << " aspect_ratio=" << det.aspect_ratio
+                       << " min_toppled_aspect=" << cfg_.toppled_min_aspect_ratio;
+                SkillDomainEvent ev{};
+                ev.type = SkillDomainEventType::kPickPlaceToppledBottleSkipped;
+                ev.timestamp_ms = now_ms;
+                ev.source_skill = name();
+                ev.detail = detail.str();
+                out.domain_events.push_back(std::move(ev));
+            }
             continue;
         }
         MappedDet m{};
@@ -903,6 +1151,15 @@ SkillStepOutput PickPlaceSkill::onGlobalDetections(const std::vector<GlobalTarge
                 const auto& slot = cfg_.drop_slots[i];
                 const float r = std::max(slot.exclusion_radius_mm, cfg_.slot_collision_radius_mm);
                 if (std::hypot(mapped[j].x_mm - slot.x_mm, mapped[j].y_mm - slot.y_mm) <= r) {
+                    blocked[i] = true;
+                }
+            }
+        }
+        for (const auto& toppled_pt : toppled_obstacles) {
+            for (std::size_t i = 0; i < cfg_.drop_slots.size(); ++i) {
+                const auto& slot = cfg_.drop_slots[i];
+                const float r = std::max(slot.exclusion_radius_mm, cfg_.slot_collision_radius_mm);
+                if (std::hypot(toppled_pt.x - slot.x_mm, toppled_pt.y - slot.y_mm) <= r) {
                     blocked[i] = true;
                 }
             }
@@ -991,6 +1248,9 @@ SkillStepOutput PickPlaceSkill::onGlobalDetections(const std::vector<GlobalTarge
     if (best_direct.has_value()) {
         active_target_ = std::move(*best_direct);
         enterApproachingCoarse(now_ms, out);
+        if (newly_skipped_toppled && cfg_.speak_feedback) {
+            out.cmds.push_back(makeSpeakCmd("检测到平躺倒伏水瓶，已安全跳过并继续整理其余物品", now_ms));
+        }
         return out;
     }
 
@@ -1000,6 +1260,12 @@ SkillStepOutput PickPlaceSkill::onGlobalDetections(const std::vector<GlobalTarge
         bool staging_occupied = false;
         for (const auto& m : mapped) {
             if (std::hypot(m.x_mm - stg.x_mm, m.y_mm - stg.y_mm) <= stg_r) {
+                staging_occupied = true;
+                break;
+            }
+        }
+        for (const auto& toppled_pt : toppled_obstacles) {
+            if (std::hypot(toppled_pt.x - stg.x_mm, toppled_pt.y - stg.y_mm) <= stg_r) {
                 staging_occupied = true;
                 break;
             }
@@ -1015,6 +1281,9 @@ SkillStepOutput PickPlaceSkill::onGlobalDetections(const std::vector<GlobalTarge
             active_target_ = std::move(*best_staging);
             enterApproachingCoarse(now_ms, out);
         }
+    }
+    if (newly_skipped_toppled && cfg_.speak_feedback) {
+        out.cmds.push_back(makeSpeakCmd("检测到平躺倒伏水瓶，已安全跳过避免碰撞", now_ms));
     }
     return out;
 }
@@ -1139,7 +1408,8 @@ SkillStepOutput PickPlaceSkill::onArmPoseFeedback(const core::ArmPose& actual_po
 }
 
 SkillStepOutput PickPlaceSkill::onDeskObjects(const core::DeskObjectsMsg& objects) {
-    if (state_ != PickPlaceState::kScanningGlobal) {
+    if (state_ != PickPlaceState::kScanningGlobal &&
+        state_ != PickPlaceState::kVerifyingPlace) {
         return {};
     }
     const std::size_t n =
@@ -1160,6 +1430,7 @@ SkillStepOutput PickPlaceSkill::onDeskObjects(const core::DeskObjectsMsg& object
         d.u_norm = item.u_norm;
         d.v_norm = item.v_norm;
         d.confidence = item.confidence;
+        d.aspect_ratio = item.aspect_ratio;
         dets.push_back(std::move(d));
     }
     return onGlobalDetections(dets, objects.timestamp_ms);
@@ -1279,21 +1550,15 @@ SkillStepOutput PickPlaceSkill::onCmdAck(const core::SkillCmdAckMsg& ack) {
             enterRetracting(now_ms, out);
             break;
         case PickPlaceState::kRetracting:
-            if (active_target_.has_value() && active_target_->is_staging_move) {
-                ++stats_.staging_moves;
-                enterScanningGlobal(now_ms, out);
+            if (cfg_.enable_place_verification) {
+                enterVerifyingPlace(now_ms, out);
                 break;
             }
-            if (active_target_.has_value() && active_target_->slot_index < slot_occupied_.size()) {
-                slot_occupied_[active_target_->slot_index] = true;
-            }
-            ++stats_.objects_tidied;
-            if (static_cast<int>(stats_.objects_tidied) >= cfg_.max_objects_per_session ||
-                allSlotsOccupied()) {
-                enterReturningHome(now_ms, "桌面整理完成，收纳区已归位", out);
-                break;
-            }
-            enterScanningGlobal(now_ms, out);
+            completePlacementCommit(now_ms, out);
+            break;
+        case PickPlaceState::kVerifyingPlace:
+            verify_ready_ = true;
+            state_entered_ms_ = now_ms;
             break;
         case PickPlaceState::kReturningHome: {
             const bool emit_event = emit_session_ended_on_idle_;
@@ -1329,6 +1594,31 @@ SkillStepOutput PickPlaceSkill::onTick(core::SteadyMs now_ms) {
             const std::string msg =
                 (stats_.objects_tidied > 0) ? "桌面物品已整理完毕" : "桌面很整洁，没有需要整理的物品";
             enterReturningHome(now_ms, msg, out);
+            return out;
+        }
+        return out;
+    }
+
+    if (state_ == PickPlaceState::kVerifyingPlace) {
+        if (pending_cmd_seq_ != 0 && (now_ms - state_entered_ms_) >= cfg_.motion_ack_timeout_ms) {
+            pending_cmd_seq_ = 0;
+            has_pending_target_pose_ = false;
+            verify_ready_ = true;
+            state_entered_ms_ = now_ms;
+            return out;
+        }
+        if (verify_ready_ && (now_ms - state_entered_ms_) >= cfg_.verify_timeout_ms) {
+            ++stats_.place_verifications_failed;
+            SkillDomainEvent ev{};
+            ev.type = SkillDomainEventType::kPickPlacePlaceVerifyFailed;
+            ev.timestamp_ms = now_ms;
+            ev.source_skill = name();
+            ev.detail = "reason=verify_timeout slot=" +
+                        (active_target_.has_value() ? active_target_->drop_slot.name
+                                                    : std::string("unknown")) +
+                        " label=" + activeTargetLabel();
+            out.domain_events.push_back(std::move(ev));
+            enterScanningGlobal(now_ms, out);
             return out;
         }
         return out;

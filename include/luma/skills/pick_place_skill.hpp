@@ -36,7 +36,8 @@ enum class PickPlaceState : uint8_t {
     kPlacing = 9,
     kReleasingClaw = 10,
     kRetracting = 11,
-    kReturningHome = 12,
+    kVerifyingPlace = 12,
+    kReturningHome = 13,
 };
 
 const char* pickPlaceStateName(PickPlaceState state) noexcept;
@@ -71,9 +72,25 @@ core::Status loadDeskLayoutFromFile(const std::string& path, DeskLayoutSnapshot&
 
 struct GlobalTargetDet {
     std::string label;
-    float u_norm = 0.5f;  // 归一化像素中心 X in [0, 1]
-    float v_norm = 0.5f;  // 归一化像素中心 Y in [0, 1]
+    float u_norm = 0.5f;        // 归一化像素中心 X in [0, 1]
+    float v_norm = 0.5f;        // 归一化像素中心 Y in [0, 1]
     float confidence = 0.0f;
+    float aspect_ratio = 0.0f;  // 像素边界框宽高比 width / height（<=0 表示未提供）
+    bool is_toppled = false;    // 显式倒伏标记（或由 aspect_ratio >= toppled_min_aspect_ratio 判定）
+
+    GlobalTargetDet() = default;
+    GlobalTargetDet(std::string lbl,
+                    float u,
+                    float v,
+                    float conf,
+                    float aspect_wh = 0.0f,
+                    bool toppled = false)
+        : label(std::move(lbl)),
+          u_norm(u),
+          v_norm(v),
+          confidence(conf),
+          aspect_ratio(aspect_wh),
+          is_toppled(toppled) {}
 };
 
 struct PickPlaceConfig {
@@ -112,6 +129,17 @@ struct PickPlaceConfig {
     // 实抓水瓶时夹爪受阻停在约 -10°；空抓或抬升滑脱时夹爪闭合越过阈值（例如达到 +12°）。
     bool enable_claw_closed_loop = true;
     float empty_grasp_claw_min_deg = 8.5f;
+
+    // F04: kVerifyingPlace 放置后二次视觉复检与倒伏瓶体安全跳过（#39 / #21 P0/P1）
+    bool enable_place_verification = false;
+    bool verify_park_at_scan_pose = false;
+    bool skip_misplaced_on_verify_fail = true;
+    float verify_tol_mm = 38.0f;
+    int verify_max_missing_frames = 1;
+    int64_t verify_timeout_ms = 2500;
+
+    bool enable_toppled_bottle_skip = true;
+    float toppled_min_aspect_ratio = 1.85f;  // 平躺水瓶像素框 width / height >= 1.85（SimDeskWorld 约 2.85）
 
     // 腕眼精对准收敛后的确定性手眼偏置补偿（camera-to-gripper XY offset, mm）
     float grasp_offset_x_mm = 0.0f;
@@ -180,6 +208,9 @@ struct PickPlaceStats {
     uint32_t staging_moves = 0;
     uint32_t empty_grasps_detected = 0;
     uint32_t grasp_slips_detected = 0;
+    uint32_t toppled_bottles_skipped = 0;
+    uint32_t place_verifications_passed = 0;
+    uint32_t place_verifications_failed = 0;
 };
 
 class PickPlaceSkill final : public ISkill {
@@ -236,6 +267,9 @@ public:
     std::optional<float> lastClawReadbackDeg() const noexcept {
         return has_claw_readback_ ? std::optional<float>(latest_readback_claw_deg_) : std::nullopt;
     }
+    std::optional<float> lastVerifiedPlaceErrorMm() const noexcept {
+        return last_verified_place_err_mm_;
+    }
 
 private:
     struct ActiveTarget {
@@ -258,6 +292,7 @@ private:
                          SkillStepOutput& out);
 
     bool isLabelAllowed(const std::string& label) const noexcept;
+    bool isToppledDetection(const GlobalTargetDet& det) const noexcept;
     std::optional<std::size_t> matchingHomeSlotIndex(const std::string& label,
                                                      float x_mm,
                                                      float y_mm) const noexcept;
@@ -279,6 +314,10 @@ private:
     void enterPlacing(core::SteadyMs now_ms, SkillStepOutput& out);
     void enterReleasingClaw(core::SteadyMs now_ms, SkillStepOutput& out);
     void enterRetracting(core::SteadyMs now_ms, SkillStepOutput& out);
+    void enterVerifyingPlace(core::SteadyMs now_ms, SkillStepOutput& out);
+    void completePlacementCommit(core::SteadyMs now_ms, SkillStepOutput& out);
+    SkillStepOutput evaluatePlaceVerification(const std::vector<GlobalTargetDet>& dets,
+                                              core::SteadyMs now_ms);
     void enterReturningHome(core::SteadyMs now_ms, const std::string& tts, SkillStepOutput& out);
     void handleAlignmentFailure(core::SteadyMs now_ms, SkillStepOutput& out);
     bool isClawReadbackEmptyOrSlipped() const noexcept;
@@ -306,6 +345,9 @@ private:
     bool has_pending_target_pose_ = false;
     float latest_readback_claw_deg_ = -50.0f;
     bool has_claw_readback_ = false;
+    bool verify_ready_ = false;
+    int verify_missing_frames_ = 0;
+    std::optional<float> last_verified_place_err_mm_;
 
     std::optional<ActiveTarget> active_target_;
     std::vector<bool> slot_occupied_;

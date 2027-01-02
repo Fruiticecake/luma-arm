@@ -504,9 +504,12 @@ std::vector<luma::skills::GlobalTargetDet> toGlobalTargetDets(
         luma::skills::GlobalTargetDet g{};
         g.label = d.label;
         g.u_norm = 0.5f * (d.x1 + d.x2) * inv_w;
-        const float ay = use_bottom_anchor ? (d.y1 + 0.92f * (d.y2 - d.y1)) : (0.5f * (d.y1 + d.y2));
+        const float bw = d.x2 - d.x1;
+        const float bh = d.y2 - d.y1;
+        const float ay = use_bottom_anchor ? (d.y1 + 0.92f * bh) : (0.5f * (d.y1 + d.y2));
         g.v_norm = ay * inv_h;
         g.confidence = d.confidence;
+        g.aspect_ratio = (bh > 1e-3f && bw > 0.0f) ? (bw / bh) : 0.0f;
         out.push_back(std::move(g));
     }
     return out;
@@ -864,6 +867,9 @@ int main(int argc, char** argv) {
 
     pick_cfg.global_min_confidence = conf_thresh;
     pick_cfg.servo_cfg.min_confidence = conf_thresh;
+    pick_cfg.enable_place_verification = true;
+    pick_cfg.verify_tol_mm = verify_tol_mm;
+    pick_cfg.verify_max_missing_frames = 3;
     if (!layout_path.empty()) {
         luma::skills::DeskLayoutSnapshot loaded_layout{};
         const auto lst = luma::skills::loadDeskLayoutFromFile(layout_path, loaded_layout);
@@ -1599,7 +1605,8 @@ int main(int argc, char** argv) {
         const auto now_ms = luma::core::steadyNowMs();
         const auto st = skill.pickState();
 
-        if (st == luma::skills::PickPlaceState::kScanningGlobal) {
+        if (st == luma::skills::PickPlaceState::kScanningGlobal ||
+            st == luma::skills::PickPlaceState::kVerifyingPlace) {
             cv::Mat gframe;
             if (cams.ensureGlobal() && readFreshFrame(cams.gcap, gframe, global_rotate, 2)) {
                 luma::perception::DetectionFrame gdf;
@@ -1709,6 +1716,9 @@ int main(int argc, char** argv) {
               << " retries=" << skill.stats().pick_retries
               << " empty_grasps=" << skill.stats().empty_grasps_detected
               << " slips=" << skill.stats().grasp_slips_detected
+              << " toppled_skip=" << skill.stats().toppled_bottles_skipped
+              << " verify_ok=" << skill.stats().place_verifications_passed
+              << " verify_fail=" << skill.stats().place_verifications_failed
               << " skipped=" << skill.stats().targets_skipped
               << " safety_rejects=" << skill.stats().safety_rejects
               << " rec_frames=" << recorder.written << "\n";

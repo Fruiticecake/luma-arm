@@ -208,7 +208,8 @@ struct DeskObjectEntry {
     float u_norm = 0.5f;         // 归一化像素中心 X in [0, 1]
     float v_norm = 0.5f;         // 归一化像素锚点 Y in [0, 1]（默认底部 0.92 抑制透视高度视差）
     float confidence = 0.0f;
-    char label[20] = {0};        // UTF-8/ASCII 类别名以 '\0' 结尾
+    char label[16] = {0};        // UTF-8/ASCII 类别名以 '\0' 结尾
+    float aspect_ratio = 0.0f;   // 像素框宽高比 width / height（<=0 表示未知，异常大值识别平躺倒瓶）
 };
 static_assert(sizeof(DeskObjectEntry) == 32 && std::is_trivially_copyable_v<DeskObjectEntry>);
 
