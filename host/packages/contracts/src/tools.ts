@@ -26,13 +26,27 @@ export const LUMA_MOSS_TOOLS: readonly MossToolDefinition[] = [
   {
     type: 'function',
     name: 'query_desk_memory',
-    description: '查询桌面物品最后出现的物理坐标(x_mm,y_mm)或今日伴读/整理活动记录',
+    description:
+      '查询桌面物品当前/最后物理坐标(x_mm,y_mm)、跨帧位移历史轨迹（从哪移到了哪）、被拿走消失物品（桌面上少了什么）或今日具身活动日报（整理次数、搬运物品数、伴读时长、ORCH完成任务数）',
     execution_mode: 'sync',
     read_only: true,
     parameters: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: '物体名称或活动查询词，如橙色瓶子、手机、今天看了多久书' },
+        query: {
+          type: 'string',
+          description:
+            '自然语言查询词，如“橙色水瓶刚才从哪移到了哪？”、“桌面上少了什么？”、“今天干了哪些活？”或具体物品名',
+        },
+        mode: {
+          type: 'string',
+          enum: ['auto', 'pose', 'trajectory', 'missing', 'daily_digest'],
+          description: '可选查询焦点模式（默认 auto 自动按问题语义识别）',
+        },
+        since_ms: {
+          type: 'number',
+          description: '可选起始时间戳（epoch ms），用于限定回溯窗口',
+        },
       },
       required: ['query'],
     },
