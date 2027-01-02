@@ -26,6 +26,8 @@ export interface VoiceHubControllerOptions {
   audioRouter: AudioRouter;
   /** Number of consecutive primary failures before tripping circuit breaker to fallback. */
   maxPrimaryFailures?: number;
+  /** Optional periodic interval (ms) to probe primary recovery while running on fallback. */
+  recoveryProbeIntervalMs?: number;
 }
 
 /**
@@ -38,12 +40,17 @@ export class VoiceHubController extends EventEmitter {
   private readonly primary: IVoiceSessionProvider;
   private readonly fallback?: IVoiceSessionProvider;
   private readonly maxPrimaryFailures: number;
+  private readonly recoveryProbeIntervalMs: number;
   private readonly toolHandlers = new Map<string, ToolHandlerFn>();
   private toolGuard?: ToolCallGuardFn;
 
   private active: IVoiceSessionProvider;
   private primaryFailures = 0;
   private usingFallback = false;
+  private lastConfig: VoiceSessionConfig | null = null;
+  private manualDisconnect = false;
+  private failoverInFlight: Promise<void> | null = null;
+  private recoveryTimer: NodeJS.Timeout | null = null;
 
   constructor(opts: VoiceHubControllerOptions) {
     super();
@@ -51,6 +58,7 @@ export class VoiceHubController extends EventEmitter {
     this.fallback = opts.fallback;
     this.audioRouter = opts.audioRouter;
     this.maxPrimaryFailures = opts.maxPrimaryFailures ?? 1;
+    this.recoveryProbeIntervalMs = opts.recoveryProbeIntervalMs ?? 0;
     this.active = opts.primary;
 
     this.attachListeners(this.primary);
@@ -101,11 +109,106 @@ export class VoiceHubController extends EventEmitter {
       if (provider === this.active) void this.dispatchToolCall(call);
     });
     provider.on('error', (err) => {
+      if (provider === this.primary && !this.usingFallback && !this.manualDisconnect) {
+        this.emit('error', err);
+        void this.handleMidSessionPrimaryFailure(err.message);
+        return;
+      }
       if (provider === this.active) this.emit('error', err);
     });
     provider.on('closed', (reason) => {
+      if (
+        provider === this.primary &&
+        this.active === this.primary &&
+        !this.usingFallback &&
+        !this.manualDisconnect
+      ) {
+        void this.handleMidSessionPrimaryFailure(reason ?? 'primary_closed');
+        return;
+      }
       if (provider === this.active) this.emit('closed', reason);
     });
+  }
+
+  private async handleMidSessionPrimaryFailure(reason: string): Promise<void> {
+    if (this.usingFallback || this.manualDisconnect || !this.fallback || !this.lastConfig) {
+      this.emit('closed', reason);
+      return;
+    }
+    if (this.failoverInFlight) {
+      return this.failoverInFlight;
+    }
+
+    this.primaryFailures += 1;
+    if (this.primaryFailures < this.maxPrimaryFailures) {
+      return;
+    }
+
+    this.failoverInFlight = (async () => {
+      try {
+        await this.primary.disconnect().catch(() => {});
+        this.active = this.fallback!;
+        this.usingFallback = true;
+        await this.fallback!.connect(this.lastConfig!);
+        this.startRecoveryTimerIfConfigured();
+        this.emit('fallback_activated', {
+          reason,
+          failures: this.primaryFailures,
+          midSession: true,
+        });
+      } catch (fallbackErr) {
+        const err =
+          fallbackErr instanceof Error ? fallbackErr : new Error(String(fallbackErr));
+        this.emit('error', err);
+      } finally {
+        this.failoverInFlight = null;
+      }
+    })();
+
+    return this.failoverInFlight;
+  }
+
+  private startRecoveryTimerIfConfigured(): void {
+    if (this.recoveryProbeIntervalMs <= 0 || this.recoveryTimer) return;
+    this.recoveryTimer = setInterval(() => {
+      if (!this.usingFallback || this.manualDisconnect) {
+        this.stopRecoveryTimer();
+        return;
+      }
+      void this.tryRecoverPrimary();
+    }, this.recoveryProbeIntervalMs);
+    this.recoveryTimer.unref();
+  }
+
+  private stopRecoveryTimer(): void {
+    if (this.recoveryTimer) {
+      clearInterval(this.recoveryTimer);
+      this.recoveryTimer = null;
+    }
+  }
+
+  /**
+   * Probes whether the primary full-duplex provider (`MOSS-Live`) has recovered and,
+   * if healthy, seamlessly switches active traffic back from `CascadedVoiceProvider`.
+   */
+  public async tryRecoverPrimary(): Promise<boolean> {
+    if (!this.usingFallback || !this.lastConfig || this.manualDisconnect) {
+      return !this.usingFallback;
+    }
+
+    try {
+      const info = await this.primary.connect(this.lastConfig);
+      const prevFallback = this.fallback;
+      this.active = this.primary;
+      this.usingFallback = false;
+      this.primaryFailures = 0;
+      this.stopRecoveryTimer();
+      await prevFallback?.disconnect().catch(() => {});
+      this.emit('primary_recovered', info);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private async dispatchToolCall(call: VoiceToolCallEvent): Promise<void> {
@@ -143,20 +246,25 @@ export class VoiceHubController extends EventEmitter {
   }
 
   public async connect(config: VoiceSessionConfig): Promise<VoiceSessionInfo> {
+    this.lastConfig = config;
+    this.manualDisconnect = false;
     try {
       this.active = this.primary;
       this.usingFallback = false;
       const info = await this.primary.connect(config);
       this.primaryFailures = 0;
+      this.stopRecoveryTimer();
       return info;
     } catch (err) {
       this.primaryFailures += 1;
       if (this.fallback && this.primaryFailures >= this.maxPrimaryFailures) {
         this.active = this.fallback;
         this.usingFallback = true;
+        this.startRecoveryTimerIfConfigured();
         this.emit('fallback_activated', {
           reason: err instanceof Error ? err.message : String(err),
           failures: this.primaryFailures,
+          midSession: false,
         });
         return this.fallback.connect(config);
       }
@@ -182,7 +290,17 @@ export class VoiceHubController extends EventEmitter {
     this.active.injectImageJpeg(base64Jpeg, caption);
   }
 
+  public sendUplinkPcm20ms(frame640: Uint8Array): void {
+    this.active.sendUplinkPcm20ms(frame640);
+  }
+
+  public sendUserText(text: string): void {
+    this.active.sendUserText?.(text);
+  }
+
   public async disconnect(): Promise<void> {
+    this.manualDisconnect = true;
+    this.stopRecoveryTimer();
     await this.active.disconnect();
   }
 }
