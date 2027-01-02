@@ -271,6 +271,18 @@ export class DualBrainOrchestrator extends EventEmitter {
       });
     });
 
+    // 3c. Structured git diff & per-file review inspector (async_query, read_only: true)
+    this.voiceHub.registerToolHandler('orch_inspect_review', async (args) => {
+      const task_id = typeof args.task_id === 'string' ? args.task_id : undefined;
+      const file_path = typeof args.file_path === 'string' ? args.file_path : undefined;
+      const max_hunk_chars =
+        typeof args.max_hunk_chars === 'number' ? args.max_hunk_chars : undefined;
+      return this.orchBridge.inspectReview(
+        { task_id, file_path, max_hunk_chars },
+        { redactText: (t) => this.profileGuard.redactText(t) },
+      );
+    });
+
     // 4. Voice review gate (sync, read_only: false)
     this.voiceHub.registerToolHandler('orch_review_action', async (args) => {
       const rawId = String(args.task_id ?? '').trim();

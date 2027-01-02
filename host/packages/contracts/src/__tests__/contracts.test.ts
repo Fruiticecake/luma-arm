@@ -53,6 +53,7 @@ describe('@luma/contracts', () => {
         'read_workspace_note',
         'orch_dispatch',
         'orch_plan_goal',
+        'orch_inspect_review',
         'orch_review_action',
         'express_state',
         'snap_camera',
