@@ -1,3 +1,4 @@
+import type { SkydiveCollaborationMode } from '@luma/contracts';
 import type { FlightArchive } from '@luma/flight-recorder';
 
 export interface RenderStageConsoleOptions {
@@ -5,6 +6,7 @@ export interface RenderStageConsoleOptions {
   offline?: boolean;
   embeddedArchive?: FlightArchive;
   title?: string;
+  initialMode?: SkydiveCollaborationMode;
 }
 
 /**
@@ -12,11 +14,12 @@ export interface RenderStageConsoleOptions {
  *   Q1: Full-Duplex Voice (mode badge, barge-in indicator, transcript stream)
  *   Q2: ORCH Slow Brain (todo -> in_progress -> review -> done cards, --scope lock)
  *   Q3: Desk Vision & Spatiotemporal Memory (top-down (x_mm, y_mm) canvas HUD)
- *   Q4: Embodied Safety Customs (active skill, epoch, Tool RPC log, SafetyGuard blocks)
+ *   Q4: Embodied Safety Customs (active skill, Skydive mode gate, epoch, Tool RPC log, SafetyGuard blocks)
  */
 export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): string {
   const title = opts.title ?? 'Luma-Arm V4 Stage Console';
   const offline = opts.offline ?? false;
+  const initialMode = opts.initialMode ?? 'guidance';
   const csp = offline
     ? "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; img-src data:;"
     : "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:;";
@@ -59,6 +62,8 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
     <div><h1>Luma-Arm V4 Stage Console</h1></div>
     <div>
       <span id="modeBadge" class="badge">${offline ? 'OFFLINE REPLAY' : 'LIVE WS'}</span>
+      <span id="skydiveModeBadge" class="badge ${initialMode === 'guidance' ? 'warn' : 'ok'}">${initialMode === 'guidance' ? 'MODE: GUIDANCE (指点)' : 'MODE: EXECUTION (接管)'}</span>
+      ${offline ? '' : '<button id="toggleSkydiveModeBtn" style="margin-left:6px;">切指点/接管</button>'}
       <span id="audioBadge" class="badge ok">embodied-farfield</span>
       ${offline ? '' : '<button id="toggleModeBtn" style="margin-left:8px;">切 PTT 防噪</button><button id="pttHoldBtn" style="margin-left:6px;">按住说话 (Space)</button>'}
       <span id="epochBadge" class="badge">epoch 0</span>
@@ -89,12 +94,19 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
   </footer>
   <script>
     const EMBEDDED_ARCHIVE = ${archiveJson};
-    const state = { barge: 0, blocks: 0, tasks: {}, objects: {}, epoch: 0 };
+    const state = { barge: 0, blocks: 0, tasks: {}, objects: {}, epoch: 0, skydiveMode: '${initialMode}' };
     const voiceLog = document.getElementById('voiceLog');
     const orchList = document.getElementById('orchList');
     const safetyLog = document.getElementById('safetyLog');
+    const skydiveBadge = document.getElementById('skydiveModeBadge');
     const canvas = document.getElementById('deskCanvas');
     const ctx = canvas.getContext('2d');
+
+    function renderSkydiveBadge() {
+      const isGuidance = state.skydiveMode === 'guidance';
+      skydiveBadge.textContent = isGuidance ? 'MODE: GUIDANCE (指点)' : 'MODE: EXECUTION (接管)';
+      skydiveBadge.className = 'badge ' + (isGuidance ? 'warn' : 'ok');
+    }
 
     function drawDesk() {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -113,14 +125,13 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
 
     function applyEvent(evt) {
       if (!evt) return;
-      if (evt.kind === 'voice' || evt.type === 'voice.transcript') {
-        const p = evt.payload || evt;
+      const p = evt.payload || evt;
+      if (evt.kind === 'voice' || p.type === 'voice.transcript') {
         const div = document.createElement('div');
         div.textContent = (p.role || 'voice') + ': ' + (p.text || p.event || '');
         voiceLog.prepend(div);
       }
-      if (evt.kind === 'orch' || evt.type === 'orch.task_status') {
-        const p = evt.payload || evt;
+      if (evt.kind === 'orch' || p.type === 'orch.task_status') {
         if (p.taskId) state.tasks[p.taskId] = p;
         orchList.innerHTML = Object.values(state.tasks).map((t) =>
           '<div class="task"><strong>' + t.title + '</strong> [' + t.status + ']' +
@@ -132,17 +143,23 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
         evt.payload.items.forEach((o) => { state.objects[o.label] = o; });
         drawDesk();
       }
-      if (evt.kind === 'safety') {
+      if (p.type === 'skydive.mode_changed' && (p.mode === 'guidance' || p.mode === 'execution')) {
+        state.skydiveMode = p.mode;
+        renderSkydiveBadge();
+      }
+      if (evt.kind === 'safety' || p.type === 'skydive.tool_blocked') {
         state.blocks += 1;
         document.getElementById('safetyBadge').textContent = 'blocks: ' + state.blocks;
         const div = document.createElement('div');
-        div.textContent = 'BLOCK: ' + JSON.stringify(evt.payload);
+        div.textContent = p.type === 'skydive.tool_blocked'
+          ? ('GUIDANCE-GATE [' + p.toolName + ']: ' + p.reason)
+          : ('BLOCK: ' + JSON.stringify(p));
         safetyLog.prepend(div);
       }
-      if (evt.type === 'voice.audio_mode_changed') {
-        document.getElementById('audioBadge').textContent = evt.mode;
+      if (p.type === 'voice.audio_mode_changed') {
+        document.getElementById('audioBadge').textContent = p.mode;
       }
-      if (evt.type === 'voice.barge_in') {
+      if (p.type === 'voice.barge_in') {
         state.barge += 1;
         document.getElementById('bargeBadge').textContent = 'barge-in: ' + state.barge;
       }
@@ -162,6 +179,15 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(proto + '//' + location.host + '/ws');
       ws.onmessage = (m) => { try { applyEvent(JSON.parse(m.data)); } catch {} };
+      const toggleSkydiveBtn = document.getElementById('toggleSkydiveModeBtn');
+      if (toggleSkydiveBtn) {
+        toggleSkydiveBtn.addEventListener('click', () => {
+          const nextMode = state.skydiveMode === 'guidance' ? 'execution' : 'guidance';
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'skydive.set_mode', mode: nextMode, reason: 'stage_console_button' }));
+          }
+        });
+      }
       const toggleBtn = document.getElementById('toggleModeBtn');
       const pttBtn = document.getElementById('pttHoldBtn');
       let curMode = 'embodied-farfield';
@@ -187,6 +213,7 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       window.addEventListener('keydown', (e) => { if (e.code === 'Space' && !e.repeat) sendPtt(true); });
       window.addEventListener('keyup', (e) => { if (e.code === 'Space') sendPtt(false); });
     }
+    renderSkydiveBadge();
     drawDesk();
   </script>
 </body>

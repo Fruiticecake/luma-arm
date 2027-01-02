@@ -64,6 +64,7 @@ describe('@luma/contracts', () => {
         'snap_camera',
         'spotlight_point',
         'run_skill',
+        'set_collaboration_mode',
       ]),
     );
   });

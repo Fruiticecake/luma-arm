@@ -2,6 +2,16 @@ export type RuntimeProfile = 'home' | 'stage-demo';
 
 export type AudioSourceMode = 'embodied-farfield' | 'stage-headset' | 'stage-ptt';
 
+export type SkydiveCollaborationMode = 'guidance' | 'execution';
+
+export type SkydiveModeChangeSource =
+  | 'init'
+  | 'tool'
+  | 'voice'
+  | 'ui'
+  | 'override'
+  | 'slash';
+
 export type EmbodiedCue =
   | 'look_at_speaker'
   | 'lamp_breathe'
@@ -58,4 +68,20 @@ export type DualBrainEvent =
       toolName: string;
       args: Record<string, unknown>;
       dryRun: boolean;
+    }
+  | {
+      type: 'skydive.mode_changed';
+      mode: SkydiveCollaborationMode;
+      previousMode: SkydiveCollaborationMode;
+      source: SkydiveModeChangeSource;
+      reason?: string;
+      timestampMs: number;
+    }
+  | {
+      type: 'skydive.tool_blocked';
+      mode: SkydiveCollaborationMode;
+      toolName: string;
+      args: Record<string, unknown>;
+      reason: string;
+      timestampMs: number;
     };

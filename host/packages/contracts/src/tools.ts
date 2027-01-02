@@ -224,6 +224,25 @@ export const LUMA_MOSS_TOOLS: readonly MossToolDefinition[] = [
       required: ['skill'],
     },
   },
+  {
+    type: 'function',
+    name: 'set_collaboration_mode',
+    description: '在指点引导模式(guidance：仅打聚光灯/画面标注/只读查询，不抓物不改文件)与主动执行模式(execution：允许抓放整理与后台ORCH改代码)之间切换',
+    execution_mode: 'sync',
+    read_only: false,
+    parameters: {
+      type: 'object',
+      properties: {
+        mode: {
+          type: 'string',
+          enum: ['guidance', 'execution'],
+          description: '目标协同模式：guidance（指点模式）或 execution（接管执行模式）',
+        },
+        reason: { type: 'string', description: '切换原因说明' },
+      },
+      required: ['mode'],
+    },
+  },
 ];
 
 export function validateMossTools(tools: readonly MossToolDefinition[]): void {
