@@ -231,7 +231,10 @@ export class LumaBridgeClient {
     return this.callTool(ZENOH_KEYS.toolSpotlightPoint, 'spotlight_point', { ...args });
   }
 
-  public runSkill(skill: 'tidy_desk' | 'reading_assist' | 'home' | 'stop'): Promise<ToolQueryResponse> {
-    return this.callTool(ZENOH_KEYS.toolRunSkill, 'run_skill', { skill });
+  public runSkill(
+    skill: 'tidy_desk' | 'reading_assist' | 'home' | 'stop',
+    options?: { preserve_claw?: boolean; hold_current_pose?: boolean; reason?: string },
+  ): Promise<ToolQueryResponse> {
+    return this.callTool(ZENOH_KEYS.toolRunSkill, 'run_skill', { skill, ...options });
   }
 }

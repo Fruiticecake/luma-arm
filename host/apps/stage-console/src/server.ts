@@ -38,6 +38,16 @@ export type StageConsoleClientCommand =
       clientMsgId?: string;
     }
   | {
+      type: 'human_override';
+      source?: string;
+      reason?: string;
+    }
+  | {
+      type: 'skydive.resume_override';
+      source?: string;
+      reason?: string;
+    }
+  | {
       type: string;
       [key: string]: unknown;
     };

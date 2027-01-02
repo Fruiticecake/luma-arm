@@ -37,12 +37,27 @@ import {
 import type { FlightEventKind, FlightRecorder } from '@luma/flight-recorder';
 import type { TelemetrySinkTarget } from '@luma/luma-client';
 import type { StageConsoleClientCommand, StageConsoleServer } from '@luma/stage-console';
+import {
+  HumanOverrideCoordinator,
+  type HumanOverrideResumeResult,
+  type HumanOverrideSource,
+  type HumanOverrideTriggerResult,
+} from './human-override-coordinator.js';
+
+export interface EmbodiedRunSkillOptions {
+  preserve_claw?: boolean;
+  hold_current_pose?: boolean;
+  reason?: string;
+}
 
 export interface EmbodiedActionSink {
   expressState(cmd: EmbodiedCueCommand): Promise<Record<string, unknown>> | Record<string, unknown>;
   snapCamera(camera: 'global' | 'wrist'): Promise<{ base64Jpeg?: string; message: string }>;
   spotlightPoint(args: { x_mm: number; y_mm: number; light_pct: number; ttl_ms: number }): Promise<Record<string, unknown>> | Record<string, unknown>;
-  runSkill(skill: 'tidy_desk' | 'reading_assist' | 'home' | 'stop'): Promise<Record<string, unknown>> | Record<string, unknown>;
+  runSkill(
+    skill: 'tidy_desk' | 'reading_assist' | 'home' | 'stop',
+    options?: EmbodiedRunSkillOptions,
+  ): Promise<Record<string, unknown>> | Record<string, unknown>;
   attachMemoryTarget?(target: TelemetrySinkTarget): void;
   detach?(): void;
 }
@@ -74,12 +89,16 @@ export class DryRunEmbodiedSink implements EmbodiedActionSink {
     };
   }
 
-  public runSkill(skill: 'tidy_desk' | 'reading_assist' | 'home' | 'stop'): Record<string, unknown> {
-    this.commands.push({ tool: 'run_skill', args: { skill } });
+  public runSkill(
+    skill: 'tidy_desk' | 'reading_assist' | 'home' | 'stop',
+    options?: EmbodiedRunSkillOptions,
+  ): Record<string, unknown> {
+    this.commands.push({ tool: 'run_skill', args: { skill, ...options } });
     return {
       accepted: true,
       dry_run: true,
       skill,
+      ...options,
       message: `Phase 1 dry-run: 已受理技能 ${skill}（待 Phase 2 板端执行）。`,
     };
   }
@@ -126,6 +145,7 @@ export class DualBrainOrchestrator extends EventEmitter {
   public readonly audioRouter: AudioRouter;
   public readonly skydiveMode: SkydiveModeController;
   public readonly annotationEngine: SkydiveAnnotationEngine;
+  public readonly humanOverride: HumanOverrideCoordinator;
   public readonly omnibox: MultimodalOmniboxRouter;
   public readonly voiceHub: VoiceHubController;
   public readonly embodiedSink: EmbodiedActionSink;
@@ -205,18 +225,56 @@ export class DualBrainOrchestrator extends EventEmitter {
       audioRouter: this.audioRouter,
     });
 
+    this.humanOverride = new HumanOverrideCoordinator({
+      flushAudio: (reason) => {
+        this.voiceHub.flushPlayback(reason);
+      },
+      releaseSpotlightLease: (reason) =>
+        this.embodiedSink.expressState({
+          gesture: 'lamp_set',
+          light_pct: 0,
+          reason,
+        }),
+      armHoverStop: (params) =>
+        this.embodiedSink.runSkill('stop', {
+          preserve_claw: params.preserve_claw,
+          hold_current_pose: params.hold_current_pose,
+          reason: params.reason,
+        }),
+      suspendOrch: async (reason) => {
+        const running = await this.orchBridge.listTasks('in_progress').catch(() => []);
+        await Promise.all(
+          running.map((t) =>
+            this.orchBridge
+              .controlTask({ task_id: t.id, action: 'pause', message: reason })
+              .catch(() => {}),
+          ),
+        );
+      },
+      revertToGuidance: (reason) => {
+        this.skydiveMode.setMode('guidance', { source: 'override', reason });
+        return this.skydiveMode.mode;
+      },
+      getCurrentMode: () => this.skydiveMode.mode,
+    });
+
     this.omnibox = new MultimodalOmniboxRouter({
       sendUserText: (text) => {
         this.voiceHub.sendUserText(text);
       },
       setMode: (mode) => this.setCollaborationMode(mode, 'slash', 'omnibox_slash'),
-      toggleMode: () => this.skydiveMode.toggleMode('slash', 'omnibox_slash'),
+      toggleMode: () => {
+        const next: SkydiveCollaborationMode =
+          this.skydiveMode.mode === 'guidance' ? 'execution' : 'guidance';
+        return this.setCollaborationMode(next, 'slash', 'omnibox_slash');
+      },
       clearAnnotations: (surface) =>
         this.annotationEngine.clear({ surface, reason: 'omnibox_slash' }),
-      emergencyStop: async () => {
-        this.voiceHub.flushPlayback('omnibox_stop');
-        await this.embodiedSink.runSkill('stop');
+      emergencyStop: () => {
+        this.triggerHumanOverride('slash', 'omnibox_stop');
       },
+      humanOverride: () => this.triggerHumanOverride('slash', 'omnibox_override'),
+      resumeOverride: () => this.resumeHumanOverride('slash', 'omnibox_resume'),
       reviewTask: async ({ task_id, decision, feedback }) => {
         const resolvedId =
           !task_id || task_id === 'latest' || !task_id.startsWith('tsk_')
@@ -261,8 +319,13 @@ export class DualBrainOrchestrator extends EventEmitter {
       let kind: FlightEventKind = 'cue';
       if (evt.type.startsWith('voice.')) kind = 'voice';
       else if (evt.type.startsWith('orch.')) kind = 'orch';
-      else if (evt.type === 'skydive.tool_blocked') kind = 'safety';
-      else if (evt.type === 'embodied.tool_invoked') kind = 'tool_rpc';
+      else if (
+        evt.type === 'skydive.tool_blocked' ||
+        evt.type === 'skydive.human_override' ||
+        evt.type === 'skydive.human_override_resumed'
+      ) {
+        kind = 'safety';
+      } else if (evt.type === 'embodied.tool_invoked') kind = 'tool_rpc';
       else if (evt.type === 'embodied.cue') kind = 'cue';
       this.flightRecorder.record(kind, evt as unknown as Record<string, unknown>);
     }
@@ -480,6 +543,15 @@ export class DualBrainOrchestrator extends EventEmitter {
       };
     });
 
+    this.voiceHub.registerToolHandler('human_override', (args) => {
+      const action = args.action === 'resume' ? 'resume' : 'trigger';
+      const reason = typeof args.reason === 'string' ? args.reason : undefined;
+      if (action === 'resume') {
+        return this.resumeHumanOverride('tool', reason);
+      }
+      return this.triggerHumanOverride('tool', reason);
+    });
+
     this.voiceHub.setToolGuard((call) => {
       const decision = this.skydiveMode.evaluateToolCall(
         call.name,
@@ -510,7 +582,27 @@ export class DualBrainOrchestrator extends EventEmitter {
     source: SkydiveModeChangeSource = 'ui',
     reason?: string,
   ) {
+    if (mode === 'execution' && this.humanOverride.isActive) {
+      this.humanOverride.resume({
+        source: 'mode_execution',
+        reason: reason ?? `switch_to_execution:${source}`,
+      });
+    }
     return this.skydiveMode.setMode(mode, { source, reason });
+  }
+
+  public triggerHumanOverride(
+    source: HumanOverrideSource = 'esc_hotkey',
+    reason?: string,
+  ): HumanOverrideTriggerResult {
+    return this.humanOverride.trigger({ source, reason });
+  }
+
+  public resumeHumanOverride(
+    source: HumanOverrideSource | 'mode_execution' = 'ui_button',
+    reason?: string,
+  ): HumanOverrideResumeResult {
+    return this.humanOverride.resume({ source, reason });
   }
 
   public async submitOmnibox(rawInput: unknown): Promise<OmniboxExecutionResult> {
@@ -564,6 +656,31 @@ export class DualBrainOrchestrator extends EventEmitter {
       });
     });
 
+    this.humanOverride.on('triggered', (res: HumanOverrideTriggerResult) => {
+      this.emitDualEvent({
+        type: 'skydive.human_override',
+        active: res.active,
+        idempotent: res.idempotent,
+        source: res.source,
+        reason: res.reason,
+        actionsExecuted: [...res.actionsExecuted],
+        elapsedMs: res.elapsedMs,
+        preserveClaw: res.preserveClaw,
+        mode: res.mode,
+        timestampMs: res.timestampMs,
+      });
+    });
+
+    this.humanOverride.on('resumed', (res: HumanOverrideResumeResult) => {
+      this.emitDualEvent({
+        type: 'skydive.human_override_resumed',
+        source: res.source,
+        reason: res.reason,
+        mode: res.mode,
+        timestampMs: res.timestampMs,
+      });
+    });
+
     if (this.stageConsole) {
       this.stageConsoleCommandListener = (cmd: StageConsoleClientCommand) => {
         if (
@@ -586,6 +703,18 @@ export class DualBrainOrchestrator extends EventEmitter {
           void this.submitOmnibox(cmd.text);
         } else if (cmd.type === 'omnibox.slash_command' && typeof cmd.raw === 'string') {
           void this.submitOmnibox(cmd.raw);
+        } else if (cmd.type === 'human_override') {
+          const src: HumanOverrideSource =
+            cmd.source === 'ui_button' ? 'ui_button' : 'esc_hotkey';
+          this.triggerHumanOverride(
+            src,
+            typeof cmd.reason === 'string' ? cmd.reason : undefined,
+          );
+        } else if (cmd.type === 'skydive.resume_override') {
+          this.resumeHumanOverride(
+            'ui_button',
+            typeof cmd.reason === 'string' ? cmd.reason : undefined,
+          );
         }
       };
       this.stageConsole.on('client_command', this.stageConsoleCommandListener);
@@ -603,7 +732,16 @@ export class DualBrainOrchestrator extends EventEmitter {
 
     this.voiceHub.on('transcript', (evt) => {
       if (evt.role === 'user') {
-        this.skydiveMode.tryApplyVoiceSwitch(evt.text);
+        const overrideApplied = this.humanOverride.tryApplyVoiceCommand(evt.text);
+        if (!overrideApplied) {
+          const modeSwitch = this.skydiveMode.tryApplyVoiceSwitch(evt.text);
+          if (modeSwitch?.mode === 'execution' && this.humanOverride.isActive) {
+            this.humanOverride.resume({
+              source: 'voice',
+              reason: `voice_switch_execution:${evt.text.slice(0, 48)}`,
+            });
+          }
+        }
       }
       this.emitDualEvent({
         type: 'voice.transcript',

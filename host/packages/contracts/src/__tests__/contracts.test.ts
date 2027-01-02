@@ -68,6 +68,7 @@ describe('@luma/contracts', () => {
         'run_skill',
         'set_collaboration_mode',
         'annotate_view',
+        'human_override',
       ]),
     );
   });

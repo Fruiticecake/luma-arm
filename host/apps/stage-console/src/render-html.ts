@@ -79,7 +79,7 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
     <div>
       <span id="modeBadge" class="badge">${offline ? 'OFFLINE REPLAY' : 'LIVE WS'}</span>
       <span id="skydiveModeBadge" class="badge ${initialMode === 'guidance' ? 'warn' : 'ok'}">${initialMode === 'guidance' ? 'MODE: GUIDANCE (指点)' : 'MODE: EXECUTION (接管)'}</span>
-      ${offline ? '' : '<button id="toggleSkydiveModeBtn" style="margin-left:6px;">切指点/接管</button>'}
+      ${offline ? '' : '<button id="toggleSkydiveModeBtn" style="margin-left:6px;">切指点/接管</button><button id="humanOverrideBtn" style="margin-left:6px;border-color:#ff5c77;color:#ff5c77;">紧急接管 (Esc)</button>'}
       <span id="audioBadge" class="badge ok">embodied-farfield</span>
       ${offline ? '' : '<button id="toggleModeBtn" style="margin-left:8px;">切 PTT 防噪</button><button id="pttHoldBtn" style="margin-left:6px;">按住说话 (Space)</button>'}
       <span id="epochBadge" class="badge">epoch 0</span>
@@ -136,11 +136,12 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
   <script>
     const EMBEDDED_ARCHIVE = ${archiveJson};
     const COLOR_MAP = { accent: '#4cc9f0', ok: '#3ddc97', warn: '#ffb703', danger: '#ff5c77' };
-    const state = { barge: 0, blocks: 0, tasks: {}, objects: {}, annotations: {}, epoch: 0, skydiveMode: '${initialMode}' };
+    const state = { barge: 0, blocks: 0, tasks: {}, objects: {}, annotations: {}, epoch: 0, skydiveMode: '${initialMode}', overrideActive: false };
     const voiceLog = document.getElementById('voiceLog');
     const orchList = document.getElementById('orchList');
     const safetyLog = document.getElementById('safetyLog');
     const skydiveBadge = document.getElementById('skydiveModeBadge');
+    const humanOverrideBtn = document.getElementById('humanOverrideBtn');
     const deskStepCards = document.getElementById('deskStepCards');
     const codeStepCards = document.getElementById('codeStepCards');
     const annotationBadge = document.getElementById('annotationCountBadge');
@@ -152,9 +153,17 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
     }
 
     function renderSkydiveBadge() {
-      const isGuidance = state.skydiveMode === 'guidance';
-      skydiveBadge.textContent = isGuidance ? 'MODE: GUIDANCE (指点)' : 'MODE: EXECUTION (接管)';
-      skydiveBadge.className = 'badge ' + (isGuidance ? 'warn' : 'ok');
+      if (state.overrideActive) {
+        skydiveBadge.textContent = 'OVERRIDE SUSPENDED (人工挂起)';
+        skydiveBadge.className = 'badge danger';
+      } else {
+        const isGuidance = state.skydiveMode === 'guidance';
+        skydiveBadge.textContent = isGuidance ? 'MODE: GUIDANCE (指点)' : 'MODE: EXECUTION (接管)';
+        skydiveBadge.className = 'badge ' + (isGuidance ? 'warn' : 'ok');
+      }
+      if (humanOverrideBtn) {
+        humanOverrideBtn.textContent = state.overrideActive ? '解除挂起 (Resume)' : '紧急接管 (Esc)';
+      }
     }
 
     function normToCanvas(u, v) {
@@ -299,6 +308,19 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       }
       if (p.type === 'skydive.mode_changed' && (p.mode === 'guidance' || p.mode === 'execution')) {
         state.skydiveMode = p.mode;
+        if (p.mode === 'execution') state.overrideActive = false;
+        renderSkydiveBadge();
+      }
+      if (p.type === 'skydive.human_override') {
+        state.overrideActive = true;
+        state.skydiveMode = 'guidance';
+        renderSkydiveBadge();
+        const div = document.createElement('div');
+        div.textContent = 'HUMAN-OVERRIDE [' + (p.source || 'esc') + ']: ' + (p.elapsedMs ?? 0) + 'ms | claw_preserved=' + Boolean(p.preserveClaw);
+        safetyLog.prepend(div);
+      }
+      if (p.type === 'skydive.human_override_resumed') {
+        state.overrideActive = false;
         renderSkydiveBadge();
       }
       if (p.type === 'skydive.annotation_upserted' && p.annotation && p.annotation.id) {
@@ -402,6 +424,24 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
           }
         });
       }
+      if (humanOverrideBtn) {
+        humanOverrideBtn.addEventListener('click', () => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          if (state.overrideActive) {
+            ws.send(JSON.stringify({ type: 'skydive.resume_override', source: 'ui_button' }));
+          } else {
+            ws.send(JSON.stringify({ type: 'human_override', source: 'ui_button' }));
+          }
+        });
+      }
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'human_override', source: 'esc_hotkey' }));
+          }
+        }
+      });
       const toggleBtn = document.getElementById('toggleModeBtn');
       const pttBtn = document.getElementById('pttHoldBtn');
       let curMode = 'embodied-farfield';

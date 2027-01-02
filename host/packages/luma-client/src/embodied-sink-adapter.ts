@@ -69,8 +69,9 @@ export class LumaClientEmbodiedSink {
 
   public async runSkill(
     skill: 'tidy_desk' | 'reading_assist' | 'home' | 'stop',
+    options?: { preserve_claw?: boolean; hold_current_pose?: boolean; reason?: string },
   ): Promise<Record<string, unknown>> {
-    const resp = await this.client.runSkill(skill);
+    const resp = await this.client.runSkill(skill, options);
     return this.parseResponse(resp.code, resp.message, resp.result_json);
   }
 

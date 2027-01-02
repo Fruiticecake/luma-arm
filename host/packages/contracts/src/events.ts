@@ -136,4 +136,23 @@ export type DualBrainEvent =
       status: 'ok' | 'rejected';
       detail: string;
       timestampMs: number;
+    }
+  | {
+      type: 'skydive.human_override';
+      active: boolean;
+      idempotent: boolean;
+      source: string;
+      reason?: string;
+      actionsExecuted: string[];
+      elapsedMs: number;
+      preserveClaw: boolean;
+      mode: SkydiveCollaborationMode;
+      timestampMs: number;
+    }
+  | {
+      type: 'skydive.human_override_resumed';
+      source: string;
+      reason?: string;
+      mode: SkydiveCollaborationMode;
+      timestampMs: number;
     };
