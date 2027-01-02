@@ -15,6 +15,7 @@ import {
   DeskMemoryStore,
   MarkdownMemoryEngine,
   WorkspaceProfileGuard,
+  type DeskMemoryQueryMode,
 } from '@luma/memory-engine';
 import {
   OrchBridge,
@@ -404,10 +405,21 @@ export class DualBrainOrchestrator extends EventEmitter {
   }
 
   private registerTools(): void {
-    // 1. Desk physical spatiotemporal memory query (sync, read_only: true)
+    // 1. Desk physical spatiotemporal memory query v2 (sync, read_only: true)
     this.voiceHub.registerToolHandler('query_desk_memory', (args) => {
       const query = String(args.query ?? '');
-      const res = this.deskMemory.queryDeskMemory(query, Date.now());
+      const rawMode = typeof args.mode === 'string' ? args.mode : 'auto';
+      const mode: DeskMemoryQueryMode = (
+        ['auto', 'pose', 'trajectory', 'missing', 'daily_digest'].includes(rawMode)
+          ? rawMode
+          : 'auto'
+      ) as DeskMemoryQueryMode;
+      const sinceMs = typeof args.since_ms === 'number' ? args.since_ms : undefined;
+      const res = this.deskMemory.queryDeskMemory(query, {
+        nowMs: Date.now(),
+        mode,
+        sinceMs,
+      });
       return {
         ok: true,
         ...res,
@@ -884,6 +896,14 @@ export class DualBrainOrchestrator extends EventEmitter {
         });
       }
 
+      if (evt.status === 'done') {
+        this.deskMemory.recordOrchTaskCompleted({
+          taskId: evt.taskId,
+          title: this.profileGuard.redactText(evt.title),
+          timestampMs: Date.now(),
+        });
+      }
+
       if (evt.status === 'review') {
         this.latestPendingReviewTaskId = evt.taskId;
         if (evt.spokenSummary) {
@@ -914,7 +934,7 @@ export class DualBrainOrchestrator extends EventEmitter {
 
     const toolRoutingGuide = [
       '【具身与双脑工具调用准则】',
-      '1. 当用户询问桌面物品（如橙色瓶子、水瓶、蓝色瓶子、书）在哪里，或要求用灯光/聚光灯指出来时：必须先调用 query_desk_memory 查询物品坐标(x_mm,y_mm)，随后立即调用 spotlight_point 移动灯头指向该坐标。',
+      '1. 当用户询问桌面物品（如橙色瓶子、水瓶、蓝色瓶子、书）在哪里、刚才从哪移到了哪、桌面上少了什么，或今日活动日报（整理次数、伴读时长、ORCH完成任务数）时：调用 query_desk_memory；若用户要求用灯光/聚光灯指出物品位置，在查询坐标(x_mm,y_mm)后立即调用 spotlight_point 移动灯头指向该坐标。',
       '2. 当用户要求在后台派发/创建任务、桌面安全巡检、安全检查、整理文档或后台执行任务时：必须立即调用 orch_dispatch(title, description, scope) 派单（若用户未指定 scope，默认填 "00_工作台/**"），严禁回答“暂时开不了”。',
       '3. 当后台任务处于待审(review)状态，且用户口头表示“确认通过”、“同意归档”、“没问题放行”或“驳回修改”时：必须立即调用 orch_review_action(task_id, decision) 完成终审（若不确定 task_id 可传最新待审任务号或 "latest"）。',
       '4. 当用户要求开灯、关灯、点头、休眠归位或停下时：调用 express_state 或 run_skill。',

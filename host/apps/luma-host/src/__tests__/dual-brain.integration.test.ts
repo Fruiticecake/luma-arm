@@ -235,6 +235,7 @@ describe('@luma/host Phase 1 integration', () => {
       }, 4000);
       expect(approveOut.ok).toBe(true);
       expect(approveOut.status).toBe('done');
+      expect(orch.deskMemory.getDailyActivityDigest().orchTasksCompleted).toBe(1);
     } finally {
       await orch.stop();
     }
