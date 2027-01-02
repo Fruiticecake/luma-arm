@@ -118,6 +118,7 @@ if(LUMA_BUILD_TOOLS)
     add_executable(luma_v4_bridge tools/luma_v4_bridge.cpp)
     target_link_libraries(luma_v4_bridge PRIVATE
         luma::app
+        luma::sim
         luma::execution
         luma_compile_options
     )
