@@ -12,6 +12,36 @@ export type SkydiveModeChangeSource =
   | 'override'
   | 'slash';
 
+export type SkydiveAnnotationShape = 'circle' | 'arrow' | 'bbox' | 'step_card';
+
+export type SkydiveAnnotationSurface = 'desk' | 'code';
+
+export type SkydiveAnnotationColor = 'accent' | 'ok' | 'warn' | 'danger';
+
+export interface SkydiveAnnotationItem {
+  id: string;
+  shape: SkydiveAnnotationShape;
+  surface: SkydiveAnnotationSurface;
+  u_norm: number;
+  v_norm: number;
+  to_u_norm?: number;
+  to_v_norm?: number;
+  width_norm?: number;
+  height_norm?: number;
+  radius_norm?: number;
+  x_mm?: number;
+  y_mm?: number;
+  to_x_mm?: number;
+  to_y_mm?: number;
+  label?: string;
+  detail?: string;
+  step?: number;
+  color: SkydiveAnnotationColor;
+  ttl_ms: number;
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
 export type EmbodiedCue =
   | 'look_at_speaker'
   | 'lamp_breathe'
@@ -82,6 +112,19 @@ export type DualBrainEvent =
       mode: SkydiveCollaborationMode;
       toolName: string;
       args: Record<string, unknown>;
+      reason: string;
+      timestampMs: number;
+    }
+  | {
+      type: 'skydive.annotation_upserted';
+      annotation: SkydiveAnnotationItem;
+      activeCount: number;
+      timestampMs: number;
+    }
+  | {
+      type: 'skydive.annotations_cleared';
+      surface?: SkydiveAnnotationSurface;
+      clearedCount: number;
       reason: string;
       timestampMs: number;
     };

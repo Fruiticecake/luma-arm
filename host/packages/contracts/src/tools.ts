@@ -273,6 +273,54 @@ export const LUMA_MOSS_TOOLS: readonly MossToolDefinition[] = [
       required: ['mode'],
     },
   },
+  {
+    type: 'function',
+    name: 'annotate_view',
+    description: '在 stage-console 桌面空间视图(desk)或代码审阅面板(code)叠加 AR 视觉标注（circle 高亮圆圈 / arrow 指向箭头 / bbox 边界框 / step_card 步骤提示卡 / clear 清空），支持归一化坐标[0..1]或桌面毫米坐标(x_mm,y_mm)自动投影',
+    execution_mode: 'sync',
+    read_only: false,
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['upsert', 'clear'],
+          description: 'upsert 新增/更新标注（默认），或 clear 清空当前标注',
+        },
+        shape: {
+          type: 'string',
+          enum: ['circle', 'arrow', 'bbox', 'step_card', 'clear'],
+          description: '标注几何类型：circle、arrow、bbox、step_card 或 clear',
+        },
+        surface: {
+          type: 'string',
+          enum: ['desk', 'code'],
+          description: '目标视图层：desk（桌面视觉/雷达画布，默认）或 code（ORCH 代码审阅区）',
+        },
+        annotation_id: { type: 'string', description: '可选标注唯一 ID（同 ID 覆盖更新）' },
+        u_norm: { type: 'number', description: '起点或中心归一化横坐标 [0..1]' },
+        v_norm: { type: 'number', description: '起点或中心归一化纵坐标 [0..1]' },
+        to_u_norm: { type: 'number', description: 'arrow 终点或 bbox 右下角归一化横坐标 [0..1]' },
+        to_v_norm: { type: 'number', description: 'arrow 终点或 bbox 右下角归一化纵坐标 [0..1]' },
+        width_norm: { type: 'number', description: 'bbox 归一化宽度 [0..1]' },
+        height_norm: { type: 'number', description: 'bbox 归一化高度 [0..1]' },
+        radius_norm: { type: 'number', description: 'circle 归一化半径 [0..0.5]' },
+        x_mm: { type: 'number', description: '桌面基座坐标系 X(mm)，未提供 u_norm/v_norm 时自动投影' },
+        y_mm: { type: 'number', description: '桌面基座坐标系 Y(mm)，未提供 u_norm/v_norm 时自动投影' },
+        to_x_mm: { type: 'number', description: 'arrow 终点桌面 X(mm)' },
+        to_y_mm: { type: 'number', description: 'arrow 终点桌面 Y(mm)' },
+        label: { type: 'string', description: '标注短标题或目标名称' },
+        detail: { type: 'string', description: 'step_card 步骤详情或代码文件/行号说明' },
+        step: { type: 'integer', minimum: 1, description: 'step_card 步骤序号（如 1, 2, 3）' },
+        color: {
+          type: 'string',
+          enum: ['accent', 'ok', 'warn', 'danger'],
+          description: '高亮配色语义（默认 accent）',
+        },
+        ttl_ms: { type: 'integer', default: 10000, description: '自动淡出存活毫秒数（默认 10000）' },
+      },
+    },
+  },
 ];
 
 export function validateMossTools(tools: readonly MossToolDefinition[]): void {
