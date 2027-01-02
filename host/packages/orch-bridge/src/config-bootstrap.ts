@@ -17,7 +17,10 @@ Description:
 {% if feedback %}
 Review Feedback:
 {{ feedback }}
-{% endif %}`;
+{% endif %}{% if messages %}
+Voice Steering Messages:
+{% for msg in messages %}- [{{ msg.from }}] {{ msg.body }}
+{% endfor %}{% endif %}`;
 
 /**
  * Ensures `.orchestry/config.yml` and required subdirectories exist with safe

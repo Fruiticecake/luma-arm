@@ -28,6 +28,11 @@ import {
   type OrchInspectReviewInput,
   type OrchInspectReviewResult,
 } from './diff-review-inspector.js';
+import {
+  executeOrchTaskControl,
+  type OrchControlTaskInput,
+  type OrchControlTaskResult,
+} from './task-steering.js';
 import { ScopeLockManager } from './scope-lock.js';
 import { Win32AdapterWrapper } from './win32-adapter.js';
 import { wrapProcessManagerForWin32 } from './win32-silent-spawn.js';
@@ -234,6 +239,10 @@ export class OrchBridge extends EventEmitter {
       const goalStore = this.container.goalStore;
       const origGoalSave = goalStore.save.bind(goalStore);
       goalStore.save = (goal) => retryWin32FsOp(() => origGoalSave(goal));
+
+      const messageStore = this.container.messageStore;
+      const origMessageSave = messageStore.save.bind(messageStore);
+      messageStore.save = (msg) => retryWin32FsOp(() => origMessageSave(msg));
     }
 
     // Always wrap container.processManager so every spawned CLI/git subprocess enforces
@@ -752,6 +761,20 @@ export class OrchBridge extends EventEmitter {
     return inspectTaskReviewDiff(targetTask, input, {
       workspaceRoot: this.workspaceRoot,
       redactText: opts.redactText,
+    });
+  }
+
+  /**
+   * Steers, pauses, cancels, or reruns an active/queued/failed ORCH task (`orch_control_task`).
+   */
+  public async controlTask(
+    input: OrchControlTaskInput,
+  ): Promise<OrchControlTaskResult> {
+    const container = this.getContainer();
+    return executeOrchTaskControl(input, {
+      container,
+      isWatchOwner: this.watchModeActive,
+      onReleaseScopeLock: (taskId) => this.scopeLocks.release(taskId),
     });
   }
 

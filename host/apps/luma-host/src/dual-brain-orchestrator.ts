@@ -295,6 +295,25 @@ export class DualBrainOrchestrator extends EventEmitter {
       return this.orchBridge.reviewAction({ task_id, decision, feedback });
     });
 
+    // 4b. Mid-flight voice agent steering, mailbox messaging & pause/cancel/retry (sync, read_only: false)
+    this.voiceHub.registerToolHandler('orch_control_task', async (args) => {
+      const task_id = typeof args.task_id === 'string' ? args.task_id : undefined;
+      const rawAction = String(args.action ?? '');
+      const action = (
+        ['steer', 'pause', 'cancel', 'retry'].includes(rawAction)
+          ? rawAction
+          : 'steer'
+      ) as 'steer' | 'pause' | 'cancel' | 'retry';
+      const message = typeof args.message === 'string' ? args.message : undefined;
+      const feedback = typeof args.feedback === 'string' ? args.feedback : undefined;
+      return this.orchBridge.controlTask({
+        task_id,
+        action,
+        message,
+        feedback,
+      });
+    });
+
     // 5..8. Pluggable Phase 2 embodied tools
     this.voiceHub.registerToolHandler('express_state', async (args) => {
       const gesture = String(args.gesture ?? 'look_at_speaker') as EmbodiedCue;
