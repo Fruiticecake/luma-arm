@@ -11,6 +11,10 @@ import {
 } from '@oxgeneral/orch';
 import type { EmbodiedCue } from '@luma/contracts';
 import { ensureOrchWorkspaceConfig, type OrchBootstrapOptions } from './config-bootstrap.js';
+import {
+  LumaAntigravityAdapter,
+  type LumaAntigravityAdapterOptions,
+} from './antigravity-adapter.js';
 import { ScopeLockManager } from './scope-lock.js';
 import { Win32AdapterWrapper } from './win32-adapter.js';
 import { wrapProcessManagerForWin32 } from './win32-silent-spawn.js';
@@ -70,6 +74,8 @@ export interface OrchBridgeOptions extends OrchBootstrapOptions {
   autoStartWatch?: boolean;
   /** Automatically wrap built-in CLI adapters with Win32AdapterWrapper on Windows. */
   wrapWin32Adapters?: boolean;
+  /** Optional configuration for the dual-mode LumaAntigravityAdapter (`antigravity`). */
+  antigravityOptions?: LumaAntigravityAdapterOptions;
 }
 
 const RETRYABLE_WIN32_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
@@ -127,6 +133,16 @@ export class OrchBridge extends EventEmitter {
     return this.container;
   }
 
+  /** Registers or overrides an agent adapter plugin in the underlying AdapterRegistry. */
+  public registerAdapter(adapter: IAgentAdapter): void {
+    this.getContainer().adapterRegistry.register(adapter);
+  }
+
+  /** Retrieves a registered agent adapter plugin by kind. */
+  public getAdapter(kind: string): IAgentAdapter | undefined {
+    return this.getContainer().adapterRegistry.get(kind);
+  }
+
   public async init(): Promise<void> {
     if (this.container) return;
 
@@ -178,6 +194,12 @@ export class OrchBridge extends EventEmitter {
         this.container.adapterRegistry.register(new Win32AdapterWrapper(existing));
       }
     }
+
+    // Register dual-mode LumaAntigravityAdapter (Connect HTTP+JSON + agy CLI fallback)
+    // before caller customAdapters so tests can still override 'antigravity' if needed.
+    this.container.adapterRegistry.register(
+      new LumaAntigravityAdapter(this.opts.antigravityOptions),
+    );
 
     // Register caller-supplied adapters (e.g. MockWorkerExecutor).
     if (this.opts.customAdapters?.length) {
