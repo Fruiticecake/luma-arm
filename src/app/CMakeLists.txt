@@ -3,6 +3,7 @@ add_library(luma_app STATIC
     embodied_tool_router.cpp
     inproc_app.cpp
     motion_watchdog.cpp
+    v4_bridge_skill_runtime.cpp
 )
 
 add_library(luma::app ALIAS luma_app)
@@ -18,6 +19,7 @@ target_link_libraries(luma_app
         luma::hal
         luma::algo
         luma::perception
+        luma::sim
         luma::execution
         luma::cognition
         luma::skills

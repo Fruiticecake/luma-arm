@@ -31,6 +31,7 @@
 #include "luma/algo/doa_yaw_mapper.hpp"
 #include "luma/algo/homography_mapper.hpp"
 #include "luma/app/embodied_tool_router.hpp"
+#include "luma/app/v4_bridge_skill_runtime.hpp"
 #include "luma/core/board_discovery.hpp"
 #include "luma/core/tcp_json_bridge.hpp"
 #include "luma/core/types.hpp"
@@ -46,6 +47,7 @@
 #include "luma/perception/sim_near_end_injector.hpp"
 #include "luma/safety/night_guard.hpp"
 #include "luma/safety/safety_guard.hpp"
+#include "luma/sim/sim_desk_world.hpp"
 #include "luma/skills/pick_place_skill.hpp"
 #include "luma/skills/skill_registry.hpp"
 
@@ -379,7 +381,8 @@ luma::core::ArmPose clampToLowTorqueZone(luma::core::ArmPose pose,
 
 std::string serializeArmStateJson(const luma::core::ArmStateMsg& st,
                                   bool dry_run,
-                                  uint64_t active_epoch) {
+                                  uint64_t active_epoch,
+                                  const luma::app::V4BridgeSkillSnapshot* skill_snap = nullptr) {
     auto writePose = [](std::ostringstream& oss, const luma::core::ArmPose& p) {
         oss << "{\"x_mm\":" << p.x_mm << ",\"y_mm\":" << p.y_mm << ",\"z_mm\":" << p.z_mm
             << ",\"pitch_deg\":" << p.pitch_deg << ",\"roll_deg\":" << p.roll_deg
@@ -408,7 +411,15 @@ std::string serializeArmStateJson(const luma::core::ArmStateMsg& st,
         << ",\"light_percent\":" << static_cast<unsigned>(st.light_percent)
         << ",\"privacy_closed\":" << (st.privacy_closed != 0 ? "true" : "false")
         << ",\"dry_run\":" << (dry_run ? "true" : "false")
-        << ",\"active_epoch\":" << active_epoch << "}";
+        << ",\"active_epoch\":" << active_epoch;
+    if (skill_snap != nullptr) {
+        oss << ",\"active_skill\":\""
+            << luma::core::TcpJsonBridge::escapeJsonString(skill_snap->active_skill) << "\""
+            << ",\"skill_state\":\""
+            << luma::core::TcpJsonBridge::escapeJsonString(skill_snap->skill_state) << "\""
+            << ",\"holding_object\":" << (skill_snap->is_holding_object ? "true" : "false");
+    }
+    oss << "}";
     return oss.str();
 }
 
@@ -416,6 +427,7 @@ struct DetectedDeskItem {
     float u_norm = 0.5f;
     float v_norm = 0.5f;
     float confidence = 0.0f;
+    float aspect_ratio = 0.0f;
     std::string label;
     bool has_desk_xy = false;
     float x_mm = 0.0f;
@@ -452,13 +464,18 @@ std::string serializeDeskObjectsJson(luma::core::SteadyMs ts_ms,
 // ============================================================================
 class HardwareController final {
 public:
-    HardwareController(const BridgeCliOptions& opts, const luma::safety::SafetyGuard& guard)
-        : opts_(opts), guard_(guard), park_pose_(kSafeLowTorqueParkPose) {
+    HardwareController(const BridgeCliOptions& opts,
+                       const luma::safety::SafetyGuard& guard,
+                       std::shared_ptr<luma::sim::SimDeskWorld> sim_world = nullptr)
+        : opts_(opts),
+          guard_(guard),
+          sim_world_(std::move(sim_world)),
+          park_pose_(kSafeLowTorqueParkPose) {
         state_.timestamp_ms = luma::core::steadyNowMs();
         state_.gripper_pose = park_pose_;
         state_.lamp_pose = park_pose_;
-        state_.supply_mv = opts_.mock_hardware ? 12200U : 0U;
-        state_.link_ok = opts_.mock_hardware ? 1U : 0U;
+        state_.supply_mv = (opts_.mock_hardware || sim_world_ != nullptr) ? 12200U : 0U;
+        state_.link_ok = (opts_.mock_hardware || sim_world_ != nullptr) ? 1U : 0U;
     }
 
     ~HardwareController() {
@@ -486,10 +503,16 @@ public:
         if (opts_.mock_hardware || opts_.sim_silent || luma::safety::NightGuard::isActive()) {
             state_.supply_mv = 12200U;
             state_.link_ok = 1U;
+            if (sim_world_ != nullptr && homography_.isValid()) {
+                sim_world_->setHomography(homography_);
+            } else if (sim_world_ != nullptr) {
+                homography_ = sim_world_->homography();
+            }
             std::cout << "[INIT] Mock/Sim-Silent hardware active (mode="
                       << (opts_.sim_silent || luma::safety::NightGuard::isActive()
                               ? "SIM-SILENT"
                               : (opts_.execute ? "EXECUTE-MOCK" : "DRY-RUN-MOCK"))
+                      << ", digital_twin=" << (sim_world_ != nullptr ? "SimDeskWorld" : "none")
                       << ")\n";
             return luma::core::Status::Ok();
         }
@@ -559,7 +582,7 @@ public:
         return luma::core::Status::Ok();
     }
 
-    void safeTeardown() noexcept {
+    void safeTeardown(bool holding_object = false) noexcept {
         if (torn_down_.exchange(true, std::memory_order_acq_rel)) {
             return;
         }
@@ -581,7 +604,7 @@ public:
                 (void)relay_->setOn(false, true);
                 state_.light_percent = 0;
             }
-            if (driver_ && driver_->isConnected()) {
+            if (!holding_object && driver_ && driver_->isConnected()) {
                 const luma::core::ArmPose safe_park = resolveSafeParkPoseLocked();
                 std::cout << "[TEARDOWN] Smoothly parking arm to low-torque pose ("
                           << safe_park.x_mm << ", " << safe_park.y_mm << ", " << safe_park.z_mm
@@ -598,7 +621,21 @@ public:
         }
     }
 
+    luma::algo::HomographyMapper homography() const {
+        if (sim_world_ != nullptr) {
+            return sim_world_->homography();
+        }
+        std::lock_guard<std::mutex> lock(hw_mu_);
+        return homography_;
+    }
+
     luma::core::ArmStateMsg pollArmState() {
+        if (sim_world_ != nullptr) {
+            const auto sim_st = sim_world_->armState(luma::core::steadyNowMs());
+            std::lock_guard<std::mutex> lock(hw_mu_);
+            state_ = sim_st;
+            return state_;
+        }
         std::lock_guard<std::mutex> lock(hw_mu_);
         if (!opts_.mock_hardware && driver_ && driver_->isConnected()) {
             luma::core::ArmStateMsg rd{};
@@ -639,14 +676,23 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(160));
                 (void)relay_->setPercent(target, true);
             }
+            if (sim_world_ != nullptr) {
+                sim_world_->setLightPercent(target);
+            }
             state_.light_percent = target;
             return luma::core::Status::Ok();
         }
         if (gesture == "sleep_park") {
             (void)setLightLocked(0);
-            return movePoseLocked(park_pose_, 1200U, "sleep_park");
+            if (sim_world_ != nullptr) {
+                sim_world_->clearSpotlight();
+            }
+            return movePoseLocked(park_pose_, 1200U, "sleep_park", true);
         }
         if (gesture == "double_nod") {
+            if (sim_world_ != nullptr) {
+                state_ = sim_world_->armState();
+            }
             luma::core::ArmPose base = clampToLowTorqueZone(state_.gripper_pose, guard_.limits());
             if (!guard_.validatePose(base, 500U).ok()) {
                 base = park_pose_;
@@ -654,13 +700,13 @@ public:
             luma::core::ArmPose down = base;
             down.pitch_deg = std::clamp(base.pitch_deg - 8.0f, guard_.limits().pitch_min_deg,
                                         guard_.limits().pitch_max_deg);
-            const auto st1 = movePoseLocked(down, 350U, "double_nod_down1");
+            const auto st1 = movePoseLocked(down, 350U, "double_nod_down1", true);
             if (!st1.ok()) return st1;
-            const auto st2 = movePoseLocked(base, 350U, "double_nod_up1");
+            const auto st2 = movePoseLocked(base, 350U, "double_nod_up1", true);
             if (!st2.ok()) return st2;
-            const auto st3 = movePoseLocked(down, 350U, "double_nod_down2");
+            const auto st3 = movePoseLocked(down, 350U, "double_nod_down2", true);
             if (!st3.ok()) return st3;
-            return movePoseLocked(base, 350U, "double_nod_up2");
+            return movePoseLocked(base, 350U, "double_nod_up2", true);
         }
         if (gesture == "look_at_speaker") {
             const float desired_yaw = has_yaw ? yaw_deg : 0.0f;
@@ -670,6 +716,14 @@ public:
             const auto vst = guard_.validateSingleServo(1U, target_pulse, 800U);
             if (!vst.ok()) {
                 return vst;
+            }
+            if (sim_world_ != nullptr) {
+                luma::core::SkillCmdMsg yaw_cmd{};
+                yaw_cmd.action = luma::core::SkillAction::kLookAtYaw;
+                yaw_cmd.target_yaw_deg = safe_yaw;
+                const auto sst = sim_world_->stepSkillCommand(yaw_cmd, luma::core::steadyNowMs());
+                state_ = sim_world_->armState();
+                return sst;
             }
             if (!opts_.execute || opts_.mock_hardware || !driver_) {
                 state_.servo_pulses[0] = target_pulse;
@@ -730,51 +784,155 @@ public:
         }
         // Then clamp into low-torque zone (R <= 250mm) for physical actuation.
         const luma::core::ArmPose safe_target = clampToLowTorqueZone(target, guard_.limits());
-        const auto mv_st = movePoseLocked(safe_target, 900U, "spotlight_point");
+        const auto mv_st = movePoseLocked(safe_target, 900U, "spotlight_point", true);
         if (!mv_st.ok()) {
             return mv_st;
         }
-        return setLightLocked(light_pct > 0U ? light_pct : 85U);
+        const uint8_t eff_light = (light_pct > 0U) ? light_pct : 85U;
+        const auto lst = setLightLocked(eff_light);
+        if (sim_world_ != nullptr) {
+            sim_world_->setSpotlight(x_mm, y_mm, eff_light);
+            state_ = sim_world_->armState();
+        }
+        return lst;
     }
 
-    void spotlightRelease() {
+    void spotlightRelease(bool is_holding = false) {
         std::lock_guard<std::mutex> lock(hw_mu_);
         (void)setLightLocked(0);
-        (void)movePoseLocked(resolveSafeParkPoseLocked(), 1000U, "spotlight_release_park");
+        if (sim_world_ != nullptr) {
+            sim_world_->clearSpotlight();
+        }
+        if (!is_holding) {
+            (void)movePoseLocked(resolveSafeParkPoseLocked(), 1000U, "spotlight_release_park", true);
+        }
     }
 
     float currentYawDeg() const {
+        if (sim_world_ != nullptr) {
+            return luma::algo::DoaYawMapper::pulseToYawDeg(sim_world_->armState().servo_pulses[0]);
+        }
         std::lock_guard<std::mutex> lock(hw_mu_);
         return luma::algo::DoaYawMapper::pulseToYawDeg(state_.servo_pulses[0]);
     }
 
-    // Drop-proof emergency stop: NEVER disables servo torque while elevated (ISS-015).
+    // Claw-preserving holding emergency stop: turns off lamp, NEVER disables torque,
+    // and NEVER moves to park_pose_ (which would open claw to -30 deg and drop held object).
+    luma::core::Status emergencyStopHolding(const luma::core::ArmPose& hold_pose,
+                                            luma::core::SteadyMs now_ms) {
+        std::lock_guard<std::mutex> lock(hw_mu_);
+        (void)setLightLocked(0);
+        if (sim_world_ != nullptr) {
+            sim_world_->clearSpotlight();
+            luma::core::SkillCmdMsg stop_cmd{};
+            stop_cmd.issued_ms = now_ms;
+            stop_cmd.action = luma::core::SkillAction::kStop;
+            const auto st = sim_world_->stepSkillCommand(stop_cmd, now_ms);
+            state_ = sim_world_->armState(now_ms);
+            return st;
+        }
+        state_.is_moving = 0;
+        state_.gripper_pose.claw_deg = hold_pose.claw_deg;
+        state_.lamp_pose.claw_deg = hold_pose.claw_deg;
+        state_.timestamp_ms = now_ms;
+        if (opts_.execute && !opts_.mock_hardware && driver_ && driver_->isConnected()) {
+            // Hold current spatial pose with preserved closed claw_deg (keep torque ON!).
+            luma::core::ArmPose hover = state_.gripper_pose;
+            hover.claw_deg = hold_pose.claw_deg;
+            if (guard_.validatePose(hover, 400U).ok()) {
+                (void)driver_->moveToPose(hover, 400U);
+            }
+        }
+        return luma::core::Status::Ok();
+    }
+
+    // Drop-proof idle emergency stop: NEVER disables servo torque while elevated (ISS-015).
     // Immediately turns off lamp and smoothly parks to the calibrated low-torque pose.
-    luma::core::Status emergencyStop(const char* tag) {
+    luma::core::Status emergencyStopIdle(const char* tag) {
         std::lock_guard<std::mutex> lock(hw_mu_);
         return emergencyStopLocked(tag);
     }
 
-    luma::core::Status runSkill(const std::string& skill) {
+    luma::core::Status executeSkillCmd(const luma::core::SkillCmdMsg& cmd,
+                                       luma::core::SteadyMs now_ms,
+                                       luma::core::ArmPose& out_actual_pose) {
+        if (sim_world_ != nullptr) {
+            const auto st = sim_world_->stepSkillCommand(cmd, now_ms);
+            const auto sim_st = sim_world_->armState(now_ms);
+            {
+                std::lock_guard<std::mutex> lock(hw_mu_);
+                state_ = sim_st;
+            }
+            out_actual_pose = sim_st.gripper_pose;
+            return st;
+        }
+
         std::lock_guard<std::mutex> lock(hw_mu_);
-        if (skill == "stop") {
-            return emergencyStopLocked("run_skill_stop");
+        luma::core::Status st = luma::core::Status::Ok();
+        switch (cmd.action) {
+            case luma::core::SkillAction::kMovePose:
+                // Transient skill motions use full SafetyGuard reach envelope (R <= 420mm).
+                st = movePoseLocked(cmd.target_pose, cmd.duration_ms, "skill_move", false);
+                break;
+            case luma::core::SkillAction::kHome:
+                st = movePoseLocked(resolveSafeParkPoseLocked(), 1200U, "skill_home", true);
+                break;
+            case luma::core::SkillAction::kLookAtYaw: {
+                const float safe_yaw = std::clamp(cmd.target_yaw_deg, guard_.limits().id1_min_deg,
+                                                  guard_.limits().id1_max_deg);
+                const int16_t pulse = luma::algo::DoaYawMapper::yawDegToPulse(safe_yaw);
+                st = guard_.validateSingleServo(1U, pulse, 800U);
+                if (st.ok()) {
+                    if (opts_.execute && !opts_.mock_hardware && driver_ && driver_->isConnected()) {
+                        if (!torque_enabled_ && driver_->setTorque(true).ok()) {
+                            torque_enabled_ = true;
+                        }
+                        st = driver_->moveSingleServo(1U, pulse, 800U);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(850));
+                        luma::core::ArmStateMsg rd{};
+                        if (driver_->getCurrentState(rd, 800).ok()) {
+                            rd.supply_mv = state_.supply_mv;
+                            rd.light_percent = state_.light_percent;
+                            rd.link_ok = 1;
+                            state_ = rd;
+                        }
+                    } else {
+                        state_.servo_pulses[0] = pulse;
+                        state_.timestamp_ms = now_ms;
+                    }
+                }
+                break;
+            }
+            case luma::core::SkillAction::kSetLightPwm:
+                st = setLightLocked(cmd.light_percent);
+                break;
+            case luma::core::SkillAction::kStop:
+            case luma::core::SkillAction::kEmergencyTorqueOff:
+                state_.is_moving = 0;
+                state_.timestamp_ms = now_ms;
+                break;
+            default:
+                state_.timestamp_ms = now_ms;
+                break;
         }
-        if (skill == "home") {
-            return movePoseLocked(resolveSafeParkPoseLocked(), 1200U, "run_skill_home");
-        }
-        if (skill == "tidy_desk" || skill == "reading_assist") {
-            std::cout << "[SKILL] Accepted status/dry-run request for skill=" << skill << "\n";
-            return luma::core::Status::Ok();
-        }
-        return luma::core::Status::Error(luma::core::ErrorCode::kInvalidArg,
-                                         "Unknown skill: " + skill);
+        out_actual_pose = state_.gripper_pose;
+        return st;
     }
 
     // Decoupled from hw_mu_ so V4L2 camera I/O never blocks emergencyStop or arm telemetry.
     // Enforces DualCameraMux (ISS-014): releases persistent global UVC stream before wrist snap.
     std::string snapCameraBase64(const std::string& camera) {
+        if (sim_world_ != nullptr) {
+            const auto now_ms = luma::core::steadyNowMs();
+            const std::vector<uint8_t> sim_jpg =
+                (camera == "wrist")
+                    ? sim_world_->renderWristJpeg(now_ms, /*record_if_enabled=*/false)
+                    : sim_world_->renderGlobalJpeg(now_ms, /*record_if_enabled=*/false);
+            return base64Encode(sim_jpg.data(), sim_jpg.size());
+        }
+
         std::vector<uint8_t> jpeg_bytes;
+        bool captured_real_global = false;
 
 #ifdef LUMA_ENABLE_RKNPU
         if (!opts_.mock_hardware && !opts_.sim_silent && !luma::safety::NightGuard::isActive()) {
@@ -811,7 +969,9 @@ public:
                 }
                 if (!cached.empty()) {
                     const std::vector<int> params{cv::IMWRITE_JPEG_QUALITY, 80};
-                    (void)cv::imencode(".jpg", cached, jpeg_bytes, params);
+                    if (cv::imencode(".jpg", cached, jpeg_bytes, params)) {
+                        captured_real_global = true;
+                    }
                 }
             }
         }
@@ -823,12 +983,42 @@ public:
             jpeg_bytes.assign(std::begin(kSyntheticJpeg1x1), std::end(kSyntheticJpeg1x1));
         }
 
-        saveJpegFrameIfEnabled(opts_.record_frames_dir, "snap_" + camera, jpeg_bytes.data(),
-                               jpeg_bytes.size(), frame_save_seq_);
+        if (captured_real_global) {
+            saveJpegFrameIfEnabled(opts_.record_frames_dir, "snap_global", jpeg_bytes.data(),
+                                   jpeg_bytes.size(), frame_save_seq_);
+        }
         return base64Encode(jpeg_bytes.data(), jpeg_bytes.size());
     }
 
     std::vector<DetectedDeskItem> detectDeskObjects(bool /*run_detection*/ = true) {
+        if (sim_world_ != nullptr) {
+            const auto dets = sim_world_->detectGlobalBottles();
+            const auto h = sim_world_->homography();
+            const float inv_w =
+                1.0f / static_cast<float>(std::max(1, sim_world_->config().global_width));
+            const float inv_h =
+                1.0f / static_cast<float>(std::max(1, sim_world_->config().global_height));
+            std::vector<DetectedDeskItem> out;
+            out.reserve(dets.size());
+            for (const auto& d : dets) {
+                DetectedDeskItem item{};
+                item.u_norm = (d.x1 + d.x2) * 0.5f * inv_w;
+                item.v_norm = (d.y1 + 0.92f * (d.y2 - d.y1)) * inv_h;
+                item.confidence = d.confidence;
+                const float bw = d.x2 - d.x1;
+                const float bh = d.y2 - d.y1;
+                item.aspect_ratio = (bh > 1e-3f && bw > 0.0f) ? (bw / bh) : 0.0f;
+                item.label = d.label;
+                if (const auto pt = h.mapNormalizedToDesk(item.u_norm, item.v_norm)) {
+                    item.has_desk_xy = true;
+                    item.x_mm = pt->x;
+                    item.y_mm = pt->y;
+                    item.z_mm = 0.0f;
+                }
+                out.push_back(std::move(item));
+            }
+            return out;
+        }
         if (opts_.mock_hardware) {
             return {};
         }
@@ -838,6 +1028,30 @@ public:
 #else
         return {};
 #endif
+    }
+
+    luma::core::DeskObjectsMsg buildDeskObjectsMsg(luma::core::SteadyMs now_ms, uint32_t seq) {
+        if (sim_world_ != nullptr) {
+            return sim_world_->buildGlobalDeskObjectsMsg(now_ms, seq);
+        }
+        luma::core::DeskObjectsMsg msg{};
+        msg.timestamp_ms = now_ms;
+        msg.seq = seq;
+        msg.camera_id = 0U;
+        const auto items = detectDeskObjects();
+        const std::size_t n = std::min<std::size_t>(items.size(), luma::core::kMaxDeskObjects);
+        msg.count = static_cast<uint8_t>(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            auto& dst = msg.items[i];
+            dst.u_norm = items[i].u_norm;
+            dst.v_norm = items[i].v_norm;
+            dst.confidence = items[i].confidence;
+            dst.aspect_ratio = items[i].aspect_ratio;
+            const std::size_t len = std::min(items[i].label.size(), sizeof(dst.label) - 1U);
+            std::memcpy(dst.label, items[i].label.data(), len);
+            dst.label[len] = '\0';
+        }
+        return msg;
     }
 
 private:
@@ -934,6 +1148,9 @@ private:
                         item.u_norm = (d.x1 + d.x2) * 0.5f * inv_w;
                         item.v_norm = (d.y1 + 0.92f * (d.y2 - d.y1)) * inv_h;
                         item.confidence = d.confidence;
+                        const float bw = d.x2 - d.x1;
+                        const float bh = d.y2 - d.y1;
+                        item.aspect_ratio = (bh > 1e-3f && bw > 0.0f) ? (bw / bh) : 0.0f;
                         item.label = d.label;
                         if (const auto pt =
                                 homography_.mapNormalizedToDesk(item.u_norm, item.v_norm)) {
@@ -962,7 +1179,10 @@ private:
 
     luma::core::Status emergencyStopLocked(const char* tag) {
         (void)setLightLocked(0);
-        return movePoseLocked(resolveSafeParkPoseLocked(), 900U, tag);
+        if (sim_world_ != nullptr) {
+            sim_world_->clearSpotlight();
+        }
+        return movePoseLocked(resolveSafeParkPoseLocked(), 900U, tag, true);
     }
 
     luma::core::Status setLightLocked(uint8_t pct) {
@@ -973,24 +1193,37 @@ private:
                 return st;
             }
         }
+        if (sim_world_ != nullptr) {
+            sim_world_->setLightPercent(clamped);
+        }
         state_.light_percent = clamped;
         return luma::core::Status::Ok();
     }
 
     luma::core::Status movePoseLocked(const luma::core::ArmPose& target,
                                       uint16_t duration_ms,
-                                      const char* tag) {
+                                      const char* tag,
+                                      bool enforce_low_torque_cap = true) {
         const uint16_t safe_dur = std::max<uint16_t>(duration_ms, guard_.limits().min_duration_ms);
         const auto vst = guard_.validatePose(target, safe_dur);
         if (!vst.ok()) {
             return vst;
         }
-        const float r = luma::safety::SafetyGuard::computeHorizontalRadiusMm(target.x_mm,
-                                                                             target.y_mm);
-        if (r > kLowTorqueMaxRadiusMm + 0.5f) {
-            return luma::core::Status::Error(
-                luma::core::ErrorCode::kSafetyViolation,
-                "Target exceeds low-torque radius cap (250mm)");
+        if (enforce_low_torque_cap) {
+            const float r = luma::safety::SafetyGuard::computeHorizontalRadiusMm(target.x_mm,
+                                                                                 target.y_mm);
+            if (r > kLowTorqueMaxRadiusMm + 0.5f) {
+                return luma::core::Status::Error(
+                    luma::core::ErrorCode::kSafetyViolation,
+                    "Target exceeds low-torque radius cap (250mm)");
+            }
+        }
+
+        if (sim_world_ != nullptr) {
+            const auto now_ms = luma::core::steadyNowMs();
+            const auto sst = sim_world_->commandPose(target, now_ms);
+            state_ = sim_world_->armState(now_ms);
+            return sst;
         }
 
         if (!opts_.execute || opts_.mock_hardware || !driver_ || !driver_->isConnected()) {
@@ -1038,6 +1271,7 @@ private:
 
     BridgeCliOptions opts_;
     luma::safety::SafetyGuard guard_;
+    std::shared_ptr<luma::sim::SimDeskWorld> sim_world_;
     luma::algo::HomographyMapper homography_;
     mutable std::mutex cam_mu_;
 #ifdef LUMA_ENABLE_RKNPU
@@ -1153,11 +1387,13 @@ public:
     UdpAudioBridgeLoop(const BridgeCliOptions& opts,
                        luma::core::ITransportBridge& bridge,
                        HardwareController& hw,
-                       luma::app::EmbodiedToolRouter& router)
+                       luma::app::EmbodiedToolRouter& router,
+                       luma::app::V4BridgeSkillRuntime& skill_runtime)
         : opts_(opts),
           bridge_(bridge),
           hw_(hw),
           router_(router),
+          skill_runtime_(skill_runtime),
           jitter_buf_(2U, 24U) {
 #ifdef LUMA_HAS_SONORA_AEC3
         aec_ = std::make_unique<luma::perception::SonoraAec3Engine>();
@@ -1471,10 +1707,13 @@ private:
                   << "deg status=" << luma::algo::doaPlanStatusName(plan.status) << "\n"
                   << std::flush;
 
-        if (plan.should_move) {
+        if (plan.should_move && !skill_runtime_.isHoldingObject() &&
+            skill_runtime_.activeSkillName().empty()) {
             const float target_yaw = plan.target_yaw_deg;
             action_worker_.enqueue([this, target_yaw]() {
-                (void)hw_.expressState("look_at_speaker", 0U, true, target_yaw);
+                if (!skill_runtime_.isHoldingObject() && skill_runtime_.activeSkillName().empty()) {
+                    (void)hw_.expressState("look_at_speaker", 0U, true, target_yaw);
+                }
             });
         }
     }
@@ -1512,8 +1751,9 @@ private:
                   << "\" (score=" << score << ")\n"
                   << std::flush;
 
-        action_worker_.enqueue([this]() { (void)hw_.emergencyStop("local_kws_emergency_stop"); },
-                               /*high_priority=*/true);
+        action_worker_.enqueue(
+            [this]() { (void)skill_runtime_.emergencyStop("local_kws_emergency_stop"); },
+            /*high_priority=*/true);
     }
 
     void runRxAndPlaybackLoop() {
@@ -1851,6 +2091,7 @@ private:
     luma::core::ITransportBridge& bridge_;
     HardwareController& hw_;
     luma::app::EmbodiedToolRouter& router_;
+    luma::app::V4BridgeSkillRuntime& skill_runtime_;
     int sock_fd_ = -1;
     std::atomic<bool> stop_flag_{false};
     std::thread rx_play_thread_;
@@ -1921,14 +2162,58 @@ int main(int argc, char** argv) {
               << ", mock=" << (opts.mock_hardware ? "true" : "false") << ")\n";
 
     luma::safety::SafetyGuard guard;
-    luma::skills::SkillRegistry registry;
-    (void)registry.registerSkill(std::make_unique<luma::skills::PickPlaceSkill>(guard));
 
-    HardwareController hw(opts, guard);
+    std::shared_ptr<luma::sim::SimDeskWorld> sim_world;
+    if (opts.mock_hardware || opts.sim_silent || luma::safety::NightGuard::isActive()) {
+        luma::sim::SimDeskWorldConfig sim_cfg{};
+        sim_cfg.record_frames_dir = opts.record_frames_dir;
+        sim_world = std::make_shared<luma::sim::SimDeskWorld>(sim_cfg);
+    }
+
+    HardwareController hw(opts, guard, sim_world);
     if (const auto hst = hw.init(); !hst.ok()) {
         std::cerr << "[FATAL] HardwareController init failed: " << hst.message << "\n";
         return 1;
     }
+
+    luma::app::V4BridgeSkillRuntimeConfig rt_cfg{};
+    if (sim_world != nullptr) {
+        luma::app::V4BridgeSkillRuntimeConfig::populateForSimWorld(*sim_world, rt_cfg);
+    } else {
+        rt_cfg.homography = hw.homography();
+        rt_cfg.pick_place_cfg.target_labels = {
+            "bottle_orange", "bottle_blue", "bottle", "cup", "mouse", "remote",
+        };
+        rt_cfg.pick_place_cfg.enable_claw_closed_loop = true;
+        rt_cfg.pick_place_cfg.enable_place_verification = true;
+    }
+
+    luma::app::V4BridgeActuatorCallbacks act_cbs{};
+    if (sim_world == nullptr) {
+        act_cbs.execute_skill_cmd = [&hw](const luma::core::SkillCmdMsg& cmd,
+                                          luma::core::SteadyMs now_ms,
+                                          luma::core::ArmPose& out_pose) {
+            return hw.executeSkillCmd(cmd, now_ms, out_pose);
+        };
+        act_cbs.query_arm_pose = [&hw](luma::core::SteadyMs) {
+            return hw.pollArmState().gripper_pose;
+        };
+        act_cbs.query_desk_objects = [&hw](luma::core::SteadyMs now_ms, uint32_t seq) {
+            std::optional<luma::core::DeskObjectsMsg> res;
+            res.emplace(hw.buildDeskObjectsMsg(now_ms, seq));
+            return res;
+        };
+        act_cbs.on_holding_estop = [&hw](const luma::core::ArmPose& hold_pose,
+                                         luma::core::SteadyMs now_ms) {
+            return hw.emergencyStopHolding(hold_pose, now_ms);
+        };
+        act_cbs.on_idle_park = [&hw](luma::core::SteadyMs) {
+            return hw.emergencyStopIdle("idle_estop_park");
+        };
+    }
+
+    luma::app::V4BridgeSkillRuntime skill_runtime(guard, std::move(rt_cfg), sim_world,
+                                                  std::move(act_cbs));
 
     std::unique_ptr<luma::core::ITransportBridge> bridge;
 #ifdef LUMA_HAS_ZENOH
@@ -1951,9 +2236,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     bridge->setActiveEpoch(1U);
+    skill_runtime.bindTransportBridge(*bridge);
 
     luma::app::EmbodiedToolCallbacks callbacks{};
-    callbacks.is_holding_object = [&registry]() { return registry.isHoldingObject(); };
+    callbacks.is_holding_object = [&skill_runtime]() { return skill_runtime.isHoldingObject(); };
     callbacks.on_express_state_ex = [&hw](const std::string& gesture, uint8_t light_pct,
                                           bool has_yaw, float yaw_deg) {
         return hw.expressState(gesture, light_pct, has_yaw, yaw_deg);
@@ -1965,8 +2251,12 @@ int main(int argc, char** argv) {
                                          uint32_t ttl_ms) {
         return hw.spotlightPoint(x_mm, y_mm, z_mm, light_pct, ttl_ms);
     };
-    callbacks.on_spotlight_release = [&hw]() { hw.spotlightRelease(); };
-    callbacks.on_run_skill = [&hw](const std::string& skill) { return hw.runSkill(skill); };
+    callbacks.on_spotlight_release = [&hw, &skill_runtime]() {
+        hw.spotlightRelease(skill_runtime.isHoldingObject());
+    };
+    callbacks.on_run_skill = [&skill_runtime](const std::string& skill) {
+        return skill_runtime.runSkill(skill);
+    };
 
     luma::app::EmbodiedToolRouter router(*bridge, guard, std::move(callbacks));
     if (const auto rst = router.registerAll(); !rst.ok()) {
@@ -1975,7 +2265,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    UdpAudioBridgeLoop udp_loop(opts, *bridge, hw, router);
+    UdpAudioBridgeLoop udp_loop(opts, *bridge, hw, router, skill_runtime);
     if (const auto ust = udp_loop.start(); !ust.ok()) {
         std::cerr << "[FATAL] UDP audio bridge start failed: " << ust.message << "\n";
         bridge->close();
@@ -2024,9 +2314,19 @@ int main(int argc, char** argv) {
                   << std::flush;
     }
 
+    std::atomic<bool> skill_stop{false};
+    std::thread skill_thread([&skill_runtime, &skill_stop]() {
+        while (!skill_stop.load(std::memory_order_acquire)) {
+            const auto ts = luma::core::steadyNowMs();
+            (void)skill_runtime.step(ts);
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+    });
+
     const luma::core::SteadyMs start_ms = luma::core::steadyNowMs();
     luma::core::SteadyMs next_arm_pub_ms = start_ms;
     luma::core::SteadyMs next_vision_pub_ms = start_ms;
+    luma::core::SteadyMs next_sim_rec_ms = start_ms;
     uint32_t desk_seq = 0;
 
     while (g_stop_signal == 0) {
@@ -2040,12 +2340,19 @@ int main(int argc, char** argv) {
         // Tick spotlight_point ttl_ms lease auto-park
         (void)router.tick(now_ms);
 
-        // Periodic arm_state telemetry
+        // 5 FPS uniform 1280x720 SimDeskWorld HUD frame recording for mpph264enc archive
+        if (sim_world != nullptr && !opts.record_frames_dir.empty() && now_ms >= next_sim_rec_ms) {
+            next_sim_rec_ms = now_ms + 200;
+            (void)sim_world->renderGlobalJpeg(now_ms, /*record_if_enabled=*/true);
+        }
+
+        // Periodic arm_state telemetry (enriched with live SkillRegistry state & holding lock)
         if (now_ms >= next_arm_pub_ms) {
             next_arm_pub_ms = now_ms + opts.telemetry_period_ms;
             const auto arm_state = hw.pollArmState();
+            const auto skill_snap = skill_runtime.snapshot();
             const std::string json =
-                serializeArmStateJson(arm_state, !opts.execute, bridge->activeEpoch());
+                serializeArmStateJson(arm_state, !opts.execute, bridge->activeEpoch(), &skill_snap);
             luma::core::TelemetryEnvelope env{};
             env.key_expr = "luma/v3/telemetry/arm_state";
             env.qos = luma::core::TransportQos::kDropTelemetry;
@@ -2054,7 +2361,7 @@ int main(int argc, char** argv) {
             (void)bridge->publishTelemetry(env);
         }
 
-        // Periodic desk_objects telemetry (cached asynchronously by cam_thread_)
+        // Periodic desk_objects telemetry (SimDeskWorld HSV or cam_thread_ cache)
         if (now_ms >= next_vision_pub_ms) {
             next_vision_pub_ms = now_ms + opts.vision_period_ms;
             const auto items = hw.detectDeskObjects();
@@ -2070,12 +2377,16 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 
+    skill_stop.store(true, std::memory_order_release);
+    if (skill_thread.joinable()) {
+        skill_thread.join();
+    }
     if (discovery_responder) {
         discovery_responder->stop();
     }
     udp_loop.stop();
     bridge->close();
-    hw.safeTeardown();
+    hw.safeTeardown(skill_runtime.isHoldingObject());
     std::cout << "[SHUTDOWN] luma_v4_bridge stopped cleanly\n";
     return 0;
 }

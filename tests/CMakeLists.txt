@@ -55,6 +55,13 @@ luma_add_test(test_agent_harness cognition/test_agent_harness.cpp luma::cognitio
 luma_add_test(test_cloud_vlm_provider cognition/test_cloud_vlm_provider.cpp luma::cognition)
 luma_add_test(test_inproc_app app/test_inproc_app.cpp luma::app)
 luma_add_test(test_embodied_tool_router app/test_embodied_tool_router.cpp luma::app)
+luma_add_test(test_v4_bridge_skill_registry app/test_v4_bridge_skill_registry.cpp luma::app luma::sim)
+if(LUMA_BUILD_TOOLS)
+    target_compile_definitions(test_v4_bridge_skill_registry PRIVATE
+        LUMA_V4_BRIDGE_BIN="$<TARGET_FILE:luma_v4_bridge>"
+    )
+    add_dependencies(test_v4_bridge_skill_registry luma_v4_bridge)
+endif()
 luma_add_test(test_audio_daemon_doa app/test_audio_daemon_doa.cpp luma::app)
 luma_add_test(test_motion_watchdog app/test_motion_watchdog.cpp luma::app)
 
