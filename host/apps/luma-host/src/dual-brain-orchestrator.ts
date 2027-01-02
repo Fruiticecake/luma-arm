@@ -121,6 +121,7 @@ export class DualBrainOrchestrator extends EventEmitter {
   private readonly voiceName: string;
   private sinkAttachedToMemory = false;
   private started = false;
+  private latestPendingReviewTaskId = '';
 
   constructor(opts: DualBrainOrchestratorOptions) {
     super();
@@ -233,7 +234,11 @@ export class DualBrainOrchestrator extends EventEmitter {
 
     // 4. Voice review gate (sync, read_only: false)
     this.voiceHub.registerToolHandler('orch_review_action', async (args) => {
-      const task_id = String(args.task_id ?? '');
+      const rawId = String(args.task_id ?? '').trim();
+      const task_id =
+        !rawId || rawId === 'latest' || !rawId.startsWith('tsk_')
+          ? this.latestPendingReviewTaskId || rawId
+          : rawId;
       const decision = args.decision === 'reject' ? 'reject' : 'approve';
       const feedback = typeof args.feedback === 'string' ? args.feedback : undefined;
       return this.orchBridge.reviewAction({ task_id, decision, feedback });
@@ -347,8 +352,16 @@ export class DualBrainOrchestrator extends EventEmitter {
         });
       }
 
-      if (evt.status === 'review' && evt.spokenSummary) {
-        this.voiceHub.injectSystemNotification(this.profileGuard.redactText(evt.spokenSummary));
+      if (evt.status === 'review') {
+        this.latestPendingReviewTaskId = evt.taskId;
+        if (evt.spokenSummary) {
+          this.voiceHub.injectSystemNotification(this.profileGuard.redactText(evt.spokenSummary));
+        }
+      } else if (
+        (evt.status === 'done' || evt.status === 'todo' || evt.status === 'cancelled') &&
+        this.latestPendingReviewTaskId === evt.taskId
+      ) {
+        this.latestPendingReviewTaskId = '';
       }
     });
   }
@@ -367,18 +380,26 @@ export class DualBrainOrchestrator extends EventEmitter {
       return { l1Bytes };
     }
 
+    const toolRoutingGuide = [
+      '【具身与双脑工具调用准则】',
+      '1. 当用户询问桌面物品（如橙色瓶子、水瓶、蓝色瓶子、书）在哪里，或要求用灯光/聚光灯指出来时：必须先调用 query_desk_memory 查询物品坐标(x_mm,y_mm)，随后立即调用 spotlight_point 移动灯头指向该坐标。',
+      '2. 当用户要求在后台派发/创建任务、桌面安全巡检、安全检查、整理文档或后台执行任务时：必须立即调用 orch_dispatch(title, description, scope) 派单（若用户未指定 scope，默认填 "00_工作台/**"），严禁回答“暂时开不了”。',
+      '3. 当后台任务处于待审(review)状态，且用户口头表示“确认通过”、“同意归档”、“没问题放行”或“驳回修改”时：必须立即调用 orch_review_action(task_id, decision) 完成终审（若不确定 task_id 可传最新待审任务号或 "latest"）。',
+      '4. 当用户要求开灯、关灯、点头、休眠归位或停下时：调用 express_state 或 run_skill。',
+    ].join('\n');
+
     const sessionInfo = await this.voiceHub.connect({
       persona: {
         name: '露玛',
         aliases: ['Luma', '露玛助手'],
         prompt: '你是桌面具身智能工作搭档露玛，说话简洁自然、零鸡汤，像清醒的工程搭档。',
       },
-      instructions: l1Summary,
+      instructions: `${toolRoutingGuide}\n\n${l1Summary}`,
       tools: LUMA_MOSS_TOOLS,
       voiceName: this.voiceName,
       replyLanguage: 'zh',
       timeZone: 'Asia/Shanghai',
-      idleTimeoutS: 30,
+      idleTimeoutS: 180,
     });
 
     return { l1Bytes, sessionInfo };

@@ -4,3 +4,4 @@ export * from './playback-ack.js';
 export * from './moss-live-provider.js';
 export * from './cascaded-provider.js';
 export * from './voice-hub-controller.js';
+export * from './pcm-resampler.js';

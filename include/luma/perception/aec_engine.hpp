@@ -99,6 +99,14 @@ public:
             });
     }
 
+    // Requests an immediate echo-state reset on barge-in flush (thread-safe).
+    virtual void requestReset() noexcept {}
+
+    // Forces double-talk gate open for `subframes_10ms` (e.g. on hardware DOA wake-word hit).
+    virtual void forceDoubleTalkOpen(uint32_t subframes_10ms) noexcept {
+        (void)subframes_10ms;
+    }
+
     virtual const char* backendName() const noexcept = 0;
 };
 
@@ -114,6 +122,7 @@ public:
     core::Status process10ms(const int16_t* near_10ms,
                              int16_t* out_clean_10ms,
                              std::size_t samples) override;
+    void requestReset() noexcept override { reset_requested_.store(true, std::memory_order_release); }
     const char* backendName() const noexcept override { return "passthrough"; }
 
     uint64_t subFramesProcessed() const noexcept { return subframes_processed_; }
@@ -121,7 +130,75 @@ public:
 private:
     FarEndReferenceRing ref_ring_;
     int16_t scratch_ref_[kAecSubFrameSamples10ms] = {};
+    std::atomic<bool> reset_requested_{false};
     uint64_t subframes_processed_ = 0;
+};
+
+struct EchoGuardConfig {
+    // Sliding delay window covering ALSA playback DMA + air travel + R1 UAC (32 * 10ms = 320ms).
+    std::size_t delay_window_subframes = 32U;
+    // Reverberation tail hold after last active far-end playback sub-frame (28 * 10ms = 280ms).
+    uint32_t tail_hold_subframes = 28U;
+    // Minimum RMS on far-end playback to consider speaker active.
+    float active_far_rms_threshold = 45.0f;
+    // Floor echo ceiling while speaker tail is active.
+    float min_echo_floor_rms = 120.0f;
+    // Initial speaker -> mic acoustic coupling estimate and safety margin.
+    float initial_coupling = 0.55f;
+    float echo_margin_ratio = 2.0f;
+    // Barge-in punch-through requirements when speaker is actively playing.
+    float min_barge_in_rms = 1600.0f;
+    float barge_in_over_echo_ratio = 2.2f;
+    uint32_t barge_in_confirm_subframes = 3U;
+    uint32_t double_talk_hold_subframes = 75U;  // 750ms hold once barge-in confirmed
+};
+
+struct EchoGuardStats {
+    uint64_t passthrough_subframes = 0;
+    uint64_t suppressed_subframes = 0;
+    uint64_t double_talk_subframes = 0;
+    float estimated_coupling = 0.0f;
+};
+
+/**
+ * @brief Zero-dependency C++17 reference-envelope echo suppressor & double-talk gate.
+ *        Prevents loudspeaker self-barge-in on MOSS-Live when Sonora AEC3 binary is absent,
+ *        while passing user speech 100% unmodified during silence and punching through on
+ *        louder close-talk speech or R1 hardware wake-word events.
+ */
+class EchoGuardAecEngine final : public IAecEngine {
+public:
+    explicit EchoGuardAecEngine(EchoGuardConfig cfg = {},
+                                std::size_t ref_capacity_samples = 16000U);
+
+    void pushFarEndReference(const int16_t* samples, std::size_t count) noexcept override;
+    core::Status process10ms(const int16_t* near_10ms,
+                             int16_t* out_clean_10ms,
+                             std::size_t samples) override;
+    void requestReset() noexcept override;
+    void forceDoubleTalkOpen(uint32_t subframes_10ms) noexcept override;
+    const char* backendName() const noexcept override { return "echo-guard"; }
+
+    EchoGuardStats stats() const noexcept;
+
+private:
+    EchoGuardConfig cfg_;
+    FarEndReferenceRing ref_ring_;
+    int16_t scratch_ref_[kAecSubFrameSamples10ms] = {};
+    std::vector<float> far_rms_history_;
+    std::size_t history_cursor_ = 0;
+    uint32_t tail_hold_remaining_ = 0;
+    uint32_t consecutive_barge_candidates_ = 0;
+    uint32_t double_talk_hold_remaining_ = 0;
+    float estimated_coupling_ = 0.55f;
+
+    std::atomic<bool> reset_requested_{false};
+    std::atomic<uint32_t> forced_open_request_{0};
+
+    std::atomic<uint64_t> passthrough_subframes_{0};
+    std::atomic<uint64_t> suppressed_subframes_{0};
+    std::atomic<uint64_t> double_talk_subframes_{0};
+    std::atomic<float> published_coupling_{0.55f};
 };
 
 #ifdef LUMA_HAS_SONORA_AEC3

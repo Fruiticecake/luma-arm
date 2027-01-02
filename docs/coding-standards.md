@@ -18,6 +18,7 @@
 | `CS-008` | 外设 HAL 与传感预热 | **串口全标准波特率映射 + 开关执行器幂等去重 + MIPI 3A 有界预热丢帧 + 伺服极性真机闭环标定** | Day 5 LCUS-1 继电器 + IMX415 + 俯拍伺服真机收口 |
 | `CS-009` | 全双工音频与半双工门控 | **ALSA 采放状态机自恢复 + 硬件路由 `snd_ctl` 自保持 + 持续排空型半双工静音门控与 KWS 流全量重置** | Stage 3 离线 `sherpa-onnx` KWS 唤醒/打断与防自激联调 |
 | `CS-010` | 多进程看门狗与零拷贝韧性 | **看门狗故障域分级 + `active_fd` 防错杀 + SHM `writer_pid` 双保险重挂 + 跨进程 `flock` 防 `SIGKILL` 死锁 + `posix_spawn` 测多进程** | Stage 2.5 四进程拆分与 `kill -9`/`SIGSTOP` 实证 |
+| `CS-011` | 实时音频与端云桥接 | **20ms 音频环与百毫秒机电/相机 I/O 异步硬隔离；无锁参考环防外放自打断；单调漂移补偿节拍器驱动真实尾片回执** | V4 Step 1 聆构 R1 UDP 音频桥与 `MOSS-Live` 端云控臂闭环 (`#34`) |
 
 ---
 
@@ -149,3 +150,24 @@
   3. **内核自动释放的跨进程 `flock` 锁**（[I2cBusLock](../include/luma/hal/i2c_bus_lock.hpp)）：用 `flock(LOCK_EX | LOCK_NB)` 限时串行保护共享 `/dev/i2c-7`，持锁进程被 `kill -9` 时内核自动关闭 fd 释放锁，零死锁风险；
   4. **多线程测试驱动严禁 `fork()`**：多进程故障注入测试（[test_multiprocess_watchdog.cpp](../tests/app/test_multiprocess_watchdog.cpp)）统一使用 `posix_spawn` 拉起独立二进制，完美兼容 `TSan`/`ASan+UBSan`。
 - **权衡代价**：`braind` 锁存与 SHM 重挂会带来极短暂的重启握手与丢帧窗口（毫秒级），换取物理防错杀确定性与跨进程故障彻底隔离。
+
+---
+
+### `CS-011`｜20ms 实时音频环与慢速机电/视觉 I/O 硬隔离、参考包络防自打断及漂移补偿尾片回执
+
+- **背景与实踩痛点**：
+  1. **20ms 音频线程被百毫秒级串口/相机 I/O 饿死与 USB Hub 退化**：在端云全双工桥接进程（[luma_v4_bridge.cpp](../tools/luma_v4_bridge.cpp)）中，`20ms`（50Hz）ALSA 采放与 `:17448` UDP 音频环同 `900ms` NexArm `0x0B` 串口闭环读回、冷开 UVC 抓拍（`2.3–5.6s`）并存。若在 DOA 唤醒回调或离线急停路径上直接同步调硬件，ALSA 缓冲区会立刻欠载/溢出（`XRUN`）；同时异常 USB UVC 与 UAC 声卡、CH340 串口挤在同一 USB 2.0 Hub 会诱发 `EHCI 480M → OHCI 12M` 降级与丢包；
+  2. **无硬件 AEC 下的全双工云端 VAD 自打断（Self-Barge-In）与无刹车急停风险**：云端全双工语音模型（`MOSS-Live`）在服务端持续运行 VAD，板端外放 TTS 若原样回采上行会触发云端自打断（`response.audio.stop`）；而本地离线急停（`"停下来"`）若粗暴切断无物理刹车舵机力矩，会导致悬臂重力跌落（`ISS-015`）或被未取消的 `spotlight_point` 租约反向覆盖；
+  3. **跨 OS 定时器负漂移与“收到即回执”流控失步**：Node.js 朴素链式 `setTimeout(fn, 20)` 受 Windows `~15.6ms` 时钟粒度与事件循环延迟影响会产生累积负漂移（实际低于 50Hz）；若主机收到云端 `24kHz` 音频块立刻发送 `playback.chunk.completed` 而非等板端真实播完，用户打断时服务端记录的 `playedAudioMs` 会远超真实物理播放进度。
+- **标准写法**：
+  1. **快慢线程异步硬隔离 + MIPI 旁路缓存 + 防跌落急停**（[luma_v4_bridge.cpp](../tools/luma_v4_bridge.cpp)、[embodied_tool_router.cpp](../src/app/embodied_tool_router.cpp)）：
+     - `20ms` 音频线程严禁触碰 `hw_mu_` 或阻塞式串口/V4L2 I/O；DOA 转向投递至有界队列 `AsyncActionWorker`（容量上限 4 防积压），离线急停以 `high_priority=true` 清队抢占、调用 `cancelSpotlightLease()` 并执行**关灯 + 平滑归位低力矩停泊位**（严禁高空卸力）；
+     - 全局视觉优先走零 USB Hub 占用的 MIPI CSI `/dev/video62` 独立 `cam_thread_` 持续缓存最新帧，使全局 `snap_camera` 脱离 `hw_mu_` 变为 `<2ms` 内存克隆编码，腕眼 UVC 抓拍严格遵守 `DualCameraMux`；
+     - USB UAC 采集循环对非整除 period（`~213` 帧 vs `320` 帧）实施短步进拼帧（容忍 `-EAGAIN` 残片而非半帧补零），并在连续 8 次超时后自动 `close()/open()` 自愈句柄。
+  2. **无锁 SPSC 参考环 + `2 × 10ms` 子帧契约 + 双讲破门门控**（[aec_engine.hpp](../include/luma/perception/aec_engine.hpp)、[aec_engine.cpp](../src/perception/aec_engine.cpp)）：
+     - 播音线程经无锁 SPSC `FarEndReferenceRing`（`acquire/release` 内存序，欠载零填充）向采集线程传递远端参考样本，统一强制 `process20msAsTwo10ms`（`160` 样本 @ `16kHz`）以兼容 `sonora-ffi` AEC3 与零依赖 `EchoGuardAecEngine`；
+     - `EchoGuardAecEngine` 在喇叭静默期保持 100% 比特直通，播音及 `280ms` 尾音期内压零回声并在无双讲窗口自适应更新声学耦合系数，遇到近场高声压抢话（`2.2×` 预期回声）或 R1 硬件唤醒（`forceDoubleTalkOpen`）立即开窗放行；收到 `barge_in_flush` 时 `<20ms` 同步执行 `AdaptiveJitterBuffer::flush()` + `ALSA drop()` + `aec->requestReset()`。
+  3. **单调时钟漂移补偿节拍器 + 尾片绑定真实播放回执**（[udp-audio-endpoint.ts](../host/apps/luma-host/src/udp-audio-endpoint.ts)、[moss-live-provider.ts](../host/packages/voice-hub/src/moss-live-provider.ts)）：
+     - 上下行 `20ms` 节拍器均以单调时钟锚点 `nextTickAt += 20` 驱动有界追赶循环（`steps < 4`，滞后超 `80ms` 自动重锚防突发洪泛）；
+     - 云端 `24kHz` 音频经盒式抗混叠重采样为 `16kHz` 并切分为 `640B`（`20ms`）分片后，仅在**最后一个分片**挂载 `completedChunk` 元数据，待该尾片按真实 `20ms` 节拍发往板端声卡时才触发 `markNextChunkPlayed()` 回执 `playback.chunk.completed`。
+- **权衡代价**：`EchoGuardAecEngine` 属于参考包络门控型回声抑制，在扬声器大音量播报瞬间需用户提高近讲音量（`>2.2×` 耦合回声）或喊唤醒词破门，无法像完整频域线性自适应滤波 AEC3 那样无损分离同音量轻声叠话；`stage-ptt` 门控常驻 `160ms`（8 帧）前导环占用约 `5 KB` 内存，换取零外部二进制依赖下的绝对零自打断、`<20ms` 确定性打断排空与全平台三矩阵 100% 可测。

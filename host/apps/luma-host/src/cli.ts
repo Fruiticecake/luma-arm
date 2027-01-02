@@ -14,9 +14,12 @@ import {
   LumaClientEmbodiedSink,
   TCP_BRIDGE_DEFAULT_PORT,
   TcpJsonLineBridgeAdapter,
+  UdpAudioSocket,
 } from '@luma/luma-client';
 import { StageConsoleServer } from '@luma/stage-console';
+import { AudioRouter } from '@luma/voice-hub';
 import { loadEnvLocal } from './env-loader.js';
+import { UdpAudioBridgeEndpoint } from './udp-audio-endpoint.js';
 import {
   DualBrainOrchestrator,
   DryRunEmbodiedSink,
@@ -54,7 +57,14 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const profileArg = (parseArg(args, '--profile') ?? process.env.LUMA_PROFILE ?? 'stage-demo') as RuntimeProfile;
   const workspaceArg = parseArg(args, '--workspace') ?? process.env.LUMA_HOME_WORKSPACE;
-  const audioArg = (parseArg(args, '--audio') ?? process.env.LUMA_AUDIO_MODE ?? 'stage-headset') as AudioSourceMode;
+  const audioArg = (parseArg(args, '--audio') ??
+    process.env.LUMA_AUDIO_MODE ??
+    (profileArg === 'stage-demo' ? 'stage-ptt' : 'embodied-farfield')) as AudioSourceMode;
+  const wakeWindowMs = parseIntArg(
+    parseArg(args, '--wake-window-ms') ?? process.env.LUMA_WAKE_WINDOW_MS,
+    15000,
+    '--wake-window-ms',
+  );
   const bridgeMode = parseBridgeMode(parseArg(args, '--bridge') ?? process.env.LUMA_BRIDGE_MODE);
   const boardIp = parseArg(args, '--board-ip') ?? process.env.LUMA_BOARD_IP;
   const bridgePort = parseIntArg(
@@ -75,7 +85,9 @@ async function main(): Promise<void> {
   const demoWorkspacePath = path.join(repoRoot, 'examples', 'demo-workspace');
 
   let lumaClient: LumaBridgeClient | undefined;
+  let udpAudioEndpoint: UdpAudioBridgeEndpoint | undefined;
   let embodiedSink: EmbodiedActionSink = new DryRunEmbodiedSink();
+  const audioRouter = new AudioRouter({ initialMode: audioArg });
 
   if (bridgeMode === 'tcp') {
     if (!boardIp || !boardIp.trim()) {
@@ -85,6 +97,26 @@ async function main(): Promise<void> {
     lumaClient = new LumaBridgeClient({ adapter });
     await lumaClient.connect();
     embodiedSink = new LumaClientEmbodiedSink(lumaClient);
+
+    if (!dryRun) {
+      const udpSocket = new UdpAudioSocket({
+        localHost: '0.0.0.0',
+        localPort: 0,
+        remoteHost: boardIp.trim(),
+        remotePort: udpAudioPort,
+      });
+      udpAudioEndpoint = new UdpAudioBridgeEndpoint({
+        udpSocket,
+        audioRouter,
+      });
+      await udpAudioEndpoint.start();
+      audioRouter.setSource('embodied-farfield', udpAudioEndpoint);
+      audioRouter.setSink('embodied-farfield', udpAudioEndpoint);
+      audioRouter.setSource('stage-ptt', udpAudioEndpoint);
+      audioRouter.setSink('stage-ptt', udpAudioEndpoint);
+      audioRouter.setSource('stage-headset', udpAudioEndpoint);
+      audioRouter.setSink('stage-headset', udpAudioEndpoint);
+    }
   } else if (bridgeMode === 'zenoh') {
     const targetIp = boardIp?.trim() || 'luma-arm.local';
     const sidecarCfg = buildZenohdSidecarConfig({
@@ -103,6 +135,7 @@ async function main(): Promise<void> {
   let stageConsole: StageConsoleServer | undefined;
   let consoleUrl: string | undefined;
   let unsubTelemetry: (() => void) | undefined;
+  const orchestratorHolder: { current?: DualBrainOrchestrator } = {};
 
   if (consolePort !== undefined) {
     flightRecorder = new FlightRecorder({
@@ -111,6 +144,15 @@ async function main(): Promise<void> {
     stageConsole = new StageConsoleServer({
       port: consolePort,
       recorder: flightRecorder,
+      onControlCommand: (cmd) => {
+        const orch = orchestratorHolder.current;
+        if (!orch) return;
+        if (cmd.action === 'set_audio_mode' && cmd.mode) {
+          orch.voiceHub.switchAudioMode(cmd.mode);
+        } else if (cmd.action === 'set_ptt' && typeof cmd.pressed === 'boolean') {
+          orch.voiceHub.setPttPressed(cmd.pressed);
+        }
+      },
     });
     const info = await stageConsole.start();
     consoleUrl = info.url;
@@ -122,6 +164,7 @@ async function main(): Promise<void> {
     demoWorkspacePath,
     redactHomePath: profileArg === 'stage-demo' ? process.env.LUMA_HOME_WORKSPACE : undefined,
     audioMode: audioArg,
+    audioRouter,
     mossApiKey: process.env.MOSS_API_KEY,
     voiceName: process.env.MOSS_VOICE_NAME,
     dryRun,
@@ -129,8 +172,9 @@ async function main(): Promise<void> {
     flightRecorder,
     stageConsole,
   });
+  orchestratorHolder.current = orchestrator;
 
-  if (lumaClient && (flightRecorder || stageConsole)) {
+  if (lumaClient) {
     const decoder = new TextDecoder();
     unsubTelemetry = lumaClient.subscribeTelemetry(ZENOH_KEYS.telemetryAll, (pkt) => {
       let data: Record<string, unknown> = {};
@@ -138,6 +182,14 @@ async function main(): Promise<void> {
         data = JSON.parse(decoder.decode(pkt.payload)) as Record<string, unknown>;
       } catch {
         data = { raw: decoder.decode(pkt.payload) };
+      }
+      // Auto-open wake window in stage-ptt mode when ListenGo R1 detects "你好露玛"!
+      if (
+        pkt.keyExpr === ZENOH_KEYS.audio &&
+        data.event === 'doa_wakeup' &&
+        wakeWindowMs > 0
+      ) {
+        audioRouter.openWakeWindow(wakeWindowMs);
       }
       flightRecorder?.record('telemetry', data, { tsMs: pkt.timestampMs, key: pkt.keyExpr });
       stageConsole?.broadcast({
@@ -164,6 +216,9 @@ async function main(): Promise<void> {
   const cleanup = async () => {
     unsubTelemetry?.();
     await orchestrator.stop();
+    if (udpAudioEndpoint) {
+      await udpAudioEndpoint.stop().catch(() => {});
+    }
     if (lumaClient) {
       await lumaClient.disconnect().catch(() => {});
     }

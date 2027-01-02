@@ -4,16 +4,24 @@ import type { DualBrainEvent } from '@luma/contracts';
 import type { FlightRecorder } from '@luma/flight-recorder';
 import { renderStageConsoleHtml } from './render-html.js';
 
+export interface StageConsoleControlCommand {
+  action: 'set_audio_mode' | 'set_ptt';
+  mode?: 'embodied-farfield' | 'stage-headset' | 'stage-ptt';
+  pressed?: boolean;
+}
+
 export interface StageConsoleServerOptions {
   port?: number;
   host?: string;
   recorder?: FlightRecorder;
+  onControlCommand?: (cmd: StageConsoleControlCommand) => void;
 }
 
 export class StageConsoleServer {
   private readonly host: string;
   private readonly port: number;
   private readonly recorder?: FlightRecorder;
+  private readonly onControlCommand?: (cmd: StageConsoleControlCommand) => void;
   private readonly server: http.Server;
   private readonly wss: WebSocketServer;
   private readonly clients = new Set<WebSocket>();
@@ -22,6 +30,7 @@ export class StageConsoleServer {
     this.host = opts.host ?? '127.0.0.1';
     this.port = opts.port ?? 0;
     this.recorder = opts.recorder;
+    this.onControlCommand = opts.onControlCommand;
 
     this.server = http.createServer((req, res) => {
       const urlPath = (req.url ?? '/').split('?')[0];
@@ -56,6 +65,18 @@ export class StageConsoleServer {
     this.wss = new WebSocketServer({ server: this.server, path: '/ws' });
     this.wss.on('connection', (ws) => {
       this.clients.add(ws);
+      ws.on('message', (raw) => {
+        if (!this.onControlCommand) return;
+        try {
+          const text = typeof raw === 'string' ? raw : raw.toString('utf8');
+          const parsed = JSON.parse(text) as StageConsoleControlCommand;
+          if (parsed && (parsed.action === 'set_audio_mode' || parsed.action === 'set_ptt')) {
+            this.onControlCommand(parsed);
+          }
+        } catch {
+          // Ignore malformed browser frames.
+        }
+      });
       ws.on('close', () => this.clients.delete(ws));
     });
   }

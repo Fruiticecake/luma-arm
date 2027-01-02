@@ -18,7 +18,8 @@
     "test": "vitest run",
     "start:demo": "tsx apps/luma-host/src/cli.ts --profile stage-demo",
     "smoke:moss": "tsx apps/luma-host/src/smoke-moss.ts",
-    "verify:board": "tsx apps/luma-host/src/verify-board.ts"
+    "verify:board": "tsx apps/luma-host/src/verify-board.ts",
+    "verify:live-voice": "tsx apps/luma-host/src/verify-live-voice.ts"
   },
   "devDependencies": {
     "@eslint/js": "^9.22.0",

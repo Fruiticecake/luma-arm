@@ -64,6 +64,39 @@ int main() {
     assert(jb.bufferedFrames() == 0U);
     assert(!jb.popNext(popped));
 
+    // 4. EchoGuardAecEngine: bit-exact passthrough on silence, echo suppression on single-talk
+    //    speaker playback, and double-talk punch-through on loud barge-in or hardware DOA wake.
+    EchoGuardConfig eg_cfg{};
+    eg_cfg.barge_in_confirm_subframes = 2U;
+    EchoGuardAecEngine eg(eg_cfg);
+
+    std::vector<int16_t> quiet_speech(320U, 650);
+    std::vector<int16_t> eg_out(320U, 0);
+    assert(eg.process20ms(quiet_speech.data(), eg_out.data(), 320U).ok());
+    assert(eg_out[0] == 650 && eg_out[319] == 650);
+    assert(eg.stats().passthrough_subframes == 2U);
+
+    // Speaker plays loud far-end audio (RMS=2000), mic hears attenuated echo (RMS=900) -> zeroed!
+    std::vector<int16_t> far_loud(320U, 2000);
+    std::vector<int16_t> near_echo(320U, 900);
+    eg.pushFarEndReference(far_loud.data(), far_loud.size());
+    assert(eg.process20ms(near_echo.data(), eg_out.data(), 320U).ok());
+    assert(eg_out[0] == 0 && eg_out[319] == 0);
+    assert(eg.stats().suppressed_subframes == 2U);
+
+    // Near-end user barges in loudly (RMS=5500 > 2.2 * expected_echo) -> punches through!
+    std::vector<int16_t> near_barge(320U, 5500);
+    eg.pushFarEndReference(far_loud.data(), far_loud.size());
+    assert(eg.process20ms(near_barge.data(), eg_out.data(), 320U).ok());
+    assert(eg_out[160] == 5500 && eg_out[319] == 5500);
+    assert(eg.stats().double_talk_subframes >= 1U);
+
+    // requestReset() clears speaker tail so next quiet speech passes immediately
+    eg.requestReset();
+    std::fill(eg_out.begin(), eg_out.end(), 0);
+    assert(eg.process20ms(quiet_speech.data(), eg_out.data(), 320U).ok());
+    assert(eg_out[0] == 650);
+
     std::cout << "test_aec_and_jitter_buffer PASSED\n";
     return 0;
 }

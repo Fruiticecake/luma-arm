@@ -1,7 +1,11 @@
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
 import { validateMossTools } from '@luma/contracts';
-import { ZERO_SILENCE_FRAME_20MS, type AudioRouter } from './audio-router.js';
+import {
+  ZERO_SILENCE_FRAME_20MS,
+  type AudioRouter,
+  type DownlinkChunkMeta,
+} from './audio-router.js';
 import { PlaybackAckController, type AudioContextFrame } from './playback-ack.js';
 import type {
   IVoiceSessionProvider,
@@ -67,6 +71,13 @@ export class MossLiveVoiceProvider extends EventEmitter implements IVoiceSession
   private readonly ackController: PlaybackAckController;
   private readonly seenCallIds: string[] = [];
   private readonly seenCallIdSet = new Set<string>();
+  private readonly pendingToolCallOutputs = new Set<string>();
+  private readonly systemNotifications: string[] = [];
+  private readonly lastUserTranscriptByTurn = new Map<string, string>();
+  private readonly latestAssistantTextByRun = new Map<string, string>();
+  private readonly emittedAssistantRuns = new Set<string>();
+  private lastActiveRunId = '';
+  private lastActiveTurnId = '1';
   private readonly actionWaiters = new Map<
     string,
     Array<{ resolve: (msg: MossEnvelope) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>
@@ -78,6 +89,7 @@ export class MossLiveVoiceProvider extends EventEmitter implements IVoiceSession
   private rotateTimer: NodeJS.Timeout | null = null;
   private rotating = false;
   private activeRotation: Promise<VoiceSessionInfo | null> | null = null;
+  private readonly onRouterChunkPlayed?: (meta: DownlinkChunkMeta) => void;
 
   constructor(opts: MossLiveVoiceProviderOptions) {
     super();
@@ -102,6 +114,15 @@ export class MossLiveVoiceProvider extends EventEmitter implements IVoiceSession
     this.ackController = new PlaybackAckController((pkt) => {
       this.sendJson(pkt);
     }, this.outputSampleRate);
+
+    if (this.audioRouter && !this.autoAckChunks) {
+      this.onRouterChunkPlayed = (meta: DownlinkChunkMeta) => {
+        if (this.connected && !this.closing) {
+          this.reportChunkPlaybackCompleted(meta.runId, meta.turnId, meta.chunkId, meta.durationMs);
+        }
+      };
+      this.audioRouter.on('chunk_played', this.onRouterChunkPlayed);
+    }
   }
 
   public get isConnected(): boolean {
@@ -267,7 +288,7 @@ export class MossLiveVoiceProvider extends EventEmitter implements IVoiceSession
         reply_language: replyLang,
         persona: config.persona,
         instructions: config.instructions,
-        idle_timeout_s: config.idleTimeoutS ?? 30,
+        idle_timeout_s: config.idleTimeoutS ?? 180,
         wake_policy: { type: 'speech' },
         tools: config.tools,
       },
@@ -294,16 +315,25 @@ export class MossLiveVoiceProvider extends EventEmitter implements IVoiceSession
     this.stopBackgroundLoops();
 
     // Drift-compensated 20ms uplink frame pacer (always sends 640B S16LE, silence when idle).
+    // Uses a bounded catch-up loop so Windows ~15.6ms timer quantum never falls behind 50Hz ALSA.
     this.nextUplinkAt = performance.now() + this.uplinkIntervalMs;
     const tickUplink = () => {
       if (!this.connected || this.closing || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
         return;
       }
-      const frame = this.audioRouter ? this.audioRouter.readUplinkFrame20ms() : ZERO_SILENCE_FRAME_20MS;
-      this.sendUplinkPcm20ms(frame);
+      const now = performance.now();
+      let steps = 0;
+      do {
+        const frame = this.audioRouter ? this.audioRouter.readUplinkFrame20ms() : ZERO_SILENCE_FRAME_20MS;
+        this.sendUplinkPcm20ms(frame);
+        this.nextUplinkAt += this.uplinkIntervalMs;
+        steps += 1;
+      } while (this.nextUplinkAt <= now && steps < 4);
 
-      this.nextUplinkAt += this.uplinkIntervalMs;
-      const delay = Math.max(1, this.nextUplinkAt - performance.now());
+      if (now - this.nextUplinkAt > this.uplinkIntervalMs * 4) {
+        this.nextUplinkAt = now + this.uplinkIntervalMs;
+      }
+      const delay = Math.max(2, this.nextUplinkAt - performance.now());
       this.uplinkTimer = setTimeout(tickUplink, delay);
       this.uplinkTimer.unref?.();
     };
@@ -405,6 +435,13 @@ export class MossLiveVoiceProvider extends EventEmitter implements IVoiceSession
 
   public submitToolResult(callId: string, output: unknown): void {
     const serialized = typeof output === 'string' ? output : JSON.stringify(output);
+    if (callId) {
+      this.pendingToolCallOutputs.add(callId);
+      if (this.pendingToolCallOutputs.size > this.maxSeenCallIds) {
+        const first = this.pendingToolCallOutputs.values().next().value;
+        if (first !== undefined) this.pendingToolCallOutputs.delete(first);
+      }
+    }
     this.sendJson({
       action: 'conversation.item.create',
       item: {
@@ -416,12 +453,36 @@ export class MossLiveVoiceProvider extends EventEmitter implements IVoiceSession
   }
 
   public injectSystemNotification(text: string): void {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    this.systemNotifications.push(trimmed);
+    if (this.systemNotifications.length > 6) {
+      this.systemNotifications.shift();
+    }
+    const baseInstructions = this.lastConfig?.instructions ?? '';
+    const mergedInstructions = [
+      baseInstructions,
+      '',
+      '【后台编排器实时状态通知】',
+      ...this.systemNotifications.map((n, idx) => `${idx + 1}. ${n}`),
+    ]
+      .join('\n')
+      .slice(0, 15500);
+
+    const replyLang =
+      (this.lastConfig?.replyLanguage ?? 'zh').toLowerCase() === 'zh-cn'
+        ? 'zh'
+        : (this.lastConfig?.replyLanguage ?? 'zh');
+
     this.sendJson({
-      action: 'conversation.item.create',
-      item: {
-        type: 'message',
-        role: 'system',
-        content: [{ type: 'input_text', text }],
+      action: 'session.update',
+      session: {
+        reply_language: replyLang,
+        persona: this.lastConfig?.persona,
+        instructions: mergedInstructions,
+        idle_timeout_s: this.lastConfig?.idleTimeoutS ?? 180,
+        wake_policy: { type: 'speech' },
+        tools: this.lastConfig?.tools,
       },
     });
   }
@@ -458,11 +519,17 @@ export class MossLiveVoiceProvider extends EventEmitter implements IVoiceSession
     });
   }
 
-  public flushPlayback(reason = 'barge_in'): VoiceBargeInEvent | null {
+  public flushPlayback(
+    reason = 'barge_in',
+    serverRunId?: string,
+    serverTurnId?: string,
+  ): VoiceBargeInEvent | null {
     const flushed = this.audioRouter?.flushPlayback();
+    const resolvedRunId = serverRunId || flushed?.runId || this.lastActiveRunId || undefined;
+    const resolvedTurnId = serverTurnId || flushed?.turnId || this.lastActiveTurnId || undefined;
     const acked = this.ackController.onPlaybackStopped(
-      flushed?.runId,
-      flushed?.turnId,
+      resolvedRunId,
+      resolvedTurnId,
       flushed?.playedAudioMs,
       reason,
     );
@@ -481,6 +548,9 @@ export class MossLiveVoiceProvider extends EventEmitter implements IVoiceSession
     this.closing = true;
     this.stopBackgroundLoops();
     this.connected = false;
+    if (this.audioRouter && this.onRouterChunkPlayed) {
+      this.audioRouter.off('chunk_played', this.onRouterChunkPlayed);
+    }
 
     if (this.activeRotation) {
       await this.activeRotation.catch(() => null);
@@ -495,6 +565,11 @@ export class MossLiveVoiceProvider extends EventEmitter implements IVoiceSession
     }
     this.teardownSocketOnly();
     this.ackController.reset();
+    this.pendingToolCallOutputs.clear();
+    this.systemNotifications.length = 0;
+    this.lastUserTranscriptByTurn.clear();
+    this.latestAssistantTextByRun.clear();
+    this.emittedAssistantRuns.clear();
   }
 
   private teardownSocketOnly(): void {
@@ -608,6 +683,14 @@ export class MossLiveVoiceProvider extends EventEmitter implements IVoiceSession
     }
 
     switch (action) {
+      case 'response.created':
+      case 'response.audio.started': {
+        const payload = (msg.data ?? msg) as Record<string, unknown>;
+        if (payload.run_id) this.lastActiveRunId = String(payload.run_id);
+        if (payload.turn_id) this.lastActiveTurnId = String(payload.turn_id);
+        break;
+      }
+
       case 'input.speech.started':
         // CRITICAL: UI waveform indicator ONLY — NEVER flush playback here!
         this.emit('speech_started');
@@ -616,6 +699,8 @@ export class MossLiveVoiceProvider extends EventEmitter implements IVoiceSession
       case 'response.audio.context': {
         const payload = (msg.data ?? msg) as unknown as AudioContextFrame;
         if (payload.run_id && payload.turn_id && payload.chunk_id) {
+          this.lastActiveRunId = String(payload.run_id);
+          this.lastActiveTurnId = String(payload.turn_id);
           this.ackController.onAudioContext({
             run_id: String(payload.run_id),
             turn_id: String(payload.turn_id),
@@ -629,39 +714,115 @@ export class MossLiveVoiceProvider extends EventEmitter implements IVoiceSession
 
       case 'response.audio.done': {
         const payload = (msg.data ?? msg) as Record<string, unknown>;
-        const runId = String(payload.run_id ?? '');
-        const turnId = String(payload.turn_id ?? '');
+        const runId = String(payload.run_id ?? this.lastActiveRunId);
+        const turnId = String(payload.turn_id ?? this.lastActiveTurnId);
         this.ackController.onAudioDone(runId, turnId);
         this.emit('audio_done', { runId, turnId });
         break;
       }
 
+      case 'response.done': {
+        const payload = (msg.data ?? msg) as Record<string, unknown>;
+        const resp = (payload.response ?? {}) as Record<string, unknown>;
+        const runId = String(resp.id ?? payload.run_id ?? this.lastActiveRunId);
+        const turnId = String(payload.turn_id ?? this.lastActiveTurnId);
+
+        const finalOutText = this.latestAssistantTextByRun.get(runId);
+        if (finalOutText && !this.emittedAssistantRuns.has(runId)) {
+          this.emittedAssistantRuns.add(runId);
+          this.emit('transcript', { role: 'assistant', text: finalOutText });
+        }
+
+        // Inspect response.output for any function_call entries not yet emitted.
+        if (Array.isArray(resp.output)) {
+          for (const entry of resp.output) {
+            if (entry && typeof entry === 'object') {
+              const fc = entry as Record<string, unknown>;
+              if (fc.type === 'function_call') {
+                this.emitFunctionCallPayload(fc);
+              }
+            }
+          }
+        }
+
+        // MOSS-Live production gateway terminates audio turns with `response.done`
+        // rather than `response.audio.done`; mark finished so `playback.completed` drains!
+        if (runId) {
+          this.ackController.onAudioDone(runId, turnId);
+          this.emit('audio_done', { runId, turnId });
+        }
+        break;
+      }
+
+      case 'conversation.item.created': {
+        // Official MOSS-Live tool-continuation contract (per PublicSession):
+        // once `function_call_output` item creation is acknowledged, trigger `response.create`
+        // scoped to `call_ids: [call_id]` so the model speaks/chains the next tool call.
+        const payload = (msg.data ?? msg) as Record<string, unknown>;
+        const item = (payload.item ?? {}) as Record<string, unknown>;
+        const callId = typeof item.call_id === 'string' ? item.call_id : '';
+        if (callId && this.pendingToolCallOutputs.has(callId)) {
+          this.pendingToolCallOutputs.delete(callId);
+          this.sendJson({
+            action: 'response.create',
+            response: { call_ids: [callId] },
+          });
+        }
+        break;
+      }
+
       case 'response.audio.stop': {
-        // Semantic barge-in confirmed by server — flush playback immediately (< 20ms).
-        this.flushPlayback('barge_in');
+        // Semantic barge-in confirmed by server — flush playback immediately (< 20ms)
+        // and ALWAYS pass server run_id/turn_id so `playback.stopped` never drops when chunk 1 hasn't arrived yet!
+        const payload = (msg.data ?? msg) as Record<string, unknown>;
+        const stopRunId = payload.run_id ? String(payload.run_id) : undefined;
+        const stopTurnId = payload.turn_id ? String(payload.turn_id) : undefined;
+        const stopReason = typeof payload.reason === 'string' && payload.reason ? payload.reason : 'barge_in';
+        this.flushPlayback(stopReason, stopRunId, stopTurnId);
         break;
       }
 
       case 'response.function_call_arguments.done': {
         const payload = (msg.data ?? msg) as Record<string, unknown>;
-        const callId = String(payload.call_id ?? '');
-        if (!this.recordCallId(callId)) return; // Deduplicate repeated call_id.
+        this.emitFunctionCallPayload(payload);
+        break;
+      }
 
-        const name = String(payload.name ?? '');
-        const rawArgs =
-          typeof payload.arguments === 'string'
-            ? payload.arguments
-            : JSON.stringify(payload.arguments ?? {});
-        let args: Record<string, unknown> = {};
-        try {
-          const parsed = JSON.parse(rawArgs);
-          if (parsed && typeof parsed === 'object') {
-            args = parsed as Record<string, unknown>;
+      case 'input.transcript.done':
+      case 'input.transcript.revised': {
+        const payload = (msg.data ?? msg) as Record<string, unknown>;
+        const text = String(payload.text ?? payload.transcript ?? '').trim();
+        const turnKey = String(payload.turn ?? payload.turn_id ?? '');
+        if (text) {
+          if (turnKey && this.lastUserTranscriptByTurn.get(turnKey) === text) {
+            break;
           }
-        } catch {
-          args = {};
+          if (turnKey) {
+            this.lastUserTranscriptByTurn.set(turnKey, text);
+          }
+          this.emit('transcript', { role: 'user', text });
         }
-        this.emit('tool_call', { callId, name, args, rawArgs });
+        break;
+      }
+
+      case 'output.transcript.updated': {
+        const payload = (msg.data ?? msg) as Record<string, unknown>;
+        const runId = String(payload.run_id ?? this.lastActiveRunId ?? 'current');
+        const text = String(payload.text ?? '');
+        if (text) {
+          this.latestAssistantTextByRun.set(runId, text);
+        }
+        break;
+      }
+
+      case 'output.transcript.done': {
+        const payload = (msg.data ?? msg) as Record<string, unknown>;
+        const runId = String(payload.run_id ?? this.lastActiveRunId ?? 'current');
+        const text = String(payload.text ?? this.latestAssistantTextByRun.get(runId) ?? '').trim();
+        if (text && !this.emittedAssistantRuns.has(runId)) {
+          this.emittedAssistantRuns.add(runId);
+          this.emit('transcript', { role: 'assistant', text });
+        }
         break;
       }
 
@@ -679,7 +840,8 @@ export class MossLiveVoiceProvider extends EventEmitter implements IVoiceSession
       }
 
       case 'error': {
-        const errMsg = String(msg.data?.message ?? msg.error ?? 'Unknown MOSS-Live error');
+        const errObj = (msg.data?.error ?? msg.data ?? msg) as Record<string, unknown>;
+        const errMsg = String(errObj.message ?? msg.error ?? 'Unknown MOSS-Live error');
         this.emit('error', new Error(errMsg));
         break;
       }
@@ -687,5 +849,26 @@ export class MossLiveVoiceProvider extends EventEmitter implements IVoiceSession
       default:
         break;
     }
+  }
+
+  private emitFunctionCallPayload(payload: Record<string, unknown>): void {
+    const callId = String(payload.call_id ?? '');
+    if (!this.recordCallId(callId)) return;
+
+    const name = String(payload.name ?? '');
+    const rawArgs =
+      typeof payload.arguments === 'string'
+        ? payload.arguments
+        : JSON.stringify(payload.arguments ?? {});
+    let args: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(rawArgs);
+      if (parsed && typeof parsed === 'object') {
+        args = parsed as Record<string, unknown>;
+      }
+    } catch {
+      args = {};
+    }
+    this.emit('tool_call', { callId, name, args, rawArgs });
   }
 }

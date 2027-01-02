@@ -59,7 +59,8 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
     <div><h1>Luma-Arm V4 Stage Console</h1></div>
     <div>
       <span id="modeBadge" class="badge">${offline ? 'OFFLINE REPLAY' : 'LIVE WS'}</span>
-      <span id="audioBadge" class="badge ok">stage-headset</span>
+      <span id="audioBadge" class="badge ok">embodied-farfield</span>
+      ${offline ? '' : '<button id="toggleModeBtn" style="margin-left:8px;">切 PTT 防噪</button><button id="pttHoldBtn" style="margin-left:6px;">按住说话 (Space)</button>'}
       <span id="epochBadge" class="badge">epoch 0</span>
     </div>
   </header>
@@ -161,6 +162,30 @@ export function renderStageConsoleHtml(opts: RenderStageConsoleOptions = {}): st
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(proto + '//' + location.host + '/ws');
       ws.onmessage = (m) => { try { applyEvent(JSON.parse(m.data)); } catch {} };
+      const toggleBtn = document.getElementById('toggleModeBtn');
+      const pttBtn = document.getElementById('pttHoldBtn');
+      let curMode = 'embodied-farfield';
+      if (toggleBtn) {
+        toggleBtn.addEventListener('click', () => {
+          curMode = curMode === 'stage-ptt' ? 'embodied-farfield' : 'stage-ptt';
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ action: 'set_audio_mode', mode: curMode }));
+          }
+        });
+      }
+      const sendPtt = (pressed) => {
+        if (pttBtn) pttBtn.style.borderColor = pressed ? '#3ddc97' : '#243146';
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ action: 'set_ptt', pressed }));
+        }
+      };
+      if (pttBtn) {
+        pttBtn.addEventListener('mousedown', () => sendPtt(true));
+        pttBtn.addEventListener('mouseup', () => sendPtt(false));
+        pttBtn.addEventListener('mouseleave', () => sendPtt(false));
+      }
+      window.addEventListener('keydown', (e) => { if (e.code === 'Space' && !e.repeat) sendPtt(true); });
+      window.addEventListener('keyup', (e) => { if (e.code === 'Space') sendPtt(false); });
     }
     drawDesk();
   </script>
